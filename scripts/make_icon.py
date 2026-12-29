@@ -142,7 +142,7 @@ def render_icon(size: int) -> Image.Image:
     front = [fit(p) for p in _transform(outline, 18, 160, 36)]
     front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
     # 后面一张纸稍微错开并倾一点角度，被前页遮挡后只露出顶边和左边的一小条。
-    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 142.5, 44.5)]
+    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 138.5, 44.5)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
     folder_polygon = [(x * scale, y * scale) for x, y in folder]
@@ -163,7 +163,7 @@ def render_icon(size: int) -> Image.Image:
 
     if size >= 32:
         line_width = max(width * 0.78, 1.0)
-        for x0, x1, y in ((14, 54, 36), (14, 51, 54), (14, 42, 72)):
+        for x0, x1, y in ((14, 52, 35), (14, 47, 45), (14, 35, 55)):
             segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 36)]
             _stroke(paper_draw, scale, segment, line_width)
 
@@ -174,14 +174,14 @@ def render_icon(size: int) -> Image.Image:
     _stroke(draw, scale, folder, width, closed=True)
 
     # 中间的拉链缝与拉链头
-    _stroke(draw, scale, [fit((122, 115)), fit((122, 171))], width)
-    a, b = fit((112, 171)), fit((132, 192))
+    _stroke(draw, scale, [fit((122, 115)), fit((122, 168))], width)
+    a, b = fit((112, 168)), fit((132, 188))
     _rrect(draw, scale, a[0], a[1], b[0], b[1], 6.5 * zoom, width)
-    a, b = fit((116, 192)), fit((128, 219))
+    a, b = fit((116, 188)), fit((128, 213))
     _rrect(draw, scale, a[0], a[1], b[0], b[1], 6 * zoom, width)
 
     if size >= 32:
-        _stroke(draw, scale, [fit((122, 205)), fit((122, 214))], max(width * 0.8, 1.05))
+        _stroke(draw, scale, [fit((122, 198)), fit((122, 207))], max(width * 0.8, 1.05))
 
     return canvas.resize((size, size), Image.LANCZOS)
 
@@ -231,6 +231,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
