@@ -113,7 +113,7 @@ LICENSE              GPL-3.0 全文
 
 ## 后续（M2）
 
-- 无 Rust 环境的干净机器独立运行验证
+- 有真实干净 Windows 机器时，按 [docs/m2-clean-machine.md](docs/m2-clean-machine.md) 做一次最终双击启动验收；静态运行库改造已完成，exe 仅依赖 Windows 系统 DLL。
 
 ## 许可
 
