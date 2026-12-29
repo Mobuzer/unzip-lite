@@ -581,6 +581,14 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
     ui.set_breadcrumb(crumb.clone().into());
     ui.set_can_go_up(dir.is_some());
     ui.set_has_archive(false);
+    let can_extract = sel
+        .as_deref()
+        .map(|s| {
+            let p = Path::new(s);
+            p.is_file() && is_archive_file(p)
+        })
+        .unwrap_or(false);
+    ui.set_can_extract(can_extract);
 
     let mut rows = local_rows(dir.as_deref());
     for r in &mut rows {
@@ -614,6 +622,7 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     ui.set_crumbs(ModelRc::new(VecModel::from(archive_crumbs(&dir))));
     ui.set_breadcrumb(breadcrumb_for(&dir).into());
     ui.set_can_go_up(!dir.is_empty());
+    ui.set_can_extract(true);
 
     let mut rows = if query.is_empty() {
         rows_for_dir(&entries, &dir)
@@ -692,6 +701,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_status_text(format!("正在读取 {file_name}…").into());
     ui.set_has_archive(true);
     ui.set_busy(true);
+    ui.set_can_extract(false);
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_breadcrumb("正在读取…".into());
@@ -750,6 +760,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
 
 fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipError) {
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_can_extract(false);
     ui.set_breadcrumb("未打开压缩包".into());
     ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
     ui.set_can_go_up(false);
@@ -787,9 +798,23 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     }
 }
 
+/// 当前要操作的压缩包：已打开的压缩包，或本机列表中选中的压缩包文件。
+fn current_archive(state: &AppState) -> Option<PathBuf> {
+    if !*state.local_mode.lock().unwrap() {
+        return state.archive.lock().unwrap().clone();
+    }
+    let sel = state.selected.lock().unwrap().clone()?;
+    let p = PathBuf::from(sel);
+    if p.is_file() && is_archive_file(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 /// 点“全部解压”：选位置（默认放进与压缩包同名的单独文件夹），然后开始解压。
 fn choose_and_extract(ui: &AppWindow, state: &AppState, subfolder: bool) {
-    let Some(path) = state.archive.lock().unwrap().clone() else {
+    let Some(path) = current_archive(state) else {
         return;
     };
     // 自动化自测时可跳过系统文件夹选择框
@@ -1268,6 +1293,90 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 refresh_view(&ui, &state);
             }
+        });
+    }
+    // 解压到当前文件夹（不弹选择框，直接解到压缩包所在的目录）
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_extract_here_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(path) = current_archive(&state) else {
+                return;
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            start_extract(&ui, &state, path, parent);
+        });
+    }
+    // 工具栏“信息”：显示压缩包或选中项的信息
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_info_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Some(path) = current_archive(&state) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut msg = format!("名称：{name}\n位置：{}", path.display());
+                if let Ok(md) = std::fs::metadata(&path) {
+                    msg.push_str(&format!("\n大小：{}", format_size(md.len())));
+                }
+                let fmt = formats::detect_format(&path)
+                    .map(|f| f.label())
+                    .unwrap_or("未知");
+                msg.push_str(&format!("\n格式：{fmt}"));
+                if !*state.local_mode.lock().unwrap() {
+                    let entries = state.entries_all.lock().unwrap();
+                    let dirs = entries.iter().filter(|e| e.is_dir).count();
+                    let enc = entries.iter().filter(|e| e.encrypted).count();
+                    msg.push_str(&format!(
+                        "\n条目：{} 个（{} 个文件，{} 个文件夹，{} 个加密）",
+                        entries.len(),
+                        entries.len() - dirs,
+                        dirs,
+                        enc
+                    ));
+                }
+                show_info(&ui, "压缩包信息", &msg);
+                return;
+            }
+            let sel = state.selected.lock().unwrap().clone();
+            if let Some(sel) = sel {
+                let p = PathBuf::from(&sel);
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| sel.clone());
+                let kind = if p.is_dir() {
+                    "文件夹"
+                } else if is_archive_file(&p) {
+                    "压缩包"
+                } else {
+                    "文件"
+                };
+                let mut msg = format!("名称：{name}\n位置：{sel}\n类型：{kind}");
+                if let Ok(md) = std::fs::metadata(&p) {
+                    if !p.is_dir() {
+                        msg.push_str(&format!("\n大小：{}", format_size(md.len())));
+                    }
+                }
+                show_info(&ui, "所选项目信息", &msg);
+                return;
+            }
+            show_info(
+                &ui,
+                "关于 UnzipLite",
+                &format!(
+                    "UnzipLite {}\n开源解压工具 · GPL-3.0\n\n只解压，不创建压缩包。\n支持 ZIP、7Z、TAR、GZ、BZ2、XZ、ZST 和普通 RAR。",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
         });
     }
     // 菜单：使用说明
