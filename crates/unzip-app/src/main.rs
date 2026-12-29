@@ -1052,6 +1052,9 @@ enum Pending {
         archive: PathBuf,
         entry: String,
     },
+    Test {
+        path: PathBuf,
+    },
 }
 
 /// 批量解压时密码弹窗回传的内容：密码 + 是否勾选了“保存到密码库”。
@@ -1932,6 +1935,7 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
         Pending::OpenEntry { archive, entry } => {
             start_open_archive_entry(ui, state, archive, entry)
         }
+        Pending::Test { path } => start_test_archive(ui, state, path),
     }
 }
 
@@ -3366,6 +3370,242 @@ fn start_extract(
     });
 }
 
+/// 测试压缩包完整性：只读取并校验数据，不往磁盘写解压文件；支持进度、取消和密码库自动尝试。
+fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
+    if ui.get_busy() {
+        return;
+    }
+    ui.set_busy(true);
+    ui.set_progress(0.0);
+    ui.set_status_text("正在测试压缩包…".into());
+
+    let weak = ui.as_weak();
+    let state2 = state.clone();
+    let cancel = state_cancel(state);
+    cancel.store(false, Ordering::Relaxed);
+    let manual_pw = state.password.lock().unwrap().clone();
+    let remember_pw = *state.password_remember.lock().unwrap();
+    *state.password_remember.lock().unwrap() = false;
+    let candidates = vault_candidates(state);
+    let encoding = *state.name_encoding.lock().unwrap();
+    println!("{}", redact::log_line("开始测试压缩包", Some(&archive)));
+
+    std::thread::spawn(move || {
+        let mut tries: Vec<(Option<String>, bool)> = vec![(manual_pw.clone(), manual_pw.is_some())];
+        for cand in candidates {
+            if manual_pw.as_deref() != Some(cand.as_str()) && !cand.is_empty() {
+                tries.push((Some(cand), false));
+            }
+        }
+        let mut used_pw: Option<String> = None;
+        let mut from_manual = false;
+        let mut auto_notified = false;
+        let mut result: Result<formats::VerifySummary, UnzipError> = Err(UnzipError::Cancelled);
+        for (idx, (cand, is_manual)) in tries.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                result = Err(UnzipError::Cancelled);
+                used_pw = None;
+                break;
+            }
+            if idx > 0 && !auto_notified {
+                auto_notified = true;
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_status_text("正在用密码库里的密码自动尝试…".into());
+                    }
+                });
+            }
+            let attempt_started = Instant::now();
+            let mut last_update = Instant::now() - Duration::from_secs(1);
+            let weak_progress = weak.clone();
+            let cancel_cb = cancel.clone();
+            let mut cb = |p: &formats::Progress| -> bool {
+                if cancel_cb.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if last_update.elapsed() >= Duration::from_millis(100) {
+                    last_update = Instant::now();
+                    let frac = if p.bytes_total > 0 {
+                        (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+                    } else if p.files_total > 0 {
+                        (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let name = p.current_name.clone();
+                    let detail =
+                        format_progress_eta(p, attempt_started.elapsed().as_secs_f64());
+                    // 单文件流等总大小未知时，百分比没有意义，改为显示已检查大小
+                    let text = if p.bytes_total == 0 && p.bytes_done > 0 {
+                        let mut t = format!("正在测试：{name}（已检查 {}", format_size(p.bytes_done));
+                        if !detail.is_empty() {
+                            t.push_str(" · ");
+                            t.push_str(&detail);
+                        }
+                        t.push('）');
+                        t
+                    } else {
+                        let pct = (frac * 100.0).round() as u32;
+                        if detail.is_empty() {
+                            format!("正在测试：{name}（{pct}%）")
+                        } else {
+                            format!("正在测试：{name}（{pct}% · {detail}）")
+                        }
+                    };
+                    let w = weak_progress.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            ui.set_progress(frac);
+                            ui.set_status_text(text.into());
+                        }
+                    });
+                }
+                true
+            };
+            let r = formats::verify(&archive, cand.as_deref(), encoding, Some(&mut cb));
+            match r {
+                Ok(s) => {
+                    result = Ok(s);
+                    used_pw = cand.clone();
+                    from_manual = *is_manual;
+                    break;
+                }
+                Err(e @ UnzipError::PasswordRequired | e @ UnzipError::WrongPassword) => {
+                    used_pw = None;
+                    let is_last = idx + 1 == tries.len();
+                    if is_last {
+                        result = Err(if manual_pw.is_none() {
+                            UnzipError::PasswordRequired
+                        } else {
+                            e
+                        });
+                        break;
+                    }
+                    result = Err(e);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    used_pw = None;
+                    break;
+                }
+            }
+        }
+        match &result {
+            Ok(s) => {
+                if let Some(ref pw_used) = used_pw {
+                    if !pw_used.is_empty() {
+                        record_used_password(&state2, &archive, pw_used);
+                        if from_manual && remember_pw {
+                            save_password(&state2, &archive, pw_used);
+                        }
+                    }
+                }
+                println!(
+                    "{}",
+                    redact::log_line(&format!("测试通过，检查 {} 个文件", s.files_checked), Some(&archive))
+                );
+            }
+            Err(e) => println!(
+                "{}",
+                redact::log_line(&format!("测试未通过：{e}"), Some(&archive))
+            ),
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_busy(false);
+            if matches!(&result, Err(UnzipError::WrongPassword)) {
+                *state2.password.lock().unwrap() = manual_pw.clone();
+            }
+            handle_test_result(&ui, &state2, archive, result);
+        });
+    });
+}
+
+fn handle_test_result(
+    ui: &AppWindow,
+    state: &AppState,
+    path: PathBuf,
+    result: Result<formats::VerifySummary, UnzipError>,
+) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    match result {
+        Ok(s) => {
+            ui.set_progress(1.0);
+            // 本机列表里测试的临时密码用完就清掉，避免带到下一个压缩包
+            if *state.local_mode.lock().unwrap() {
+                *state.password.lock().unwrap() = None;
+            }
+            if s.files_checked == 0 {
+                ui.set_status_text(format!("测试通过：「{name}」是空的").into());
+                show_info(
+                    ui,
+                    "测试完成",
+                    &format!("压缩包是空的，没有文件需要检查。\n\n{name}"),
+                );
+            } else {
+                ui.set_status_text(
+                    format!("测试通过：「{name}」共 {} 个文件均完整", s.files_checked).into(),
+                );
+                let msg = format!(
+                    "测试通过，没有发现损坏。\n\n已检查 {} 个文件，共 {}。\n\n压缩包：\n{}",
+                    s.files_checked,
+                    format_size(s.bytes_checked),
+                    path.display()
+                );
+                show_info(ui, "测试完成", &msg);
+            }
+        }
+        Err(UnzipError::PasswordRequired) => {
+            *state.password.lock().unwrap() = None;
+            ui.set_progress(0.0);
+            ui.set_status_text("测试压缩包需要密码".into());
+            show_password_dialog(
+                ui,
+                state,
+                Pending::Test { path },
+                "这个压缩包需要密码",
+                "",
+                "",
+            );
+        }
+        Err(UnzipError::WrongPassword) => {
+            let prefill = state.password.lock().unwrap().take().unwrap_or_default();
+            ui.set_progress(0.0);
+            ui.set_status_text("密码不对，请重新输入".into());
+            show_password_dialog(
+                ui,
+                state,
+                Pending::Test { path },
+                "这个压缩包需要密码",
+                "密码不对，请重新输入",
+                &prefill,
+            );
+        }
+        Err(UnzipError::RarEncrypted) => {
+            ui.set_progress(0.0);
+            ui.set_status_text("无法测试：这个 RAR 有密码".into());
+            show_unrar_needed(ui, "无法测试加密的 RAR");
+        }
+        Err(UnzipError::Cancelled) => {
+            ui.set_progress(0.0);
+            ui.set_status_text("已取消测试".into());
+        }
+        Err(other) => {
+            ui.set_progress(0.0);
+            ui.set_status_text(format!("测试未通过：{other}").into());
+            show_info(
+                ui,
+                "测试未通过",
+                &format!("压缩包没有通过完整性校验：\n{other}\n\n压缩包：\n{}", path.display()),
+            );
+        }
+    }
+}
+
 fn handle_extract_result(
     ui: &AppWindow,
     state: &AppState,
@@ -4575,6 +4815,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 items.push(ctx_row("解压到这里", "extract-here", can_extract));
                 items.push(ctx_row("全部解压…", "extract-all", can_extract));
+                if local && archive_here && local_archives_selected <= 1 {
+                    items.push(ctx_row("测试压缩包", "test", true));
+                }
                 items.push(ctx_sep());
                 items.push(ctx_row("复制文件", "copy-files", true));
                 items.push(ctx_row("复制路径", "copy-path", true));
@@ -4663,6 +4906,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 "extract-all" => {
                     let sub = ui.get_extract_subfolder();
                     ui.invoke_extract_requested(sub);
+                }
+                "test" => {
+                    if let Some((p, is_dir, is_tree)) = tgt {
+                        if !is_tree
+                            && !is_dir
+                            && *state.local_mode.lock().unwrap()
+                            && is_archive_file(Path::new(&p))
+                        {
+                            start_test_archive(&ui, &state, PathBuf::from(p));
+                        }
+                    }
                 }
                 "copy-files" => copy_selected_files_action(&ui, &state),
                 "delete" => {
@@ -4830,6 +5084,18 @@ fn main() -> Result<(), slint::PlatformError> {
             // 取消勾选才直接把文件散放到压缩包所在目录。
             let dest = extract_here_dest(&path, ui.get_extract_subfolder());
             start_extract(&ui, &state, path, dest, None);
+        });
+    }
+    // 工具栏「测试压缩包」：只校验完整性，不写出文件
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_test_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(path) = current_archive(&state) else {
+                return;
+            };
+            start_test_archive(&ui, &state, path);
         });
     }
     // 列表表头点击排序：再次点击同一列切换升序/降序
@@ -5008,7 +5274,8 @@ fn main() -> Result<(), slint::PlatformError> {
                  10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
                  11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。本机列表里的文件或文件夹可按 Delete（或右键「删除到回收站」）移到回收站。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
-                 13. 今日压缩包：工具栏点「今日压缩包」可查看今天新进入电脑的压缩包（桌面、下载、文档及下一层子文件夹），支持打开、所在位置和刷新。",
+                 13. 今日压缩包：工具栏点「今日压缩包」可查看今天新进入电脑的压缩包（桌面、下载、文档及下一层子文件夹），支持打开、所在位置和刷新。\n\
+                 14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消。",
             );
             ui.set_info_tall(true);
         });

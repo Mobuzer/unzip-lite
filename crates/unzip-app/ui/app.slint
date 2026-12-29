@@ -500,6 +500,7 @@ export component AppWindow inherits Window {
     callback about-requested();
     callback help-requested();
     callback extract-here-requested();
+    callback test-requested();
     callback close-archive-requested();
     callback info-requested();
     callback copy-path-requested();
@@ -597,6 +598,33 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 13 V21 M12.5 17.5 L16 21 L19.5 17.5";
+                        stroke: #111111;
+                        stroke-width: 2.2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+                ToolButton {
+                    label: "测试压缩包";
+                    active: root.can-extract && !root.busy;
+                    clicked => { root.menu-open = ""; root.test-requested(); }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M16 5 L26 8.5 V15.5 C26 21 21.8 25.3 16 27 C10.2 25.3 6 21 6 15.5 V8.5 Z";
+                        stroke: #111111;
+                        stroke-width: 2.2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M11.2 16.2 L14.6 19.6 L21 13.2";
                         stroke: #111111;
                         stroke-width: 2.2px;
                         stroke-line-cap: round;
@@ -1418,7 +1446,7 @@ export component AppWindow inherits Window {
 
         if root.info-visible : Rectangle {
             width: 420px;
-            height: root.info-tall ? 670px : 230px;
+            height: root.info-tall ? 710px : 230px;
             background: white;
             border-radius: 12px;
             border-width: 1px;

@@ -11,6 +11,7 @@ use rar_reader::{Archive, Error as RarError, Limits};
 
 use super::{
     corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
+    VerifySummary,
 };
 use crate::error::UnzipError;
 
@@ -192,4 +193,85 @@ pub fn extract(
     }
 
     Ok(sink.into_summary())
+}
+
+/// 校验 RAR 时丢弃解压数据的 Writer：只统计进度并支持取消。
+struct VerifyWriter<'a> {
+    p: &'a mut Progress,
+    progress: &'a mut dyn FnMut(&Progress) -> bool,
+    cancelled: bool,
+}
+
+impl Write for VerifyWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.p.bytes_done = self.p.bytes_done.saturating_add(buf.len() as u64);
+        if !(self.progress)(self.p) {
+            self.cancelled = true;
+            return Err(std::io::Error::other("cancelled"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 只校验 RAR：逐个条目解压读取并检查校验和，不写出任何文件。
+pub fn verify(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, UnzipError> {
+    let mut archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
+    let files_total = archive
+        .entries()
+        .iter()
+        .filter(|e| e.is_file())
+        .count();
+    let bytes_total = archive
+        .entries()
+        .iter()
+        .filter(|e| e.is_file())
+        .map(|e| e.size)
+        .sum();
+    let mut p = Progress {
+        files_done: 0,
+        files_total,
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+
+    for i in 0..archive.entries().len() {
+        let entry = &archive.entries()[i];
+        if !progress(&p) {
+            return Err(UnzipError::Cancelled);
+        }
+        p.current_name = entry.name.clone();
+        if entry.is_dir() || entry.is_link() {
+            continue;
+        }
+        if entry.encrypted {
+            return Err(UnzipError::RarEncrypted);
+        }
+        let mut writer = VerifyWriter {
+            p: &mut p,
+            progress,
+            cancelled: false,
+        };
+        let res = archive.extract(i, &mut writer);
+        let cancelled = writer.cancelled;
+        if cancelled {
+            return Err(UnzipError::Cancelled);
+        }
+        match res {
+            Ok(_) => {
+                p.files_done += 1;
+                progress(&p);
+            }
+            Err(e) => return Err(map_err(e)),
+        }
+    }
+
+    Ok(VerifySummary {
+        files_checked: p.files_done,
+        bytes_checked: p.bytes_done,
+    })
 }

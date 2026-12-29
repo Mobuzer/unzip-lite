@@ -7,6 +7,7 @@ use sevenz_rust2::{ArchiveReader, Error as SzError, Password};
 
 use super::{
     corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
+    VerifySummary,
 };
 use crate::error::UnzipError;
 
@@ -19,6 +20,9 @@ fn map_err(e: SzError) -> UnzipError {
         SzError::BadSignature(_) => UnzipError::Corrupt("不是有效的 7Z 文件".to_string()),
         SzError::UnsupportedCompressionMethod(m) => {
             UnzipError::Other(format!("不支持的 7Z 压缩算法：{m}"))
+        }
+        SzError::ChecksumVerificationFailed | SzError::NextHeaderCrcMismatch => {
+            corrupt("7Z 数据校验失败，压缩包可能已损坏")
         }
         other => corrupt(other),
     }
@@ -164,6 +168,120 @@ pub fn extract(
             if any_encrypted {
                 if let SzError::Io(_, _) = &e {
                     return Err(if opts.password.is_some() {
+                        UnzipError::WrongPassword
+                    } else {
+                        UnzipError::PasswordRequired
+                    });
+                }
+            }
+            Err(map_err(e))
+        }
+    }
+}
+
+/// 只校验 7Z：顺序读取每个条目的数据并校验 CRC，不写出任何文件。
+pub fn verify(
+    path: &Path,
+    password: Option<&str>,
+    progress: ProgressCallback,
+) -> Result<VerifySummary, UnzipError> {
+    let mut reader = open(path, password)?;
+    let mut encrypted_names: HashSet<String> = HashSet::new();
+    let (mut files_total, mut bytes_total, mut any_encrypted) = (0usize, 0u64, false);
+    {
+        let archive = reader.archive();
+        for (i, f) in archive.files.iter().enumerate() {
+            if f.is_directory {
+                continue;
+            }
+            files_total += 1;
+            bytes_total = bytes_total.saturating_add(f.size);
+            if archive.is_file_encrypted(i) {
+                any_encrypted = true;
+                encrypted_names.insert(f.name.clone());
+            }
+        }
+    }
+
+    let mut p = Progress {
+        files_done: 0,
+        files_total,
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+    let mut abort_err: Option<UnzipError> = None;
+
+    let result = reader.for_each_entries(|entry, data| {
+        if !progress(&p) {
+            abort_err = Some(UnzipError::Cancelled);
+            return Err(SzError::Other("abort".into()));
+        }
+        if entry.is_directory {
+            return Ok(true);
+        }
+        p.current_name = entry.name.clone();
+        if !entry.has_stream {
+            p.files_done += 1;
+            progress(&p);
+            return Ok(true);
+        }
+        let encrypted = encrypted_names.contains(&entry.name);
+        if encrypted && password.is_none() {
+            abort_err = Some(UnzipError::PasswordRequired);
+            return Err(SzError::Other("abort".into()));
+        }
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = match data.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let mapped = if encrypted {
+                        if password.is_some() {
+                            UnzipError::WrongPassword
+                        } else {
+                            UnzipError::PasswordRequired
+                        }
+                    } else if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::Other
+                    ) {
+                        corrupt("7Z 数据校验失败，压缩包可能已损坏")
+                    } else {
+                        UnzipError::Io(e)
+                    };
+                    abort_err = Some(mapped);
+                    return Err(SzError::Other("abort".into()));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            p.bytes_done = p.bytes_done.saturating_add(n as u64);
+            if !progress(&p) {
+                abort_err = Some(UnzipError::Cancelled);
+                return Err(SzError::Other("abort".into()));
+            }
+        }
+        p.files_done += 1;
+        progress(&p);
+        Ok(true)
+    });
+
+    if let Some(e) = abort_err {
+        return Err(e);
+    }
+    match result {
+        Ok(()) => Ok(VerifySummary {
+            files_checked: p.files_done,
+            bytes_checked: p.bytes_done,
+        }),
+        Err(e) => {
+            if any_encrypted {
+                if let SzError::Io(_, _) = &e {
+                    return Err(if password.is_some() {
                         UnzipError::WrongPassword
                     } else {
                         UnzipError::PasswordRequired

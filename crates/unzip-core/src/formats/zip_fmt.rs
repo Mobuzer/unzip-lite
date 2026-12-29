@@ -3,6 +3,7 @@
 //! - 文件名自动识别 UTF-8 / GBK。
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use zip::result::ZipError;
@@ -10,6 +11,7 @@ use zip::{ZipArchive, ZipReadOptions};
 
 use super::{
     corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
+    VerifySummary,
 };
 use crate::encoding::{decode_zip_name_with, NameEncoding};
 use crate::error::UnzipError;
@@ -192,4 +194,79 @@ pub fn extract(
     }
 
     Ok(sink.into_summary())
+}
+
+/// 只校验 ZIP：逐个条目解压读取到缓冲区并检查 CRC，不写出任何文件。
+pub fn verify(
+    path: &Path,
+    password: Option<&str>,
+    name_encoding: Option<NameEncoding>,
+    progress: ProgressCallback,
+) -> Result<VerifySummary, UnzipError> {
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file)
+        .map_err(map_zip_err)
+        .map_err(|e| refine_split_err(path, e))?;
+
+    let mut jobs: Vec<(usize, String)> = Vec::new();
+    let mut bytes_total = 0u64;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_data(i).map_err(map_zip_err)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let (name, _) = entry_name(entry.name_raw(), name_encoding);
+        bytes_total = bytes_total.saturating_add(entry.size());
+        jobs.push((i, name));
+    }
+
+    let mut p = Progress {
+        files_done: 0,
+        files_total: jobs.len(),
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+    for (index, name) in jobs {
+        if !progress(&p) {
+            return Err(UnzipError::Cancelled);
+        }
+        p.current_name = name;
+        let mut options = ZipReadOptions::new();
+        if let Some(pw) = password {
+            options = options.password(Some(pw.as_bytes()));
+        }
+        let mut entry = zip.by_index_with_options(index, options).map_err(|e| match &e {
+            ZipError::UnsupportedArchive(msg) if *msg == ZipError::PASSWORD_REQUIRED => {
+                UnzipError::PasswordRequired
+            }
+            _ => map_zip_err(e),
+        })?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = match entry.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(corrupt(
+                        "ZIP 数据校验失败，压缩包可能已损坏（CRC 校验不一致或数据被截断）",
+                    ));
+                }
+                Err(e) => return Err(UnzipError::Io(e)),
+            };
+            if n == 0 {
+                break;
+            }
+            p.bytes_done = p.bytes_done.saturating_add(n as u64);
+            if !progress(&p) {
+                return Err(UnzipError::Cancelled);
+            }
+        }
+        p.files_done += 1;
+        progress(&p);
+    }
+
+    Ok(VerifySummary {
+        files_checked: p.files_done,
+        bytes_checked: p.bytes_done,
+    })
 }

@@ -585,6 +585,13 @@ pub struct ExtractSummary {
     pub bytes_written: u64,
 }
 
+/// 测试压缩包（只校验、不写出文件）的结果。
+#[derive(Debug, Clone, Default)]
+pub struct VerifySummary {
+    pub files_checked: usize,
+    pub bytes_checked: u64,
+}
+
 /// 进度回调：返回 `false` 表示用户取消，解压应尽快停止并返回 [`UnzipError::Cancelled`]。
 #[derive(Debug, Clone)]
 pub struct Progress {
@@ -642,6 +649,33 @@ pub fn extract(
         }
         Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => {
             tar_fmt::extract_single(&resolved.path, opts, progress)
+        }
+    }
+}
+
+/// 测试压缩包完整性：只读取并校验数据，不在磁盘上写出解压文件。
+/// 支持与解压相同的格式、分卷、密码与取消；遇到损坏/校验失败返回 [`UnzipError::Corrupt`]。
+pub fn verify(
+    path: &Path,
+    password: Option<&str>,
+    name_encoding: Option<NameEncoding>,
+    progress: Option<ProgressCallback>,
+) -> Result<VerifySummary, UnzipError> {
+    let mut noop = |_: &Progress| true;
+    let progress: ProgressCallback = match progress {
+        Some(p) => p,
+        None => &mut noop,
+    };
+    let resolved = resolve_split_volume(path)?;
+    match detect_format(&resolved.path)? {
+        Format::Zip => zip_fmt::verify(&resolved.path, password, name_encoding, progress),
+        Format::SevenZ => sevenz_fmt::verify(&resolved.path, password, progress),
+        Format::Rar => rar_fmt::verify(&resolved.path, progress),
+        Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst => {
+            tar_fmt::verify(&resolved.path, progress)
+        }
+        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => {
+            tar_fmt::verify_single(&resolved.path, progress)
         }
     }
 }
@@ -938,4 +972,79 @@ pub(crate) fn unique_target(target: &Path) -> PathBuf {
 /// 把格式库返回的字符串类错误转成中文可读的损坏提示。
 pub(crate) fn corrupt(detail: impl ToString) -> UnzipError {
     UnzipError::Corrupt(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../m0_fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn verify_passes_for_supported_plain_formats() {
+        for name in [
+            "zip_plain.zip",
+            "zip_gbk.zip",
+            "sevenz_plain.7z",
+            "rar4_normal.rar",
+            "rar5_compressed.rar",
+            "rar5_multiple_files.rar",
+            "tar_plain.tar",
+            "tar_gz.tar.gz",
+            "tar_bz2.tar.bz2",
+            "tar_xz.tar.xz",
+            "tar_zst.tar.zst",
+            "single_hello.txt.gz",
+            "single_hello.txt.bz2",
+            "single_hello.txt.xz",
+            "single_hello.txt.zst",
+        ] {
+            let s = verify(&fixture(name), None, None, None)
+                .unwrap_or_else(|e| panic!("{name} 应通过校验：{e}"));
+            assert!(s.files_checked >= 1, "{name} 应至少检查 1 个文件");
+            assert!(s.bytes_checked > 0, "{name} 应统计已检查字节数");
+        }
+    }
+
+    #[test]
+    fn verify_detects_corrupt_zip() {
+        let e = verify(&fixture("corrupt.zip"), None, None, None).unwrap_err();
+        assert!(
+            matches!(e, UnzipError::Corrupt(_) | UnzipError::Io(_) | UnzipError::Other(_)),
+            "损坏 ZIP 应返回错误：{e}"
+        );
+        assert!(
+            e.to_string().contains("损坏") || e.to_string().contains("校验"),
+            "损坏提示应可读：{e}"
+        );
+    }
+
+    #[test]
+    fn verify_encrypted_archives_handles_passwords() {
+        for name in ["zip_aes256.zip", "zip_zipcrypto.zip", "sevenz_aes.7z"] {
+            let p = fixture(name);
+            let e = verify(&p, None, None, None).unwrap_err();
+            assert!(matches!(e, UnzipError::PasswordRequired), "{name}: {e}");
+            let e = verify(&p, Some("wrong-password"), None, None).unwrap_err();
+            assert!(matches!(e, UnzipError::WrongPassword), "{name}: {e}");
+            let s = verify(&p, Some("123456"), None, None)
+                .unwrap_or_else(|e| panic!("{name} 用正确密码应通过：{e}"));
+            assert!(s.files_checked >= 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn verify_can_be_cancelled() {
+        let mut calls = 0usize;
+        let mut cb = |_p: &Progress| -> bool {
+            calls += 1;
+            calls < 2
+        };
+        let e = verify(&fixture("zip_plain.zip"), None, None, Some(&mut cb)).unwrap_err();
+        assert!(matches!(e, UnzipError::Cancelled), "{e}");
+    }
 }

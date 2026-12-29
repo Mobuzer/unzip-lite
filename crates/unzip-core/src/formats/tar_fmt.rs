@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::{
     detect_format, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Format, Progress,
-    ProgressCallback,
+    ProgressCallback, VerifySummary,
 };
 use crate::error::UnzipError;
 
@@ -224,6 +224,101 @@ pub fn extract_single(
     p.files_done = 1;
     progress(&p);
     Ok(sink.into_summary())
+}
+
+/// 测试 TAR 系列：逐个条目读取并丢弃数据（校验压缩流与校验和），不写出文件。
+pub fn verify(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, UnzipError> {
+    let format = detect_format(path)?;
+    let reader = open_decoder(path, format)?;
+    let mut archive = tar::Archive::new(reader);
+    let (mut files_total, mut bytes_total) = (0usize, 0u64);
+    for entry in archive.entries().map_err(tar_err)? {
+        let entry = entry.map_err(tar_err)?;
+        let kind = entry.header().entry_type();
+        if !kind.is_dir() && !kind.is_symlink() && !kind.is_hard_link() {
+            files_total += 1;
+            bytes_total = bytes_total.saturating_add(entry.header().size().unwrap_or(0));
+        }
+    }
+    drop(archive);
+
+    let reader = open_decoder(path, format)?;
+    let mut archive = tar::Archive::new(reader);
+    let mut p = Progress {
+        files_done: 0,
+        files_total,
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+    for entry in archive.entries().map_err(tar_err)? {
+        if !progress(&p) {
+            return Err(UnzipError::Cancelled);
+        }
+        let mut entry = entry.map_err(tar_err)?;
+        p.current_name = entry_path(&entry)?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() || kind.is_symlink() || kind.is_hard_link() {
+            continue;
+        }
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf).map_err(tar_err)?;
+            if n == 0 {
+                break;
+            }
+            p.bytes_done = p.bytes_done.saturating_add(n as u64);
+            if !progress(&p) {
+                return Err(UnzipError::Cancelled);
+            }
+        }
+        p.files_done += 1;
+        progress(&p);
+    }
+    // 把 TAR 末尾的填充块和压缩流尾部（如 GZIP 的 CRC/长度）也读到底，确保校验完整。
+    let mut rest = archive.into_inner();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = rest.read(&mut buf).map_err(tar_err)?;
+        if n == 0 {
+            break;
+        }
+    }
+    Ok(VerifySummary {
+        files_checked: p.files_done,
+        bytes_checked: p.bytes_done,
+    })
+}
+
+/// 测试单文件流压缩包（GZ/BZ2/XZ/ZST）：把解压流读到底以触发校验，不写出文件。
+pub fn verify_single(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, UnzipError> {
+    let format = detect_format(path)?;
+    let mut reader = open_decoder(path, format)?;
+    let name = single_output_name(path);
+    let mut p = Progress {
+        files_done: 0,
+        files_total: 1,
+        current_name: name,
+        bytes_done: 0,
+        bytes_total: 0,
+    };
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(tar_err)?;
+        if n == 0 {
+            break;
+        }
+        p.bytes_done = p.bytes_done.saturating_add(n as u64);
+        if !progress(&p) {
+            return Err(UnzipError::Cancelled);
+        }
+    }
+    p.files_done = 1;
+    progress(&p);
+    Ok(VerifySummary {
+        files_checked: 1,
+        bytes_checked: p.bytes_done,
+    })
 }
 
 #[cfg(test)]
