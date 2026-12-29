@@ -1250,6 +1250,43 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 菜单：退出
+    {
+        ui.on_quit_requested(move || {
+            std::process::exit(0);
+        });
+    }
+    // 菜单：刷新当前目录/压缩包
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_refresh_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            *state.selected.lock().unwrap() = None;
+            if *state.local_mode.lock().unwrap() {
+                refresh_local_view(&ui, &state);
+            } else {
+                refresh_view(&ui, &state);
+            }
+        });
+    }
+    // 菜单：使用说明
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_about_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            show_info(
+                &ui,
+                "UnzipLite 使用说明",
+                "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包。\n\
+                 2. 顶部路径栏的每一段都可以点击，直接跳到那一级。\n\
+                 3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置。\n\
+                 4. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
+                 5. 也支持在资源管理器里右键压缩包直接解压。",
+            );
+        });
+    }
+
     // 启动默认进入本机磁盘浏览（此电脑：C盘、D盘…）
     refresh_local_view(&ui, &state);
 

@@ -32,8 +32,8 @@ component ToolButton inherits Rectangle {
     in property <bool> active: true;
     callback clicked();
 
-    width: 84px;
-    height: 50px;
+    width: 68px;
+    height: 40px;
     border-radius: 4px;
     background: ta.pressed && root.active ? #bcdcf5 : (ta.has-hover && root.active ? #dcebfa : transparent);
     opacity: root.active ? 1 : 0.38;
@@ -42,13 +42,13 @@ component ToolButton inherits Rectangle {
         alignment: center;
         spacing: 1px;
         Rectangle {
-            width: 32px;
-            height: 32px;
+            width: 24px;
+            height: 24px;
             @children
         }
         Text {
             text: root.label;
-            font-size: 11px;
+            font-size: 10px;
             color: #1f2937;
             horizontal-alignment: center;
         }
@@ -63,6 +63,31 @@ component ToolButton inherits Rectangle {
         }
     }
 }
+// 菜单项
+component MenuItem inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    width: 100%;
+    height: 26px;
+    background: hm.has-hover ? #cce4f7 : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: #1f2937;
+            vertical-alignment: center;
+        }
+    }
+    hm := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "UnzipLite — 简单好用的开源解压工具";
     width: 980px;
@@ -95,6 +120,8 @@ export component AppWindow inherits Window {
     in property <string> info-message;
     // 解压选项：默认解压到单独的文件夹，避免文件散落
     in-out property <bool> extract-subfolder: true;
+    // 当前展开的菜单："", "file", "view", "help"
+    in-out property <string> menu-open: "";
 
     callback open-requested();
     callback extract-requested(bool);
@@ -108,13 +135,74 @@ export component AppWindow inherits Window {
     callback crumb-clicked(string);
     callback toggle-tree(string);
     callback select-row(string);
+    callback quit-requested();
+    callback refresh-requested();
+    callback about-requested();
 
     VerticalLayout {
         spacing: 0px;
 
-        // ---------- 顶部工具栏（仿 7-Zip：大图标 + 下方文字） ----------
+        // ---------- 菜单栏（仿 7-Zip：文件 / 查看 / 帮助） ----------
         Rectangle {
-            height: 58px;
+            height: 26px;
+            background: #f3f3f3;
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 0px;
+                alignment: start;
+                Rectangle {
+                    width: 58px;
+                    height: 26px;
+                    background: root.menu-open == "file" ? #cce4f7 : (tfile.has-hover ? #e5f1fb : transparent);
+                    Text {
+                        text: "文件(F)";
+                        font-size: 12px;
+                        color: #1f2937;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    tfile := TouchArea {
+                        clicked => { root.menu-open = root.menu-open == "file" ? "" : "file"; }
+                    }
+                }
+                Rectangle {
+                    width: 58px;
+                    height: 26px;
+                    background: root.menu-open == "view" ? #cce4f7 : (tview.has-hover ? #e5f1fb : transparent);
+                    Text {
+                        text: "查看(V)";
+                        font-size: 12px;
+                        color: #1f2937;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    tview := TouchArea {
+                        clicked => { root.menu-open = root.menu-open == "view" ? "" : "view"; }
+                    }
+                }
+                Rectangle {
+                    width: 58px;
+                    height: 26px;
+                    background: root.menu-open == "help" ? #cce4f7 : (thelp.has-hover ? #e5f1fb : transparent);
+                    Text {
+                        text: "帮助(H)";
+                        font-size: 12px;
+                        color: #1f2937;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    thelp := TouchArea {
+                        clicked => { root.menu-open = root.menu-open == "help" ? "" : "help"; }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: #e3e3e3; }
+
+        // ---------- 顶部工具栏（仿 7-Zip：图标 + 下方文字） ----------
+        Rectangle {
+            height: 44px;
             background: @linear-gradient(180deg, #fcfcfc 0%, #ececec 100%);
             HorizontalLayout {
                 padding-left: 6px;
@@ -127,16 +215,16 @@ export component AppWindow inherits Window {
                     active: !root.busy;
                     clicked => { root.open-requested(); }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M2 7 H12 L15 10 H30 V27 H2 Z";
                         fill: #e0a100;
                     }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M4 12 H28 V26 H4 Z";
@@ -148,8 +236,8 @@ export component AppWindow inherits Window {
                     active: root.has-archive && !root.busy;
                     clicked => { root.extract-requested(root.extract-subfolder); }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 4 V17 M9 12 L16 19 L23 12";
@@ -159,8 +247,8 @@ export component AppWindow inherits Window {
                         stroke-line-join: round;
                     }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M5 20 V27 H27 V20";
@@ -176,8 +264,8 @@ export component AppWindow inherits Window {
                     visible: root.busy;
                     clicked => { root.cancel-requested(); }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M8 8 L24 24 M24 8 L8 24";
@@ -190,7 +278,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     Rectangle {
                         width: 1px;
-                        height: 38px;
+                        height: 28px;
                         background: #cfcfcf;
                     }
                 }
@@ -199,8 +287,8 @@ export component AppWindow inherits Window {
                     active: root.can-go-up && !root.busy;
                     clicked => { root.go-up(); }
                     Path {
-                        width: 32px;
-                        height: 32px;
+                        width: 24px;
+                        height: 24px;
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 27 V6 M8 14 L16 6 L24 14";
@@ -491,6 +579,85 @@ export component AppWindow inherits Window {
                 progress: root.progress;
             }
         }
+        }
+    }
+
+    // ---------- 菜单下拉与点击空白关闭 ----------
+    if root.menu-open != "" : TouchArea {
+        y: 92px;
+        width: 100%;
+        height: parent.height - 92px;
+        clicked => { root.menu-open = ""; }
+    }
+    if root.menu-open == "file" : Rectangle {
+        x: 6px;
+        y: 26px;
+        width: 170px;
+        height: 63px;
+        background: white;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: #b8b8b8;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-x: 2px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000033;
+        VerticalLayout {
+            padding: 3px;
+            spacing: 1px;
+            MenuItem {
+                label: "打开压缩包…";
+                clicked => { root.menu-open = ""; root.open-requested(); }
+            }
+            Rectangle { height: 1px; background: #e5e7eb; }
+            MenuItem {
+                label: "退出";
+                clicked => { root.menu-open = ""; root.quit-requested(); }
+            }
+        }
+    }
+    if root.menu-open == "view" : Rectangle {
+        x: 62px;
+        y: 26px;
+        width: 170px;
+        height: 34px;
+        background: white;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: #b8b8b8;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-x: 2px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000033;
+        VerticalLayout {
+            padding: 3px;
+            spacing: 1px;
+            MenuItem {
+                label: "刷新";
+                clicked => { root.menu-open = ""; root.refresh-requested(); }
+            }
+        }
+    }
+    if root.menu-open == "help" : Rectangle {
+        x: 118px;
+        y: 26px;
+        width: 170px;
+        height: 34px;
+        background: white;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: #b8b8b8;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-x: 2px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000033;
+        VerticalLayout {
+            padding: 3px;
+            spacing: 1px;
+            MenuItem {
+                label: "使用说明";
+                clicked => { root.menu-open = ""; root.about-requested(); }
+            }
         }
     }
 
