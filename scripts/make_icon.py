@@ -107,17 +107,17 @@ def render_icon(size: int) -> Image.Image:
     draw = ImageDraw.Draw(canvas)
     scale = canvas.width / 256.0
 
-    # 线宽：256 时约 4.2 像素（保持细线）；小尺寸保证至少约 1 像素清晰可见。
+    # 线宽：256 时约 3.4 像素（细线）；小尺寸保留至少约 1 像素清晰可见。
     if size <= 16:
-        stroke_px = 1.05
+        stroke_px = 0.95
     elif size <= 20:
-        stroke_px = 1.15
+        stroke_px = 1.02
     elif size <= 24:
-        stroke_px = 1.3
+        stroke_px = 1.12
     elif size <= 64:
-        stroke_px = 1.5
+        stroke_px = 1.28
     else:
-        stroke_px = size * 0.0165
+        stroke_px = size * 0.0132
     width = stroke_px / (size / 256.0)
 
     # 小尺寸整体放大 7%，让文件夹和文件在窗口标题栏/任务栏里更醒目。
@@ -146,8 +146,8 @@ def render_icon(size: int) -> Image.Image:
     _stroke(paper_draw, scale, front_flap, width)
 
     if size >= 32:
-        line_width = max(width * 0.85, 1.0)
-        for x0, x1, y in ((13, 58, 34), (13, 55, 52), (13, 45, 70)):
+        line_width = max(width * 0.78, 1.0)
+        for x0, x1, y in ((14, 54, 36), (14, 51, 54), (14, 42, 72)):
             segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 36)]
             _stroke(paper_draw, scale, segment, line_width)
 
