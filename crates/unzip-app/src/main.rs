@@ -572,6 +572,8 @@ struct AppState {
     conflict_reply: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
     /// 本次解压中用户勾选“后面都这样处理”后记住的策略；每次解压开始时清空。
     conflict_remember: Arc<Mutex<Option<ConflictChoice>>>,
+    /// 批量解压时密码弹窗的回传通道（后台线程阻塞等待用户输入或取消）。
+    batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<String>>>>>,
 }
 
 impl AppState {
@@ -597,6 +599,7 @@ impl AppState {
             ctx_target: Arc::new(Mutex::new(None)),
             conflict_reply: Arc::new(Mutex::new(None)),
             conflict_remember: Arc::new(Mutex::new(None)),
+            batch_password_reply: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -778,6 +781,12 @@ fn show_password_dialog(
 fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str) {
     if pw.is_empty() {
         ui.set_password_error("请输入密码".into());
+        return;
+    }
+    // 批量解压的密码请求：把密码交回后台线程重试，不走单文件解压流程
+    if let Some(tx) = state.batch_password_reply.lock().unwrap().take() {
+        ui.set_password_visible(false);
+        let _ = tx.send(Some(pw.to_string()));
         return;
     }
     ui.set_password_visible(false);
@@ -1390,6 +1399,7 @@ fn start_extract(
     cancel.store(false, Ordering::Relaxed);
     *state.conflict_remember.lock().unwrap() = None;
     *state.conflict_reply.lock().unwrap() = None;
+    *state.batch_password_reply.lock().unwrap() = None;
     ui.set_conflict_visible(false);
     let pw = state.password.lock().unwrap().clone();
     println!("{}", redact::log_line("开始解压", Some(&archive)));
@@ -1536,6 +1546,42 @@ fn handle_extract_result(
     }
 }
 
+/// 批量解压时向界面请求密码：弹出密码框并阻塞后台线程，等待用户输入或取消。
+/// 返回 `None` 表示用户点了取消（跳过当前压缩包）。
+fn ask_batch_password(
+    weak: slint::Weak<AppWindow>,
+    reply_slot: Arc<Mutex<Option<mpsc::Sender<Option<String>>>>>,
+    label: &str,
+    error: &str,
+) -> Option<String> {
+    // 自动化自测：环境变量提供密码时直接使用，不弹窗
+    if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
+        if !pw.is_empty() {
+            return Some(pw);
+        }
+    }
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    let w = weak;
+    let slot = reply_slot;
+    let label = label.to_string();
+    let error = error.to_string();
+    let posted = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = w.upgrade() {
+            *slot.lock().unwrap() = Some(tx);
+            ui.set_password_title(format!("「{label}」需要密码").into());
+            ui.set_password_error(error.into());
+            ui.set_password_input("".into());
+            ui.set_password_visible(true);
+            ui.set_info_visible(false);
+            ui.set_conflict_visible(false);
+        }
+    });
+    if posted.is_err() {
+        return None;
+    }
+    rx.recv().unwrap_or(None)
+}
+
 /// 批量解压：依次处理多个压缩包，各自的解压目标已确定。
 /// 不逐个打开浏览，完成后弹一次汇总；加密/损坏的归档会跳过并记录原因。
 fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) {
@@ -1556,6 +1602,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
     cancel.store(false, Ordering::Relaxed);
     *state.conflict_remember.lock().unwrap() = None;
     *state.conflict_reply.lock().unwrap() = None;
+    *state.batch_password_reply.lock().unwrap() = None;
 
     std::thread::spawn(move || {
         let conflict_resolver = make_conflict_resolver(
@@ -1593,42 +1640,83 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
             }
             println!("{}", redact::log_line("开始批量解压", Some(&item.archive)));
 
-            let mut opts = ExtractOptions::new(&item.dest);
-            opts.overwrite = OverwritePolicy::Ask;
-            opts.conflict_resolver = Some(&conflict_resolver);
             let dest_existed = item.dest.exists();
-            let mut last_update = Instant::now() - Duration::from_secs(1);
-            let weak_progress = weak.clone();
-            let cancel_cb = cancel.clone();
-            let mut cb = |p: &formats::Progress| -> bool {
-                if cancel_cb.load(Ordering::Relaxed) {
-                    return false;
+            let mut password: Option<String> = None;
+            let mut password_skipped = false;
+            let mut attempts = 0u32;
+            let outcome: Result<formats::ExtractSummary, UnzipError> = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break Err(UnzipError::Cancelled);
                 }
-                if last_update.elapsed() >= Duration::from_millis(100) {
-                    last_update = Instant::now();
-                    let frac = if p.bytes_total > 0 {
-                        (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
-                    } else if p.files_total > 0 {
-                        (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
-                    let cur = p.current_name.clone();
-                    let w = weak_progress.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = w.upgrade() {
-                            ui.set_progress(overall);
-                            ui.set_status_text(
-                                format!("正在批量解压 ({}/{})：{}", idx + 1, total, cur).into(),
-                            );
-                        }
-                    });
+                let mut opts = ExtractOptions::new(&item.dest);
+                opts.overwrite = OverwritePolicy::Ask;
+                opts.conflict_resolver = Some(&conflict_resolver);
+                opts.password = password.as_deref();
+                let mut last_update = Instant::now() - Duration::from_secs(1);
+                let weak_progress = weak.clone();
+                let cancel_cb = cancel.clone();
+                let mut cb = |p: &formats::Progress| -> bool {
+                    if cancel_cb.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_update.elapsed() >= Duration::from_millis(100) {
+                        last_update = Instant::now();
+                        let frac = if p.bytes_total > 0 {
+                            (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+                        } else if p.files_total > 0 {
+                            (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
+                        let cur = p.current_name.clone();
+                        let w = weak_progress.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = w.upgrade() {
+                                ui.set_progress(overall);
+                                ui.set_status_text(
+                                    format!("正在批量解压 ({}/{})：{}", idx + 1, total, cur).into(),
+                                );
+                            }
+                        });
+                    }
+                    true
+                };
+                let result = formats::extract(&item.archive, &opts, Some(&mut cb));
+                let need_password = matches!(
+                    &result,
+                    Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword)
+                );
+                if !need_password {
+                    break result;
                 }
-                true
+                let wrong = matches!(&result, Err(UnzipError::WrongPassword));
+                attempts += 1;
+                if attempts > 5 {
+                    break result;
+                }
+                let password_error = if wrong {
+                    "密码不对，请重新输入".to_string()
+                } else {
+                    String::new()
+                };
+                match ask_batch_password(
+                    weak.clone(),
+                    state2.batch_password_reply.clone(),
+                    &name,
+                    &password_error,
+                ) {
+                    Some(pw) => {
+                        password = Some(pw);
+                    }
+                    None => {
+                        password_skipped = true;
+                        break Err(UnzipError::Cancelled);
+                    }
+                }
             };
 
-            match formats::extract(&item.archive, &opts, Some(&mut cb)) {
+            match outcome {
                 Ok(s) => {
                     println!(
                         "{}",
@@ -1640,12 +1728,19 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     ok_items.push((name, s.files_written));
                 }
                 Err(UnzipError::Cancelled) => {
-                    // 失败/取消时，如果目标文件夹是本次新建且还是空的，就顺手清掉
                     if !dest_existed && item.dest.is_dir() {
                         let _ = std::fs::remove_dir_all(&item.dest);
                     }
-                    cancelled = true;
-                    break;
+                    if password_skipped {
+                        println!(
+                            "{}",
+                            redact::log_line("批量解压跳过：需要密码", Some(&item.archive))
+                        );
+                        fail_items.push((name, "需要密码，已跳过".to_string()));
+                    } else {
+                        cancelled = true;
+                        break;
+                    }
                 }
                 Err(e) => {
                     if !dest_existed && item.dest.is_dir() {
@@ -1657,7 +1752,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     );
                     let reason = match e {
                         UnzipError::PasswordRequired | UnzipError::WrongPassword => {
-                            "需要密码，请单独打开后解压".to_string()
+                            "密码不正确，已跳过".to_string()
                         }
                         UnzipError::RarEncrypted => "加密的 RAR 暂不支持".to_string(),
                         UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
@@ -1941,6 +2036,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_password_cancelled(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_password_visible(false);
+            // 批量解压时点取消：只跳过当前这个压缩包
+            if let Some(tx) = state.batch_password_reply.lock().unwrap().take() {
+                let _ = tx.send(None);
+                return;
+            }
             *state.password.lock().unwrap() = None;
             *state.pending.lock().unwrap() = None;
             ui.set_status_text("已取消输入密码".into());
@@ -2480,7 +2580,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  4. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
                  5. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
                  6. 也支持在资源管理器里右键压缩包直接解压。\n\
-                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。",
+                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。批量解压遇到加密包会弹密码框，点取消只跳过当前包。",
             );
         });
     }
