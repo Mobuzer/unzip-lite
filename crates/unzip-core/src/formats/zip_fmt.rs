@@ -63,6 +63,35 @@ fn refine_split_err(path: &Path, e: UnzipError) -> UnzipError {
     e
 }
 
+fn zip_entry_modified(entry: &zip::read::ZipFileEntry<'_>) -> Option<i64> {
+    let dt = entry.last_modified()?;
+    let t = crate::timeutil::from_local_civil(
+        dt.year() as i32,
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )?;
+    crate::timeutil::unix_seconds(t)
+}
+
+fn zip_method_label(m: zip::CompressionMethod) -> String {
+    let name = match m {
+        zip::CompressionMethod::Stored => "存储",
+        zip::CompressionMethod::Deflated => "Deflate",
+        zip::CompressionMethod::Deflate64 => "Deflate64",
+        zip::CompressionMethod::Bzip2 => "BZIP2",
+        zip::CompressionMethod::Aes => "AES",
+        zip::CompressionMethod::Zstd => "ZSTD",
+        zip::CompressionMethod::Lzma => "LZMA",
+        zip::CompressionMethod::Xz => "XZ",
+        zip::CompressionMethod::Ppmd => "PPMd",
+        _ => return format!("{m:?}"),
+    };
+    name.to_string()
+}
+
 pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<EntryInfo>, UnzipError> {
     let file = File::open(path)?;
     let zip = ZipArchive::new(file)
@@ -78,6 +107,9 @@ pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<Entr
             size: entry.size(),
             size_known: true,
             compressed_size: Some(entry.compressed_size()),
+            modified: zip_entry_modified(&entry),
+            crc32: Some(entry.crc32()),
+            method: Some(zip_method_label(entry.compression())),
             is_dir: entry.is_dir(),
             encrypted: entry.encrypted(),
             note,

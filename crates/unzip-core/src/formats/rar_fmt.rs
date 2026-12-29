@@ -42,6 +42,19 @@ fn map_err(e: RarError) -> UnzipError {
     }
 }
 
+fn rar_method_label(m: rar_reader::Method) -> String {
+    match m {
+        rar_reader::Method::Store => "存储".to_string(),
+        rar_reader::Method::Fastest => "最快".to_string(),
+        rar_reader::Method::Fast => "较快".to_string(),
+        rar_reader::Method::Normal => "标准".to_string(),
+        rar_reader::Method::Good => "较好".to_string(),
+        rar_reader::Method::Best => "最好".to_string(),
+        rar_reader::Method::Unknown(n) => format!("方法 {n}"),
+        _ => "其他".to_string(),
+    }
+}
+
 pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
     let archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
     let mut out = Vec::with_capacity(archive.entries().len());
@@ -58,12 +71,19 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
         } else {
             Some(notes.join(" · "))
         };
+        let crc32 = match e.checksum {
+            Some(rar_reader::Checksum::Crc32(v)) => Some(v),
+            _ => None,
+        };
         out.push(EntryInfo {
             index: i,
             name: e.name.replace('\\', "/"),
             size: e.size,
             size_known: true,
             compressed_size: Some(e.packed_size),
+            modified: e.modified.and_then(rar_mtime).and_then(crate::timeutil::unix_seconds),
+            crc32,
+            method: Some(rar_method_label(e.method)),
             is_dir: e.is_dir(),
             encrypted: e.encrypted,
             note,

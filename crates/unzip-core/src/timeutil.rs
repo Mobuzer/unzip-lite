@@ -30,6 +30,14 @@ pub(crate) fn from_filetime(ft: u64) -> Option<SystemTime> {
     }
 }
 
+/// 把 `SystemTime` 转成 UNIX 秒，供界面展示修改时间；越界值返回 `None`。
+pub(crate) fn unix_seconds(t: SystemTime) -> Option<i64> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
 /// 把 UNIX 秒（可带纳秒）转成 `SystemTime`。
 pub(crate) fn from_unix(secs: i64, nanos: u32) -> Option<SystemTime> {
     let nanos = nanos.min(999_999_999);

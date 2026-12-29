@@ -188,6 +188,25 @@ fn local_datetime(_t: SystemTime) -> Option<LocalDateTime> {
     None
 }
 
+/// 把 `SystemTime` 格式化成列表里的“YYYY-MM-DD HH:mm”（本机时区）。
+fn format_local_datetime(t: SystemTime) -> String {
+    match local_datetime(t) {
+        Some(d) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            d.year, d.month, d.day, d.hour, d.minute
+        ),
+        None => "—".to_string(),
+    }
+}
+
+/// 把压缩包记录的 UNIX 秒（UTC）转成本机时区的展示文本。
+fn format_unix_local(secs: i64) -> String {
+    if secs < 0 {
+        return "—".to_string();
+    }
+    format_local_datetime(SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64))
+}
+
 #[cfg(windows)]
 fn local_today() -> Option<(u16, u16, u16)> {
     let mut now: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -593,6 +612,33 @@ fn normalize_entry_name(name: &str) -> String {
     }
 }
 
+/// 构造一条没有压缩包元数据的行（文件夹、盘符，或本机文件的基础部分）。
+fn simple_row(
+    name: String,
+    size_text: String,
+    note: String,
+    path: String,
+    is_dir: bool,
+) -> EntryRow {
+    let note_detail = note.clone();
+    EntryRow {
+        name: name.into(),
+        size_text: size_text.into(),
+        note: note.into(),
+        encrypted: false,
+        path: path.into(),
+        is_dir,
+        clickable: true,
+        selected: false,
+        packed_text: "—".into(),
+        modified_text: "—".into(),
+        crc_text: "—".into(),
+        method_text: "—".into(),
+        encrypted_text: "—".into(),
+        note_detail: note_detail.into(),
+    }
+}
+
 fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
     EntryRow {
         name: display.into(),
@@ -614,6 +660,37 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         is_dir: e.is_dir,
         clickable: true,
         selected: false,
+        packed_text: if e.is_dir {
+            "—".into()
+        } else {
+            match e.compressed_size {
+                Some(v) => format_size(v).into(),
+                None => "—".into(),
+            }
+        },
+        modified_text: e
+            .modified
+            .map(format_unix_local)
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        crc_text: e
+            .crc32
+            .map(|c| format!("{c:08X}"))
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        method_text: if e.is_dir {
+            "—".into()
+        } else {
+            e.method.clone().unwrap_or_else(|| "—".into()).into()
+        },
+        encrypted_text: if e.is_dir {
+            "—".into()
+        } else if e.encrypted {
+            "是".into()
+        } else {
+            "否".into()
+        },
+        note_detail: e.note.clone().unwrap_or_default().into(),
     }
 }
 
@@ -710,16 +787,13 @@ fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
     let mut out: Vec<EntryRow> = Vec::new();
     for seg in dirs.keys() {
         let path = format!("{prefix}{seg}");
-        out.push(EntryRow {
-            name: seg.clone().into(),
-            size_text: "文件夹".into(),
-            note: "".into(),
-            encrypted: false,
-            path: path.into(),
-            is_dir: true,
-            clickable: true,
-            selected: false,
-        });
+        out.push(simple_row(
+            seg.clone(),
+            "文件夹".into(),
+            "".into(),
+            path,
+            true,
+        ));
     }
     files.sort_by_cached_key(|e| normalize_entry_name(&e.name));
     for e in files {
@@ -863,15 +937,14 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     let Some(dir) = dir else {
         return available_drives()
             .into_iter()
-            .map(|(c, label)| EntryRow {
-                name: label.into(),
-                size_text: "磁盘".into(),
-                note: "".into(),
-                encrypted: false,
-                path: format!("{c}:\\").into(),
-                is_dir: true,
-                clickable: true,
-                selected: false,
+            .map(|(c, label)| {
+                simple_row(
+                    label,
+                    "磁盘".into(),
+                    "".into(),
+                    format!("{c}:\\"),
+                    true,
+                )
             })
             .collect();
     };
@@ -897,34 +970,45 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     files.sort_by_cached_key(|a| a.0.to_lowercase());
     let mut out: Vec<EntryRow> = Vec::new();
     for (name, path) in dirs {
-        out.push(EntryRow {
-            name: name.into(),
-            size_text: "文件夹".into(),
-            note: "".into(),
-            encrypted: false,
-            path: path.to_string_lossy().into_owned().into(),
-            is_dir: true,
-            clickable: true,
-            selected: false,
-        });
+        let mut row = simple_row(
+            name,
+            "文件夹".into(),
+            "".into(),
+            path.to_string_lossy().into_owned(),
+            true,
+        );
+        row.modified_text = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(format_local_datetime)
+            .unwrap_or_else(|| "—".into())
+            .into();
+        out.push(row);
     }
     for (name, path) in files {
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let md = std::fs::metadata(&path).ok();
+        let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_text = md
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(format_local_datetime)
+            .unwrap_or_else(|| "—".into());
         let arc = is_archive_file(&path);
-        out.push(EntryRow {
-            name: name.into(),
-            size_text: format_size(size).into(),
-            note: if arc {
-                "压缩包 · 双击打开".into()
-            } else {
-                "".into()
-            },
-            encrypted: false,
-            path: path.to_string_lossy().into_owned().into(),
-            is_dir: false,
-            clickable: true,
-            selected: false,
-        });
+        let note = if arc {
+            "压缩包 · 双击打开".to_string()
+        } else {
+            String::new()
+        };
+        let mut row = simple_row(
+            name,
+            format_size(size),
+            note,
+            path.to_string_lossy().into_owned(),
+            false,
+        );
+        row.modified_text = modified_text.into();
+        row.encrypted_text = "否".into();
+        out.push(row);
     }
     out
 }
@@ -1174,6 +1258,8 @@ struct AppState {
     sort_desc: Arc<Mutex<bool>>,
     /// 是否记住「解压到单独的文件夹」勾选状态（保存在本机设置文件）。
     extract_subfolder: Arc<Mutex<bool>>,
+    /// 列表是否使用详细信息视图（保存在本机设置文件）。
+    detail_view: Arc<Mutex<bool>>,
     /// 上一次选择解压位置的父目录，下次打开文件夹选择框时从这里开始。
     last_extract_dir: Arc<Mutex<Option<PathBuf>>>,
     /// 上一次打开压缩包所在目录，下次「打开」对话框从这里开始。
@@ -1194,6 +1280,7 @@ struct WindowGeometry {
 
 struct LoadedSettings {
     subfolder: bool,
+    detail_view: bool,
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
@@ -1209,6 +1296,7 @@ fn settings_file_path() -> Option<PathBuf> {
 fn load_settings_file() -> LoadedSettings {
     let mut out = LoadedSettings {
         subfolder: true,
+        detail_view: false,
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
@@ -1225,6 +1313,8 @@ fn load_settings_file() -> LoadedSettings {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("extract_subfolder=") {
                     out.subfolder = v.trim() != "0";
+                } else if let Some(v) = line.strip_prefix("detail_view=") {
+                    out.detail_view = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -1273,12 +1363,14 @@ fn save_settings_file(state: &AppState) {
         let _ = std::fs::create_dir_all(dir);
     }
     let sub = *state.extract_subfolder.lock().unwrap();
+    let detail = *state.detail_view.lock().unwrap();
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
+        if detail { 1 } else { 0 },
         last,
         last_open
     );
@@ -1304,6 +1396,7 @@ impl AppState {
     fn new() -> Self {
         let loaded = load_settings_file();
         let subfolder = loaded.subfolder;
+        let detail_view = loaded.detail_view;
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
@@ -1338,6 +1431,7 @@ impl AppState {
             sort_key: Arc::new(Mutex::new("name".to_string())),
             sort_desc: Arc::new(Mutex::new(false)),
             extract_subfolder: Arc::new(Mutex::new(subfolder)),
+            detail_view: Arc::new(Mutex::new(detail_view)),
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
@@ -1992,6 +2086,85 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
     }
 }
 
+/// 压缩包格式短标签（ZIP、7Z、TAR.GZ…），用于信息条展示。
+fn archive_kind_label(path: &Path) -> String {
+    if let Ok(f) = formats::detect_format(path) {
+        return f.label().to_string();
+    }
+    // 分卷首卷：xxx.zip.001
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some(base) = name.strip_suffix(".001") {
+        if let Ok(f) = formats::detect_format(Path::new(base)) {
+            return f.label().to_string();
+        }
+    }
+    "压缩包".to_string()
+}
+
+/// 生成压缩包信息条：格式 · 文件数 · 文件夹数 · 加密数 · 解压后 · 压缩后 · 压缩率。
+fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
+    let files: Vec<&formats::EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
+    let dirs = entries.iter().filter(|e| e.is_dir).count();
+    let encrypted = files.iter().filter(|e| e.encrypted).count();
+    let unpacked: u64 = files
+        .iter()
+        .filter(|e| e.size_known)
+        .map(|e| e.size)
+        .fold(0u64, u64::saturating_add);
+    let any_unknown = files.iter().any(|e| !e.size_known);
+    let unpacked_text = if files.is_empty() {
+        "0 B".to_string()
+    } else if any_unknown && unpacked == 0 {
+        "未知".to_string()
+    } else if any_unknown {
+        format!("≥ {}", format_size(unpacked))
+    } else {
+        format_size(unpacked)
+    };
+
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let packed_sum: u64 = files
+        .iter()
+        .filter_map(|e| e.compressed_size)
+        .fold(0u64, u64::saturating_add);
+    let all_packed = !files.is_empty() && files.iter().all(|e| e.compressed_size.is_some());
+    let packed = if all_packed && packed_sum > 0 {
+        packed_sum
+    } else if file_len > 0 {
+        file_len
+    } else if all_packed {
+        packed_sum
+    } else {
+        0
+    };
+    let packed_text = if packed > 0 {
+        format_size(packed)
+    } else if files.is_empty() && file_len == 0 {
+        "—".to_string()
+    } else {
+        "0 B".to_string()
+    };
+    let ratio_text = if !files.is_empty() && !any_unknown && unpacked > 0 && packed > 0 {
+        format!("{:.1}%", packed as f64 * 100.0 / unpacked as f64)
+    } else {
+        "—".to_string()
+    };
+
+    format!(
+        "{} · {} 个文件 · {} 个文件夹 · 加密 {} · 解压后 {} · 压缩后 {} · 压缩率 {}",
+        archive_kind_label(path),
+        files.len(),
+        dirs,
+        encrypted,
+        unpacked_text,
+        packed_text,
+        ratio_text
+    )
+}
+
 /// 打开一个压缩包：后台线程读列表，完成后回主线程刷新界面；需要密码时弹窗并重试。
 fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     // 每次打开分配一个递增序号；后台读取完成时如果已有更新的打开请求，就丢弃旧结果。
@@ -2116,15 +2289,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                             }
                         }
                     }
-                    let encrypted = entries.iter().filter(|e| e.encrypted).count();
-                    let dirs = entries.iter().filter(|e| e.is_dir).count();
-                    let meta = format!(
-                        "{} 个条目（{} 个文件，{} 个文件夹，{} 个加密）",
-                        entries.len(),
-                        entries.len() - dirs,
-                        dirs,
-                        encrypted
-                    );
+                    let meta = archive_summary_meta(&path, &entries);
                     ui.set_archive_meta(meta.into());
                     *state2.entries_all.lock().unwrap() = entries.clone();
                     *state2.current_dir.lock().unwrap() = restore_dir;
@@ -4416,10 +4581,18 @@ fn main() -> Result<(), slint::PlatformError> {
     cleanup_old_previews();
     let start_mode = parse_args();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
+    ui.set_detail_view(*state.detail_view.lock().unwrap());
     {
         let state = state.clone();
         ui.on_subfolder_toggled(move |v| {
             *state.extract_subfolder.lock().unwrap() = v;
+            save_settings_file(&state);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_detail_view_toggled(move |v| {
+            *state.detail_view.lock().unwrap() = v;
             save_settings_file(&state);
         });
     }
@@ -5785,6 +5958,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     is_dir: false,
                     clickable: false,
                     selected: false,
+                    packed_text: format_size((i as u64 + 1) * 512).into(),
+                    modified_text: "2026-12-29 12:00".into(),
+                    crc_text: format!("{:08X}", (i as u32).wrapping_mul(2654435761)).into(),
+                    method_text: "Deflate".into(),
+                    encrypted_text: if i % 97 == 0 { "是".into() } else { "否".into() },
+                    note_detail: "".into(),
                 });
             }
             let t0 = Instant::now();
@@ -5825,6 +6004,9 @@ mod tests {
             size,
             size_known: true,
             compressed_size: None,
+            modified: None,
+            crc32: None,
+            method: None,
             is_dir,
             encrypted: false,
             note: None,

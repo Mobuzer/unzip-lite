@@ -9,6 +9,13 @@ export struct EntryRow {
     is-dir: bool,
     clickable: bool,
     selected: bool,
+    // 详细信息视图的附加列（简洁视图不显示）
+    packed-text: string,
+    modified-text: string,
+    crc-text: string,
+    method-text: string,
+    encrypted-text: string,
+    note-detail: string,
 }
 
 export struct CtxItem {
@@ -375,6 +382,9 @@ export component AppWindow inherits Window {
     in property <string> sort-key;
     in property <bool> sort-desc;
     callback sort-requested(string);
+    // 简洁视图 / 详细信息视图（类似 7-Zip，显示压缩后大小、修改时间、CRC-32、压缩方式等）
+    in-out property <bool> detail-view: false;
+    callback detail-view-toggled(bool);
     // 当前是否可以解压：已打开压缩包，或在本机列表里选中了压缩包
     in property <bool> can-extract;
     // 当前选中的条目路径（由界面即时更新，避免每次单击都重建列表）
@@ -807,6 +817,12 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            MonoButton {
+                width: 92px;
+                text: root.detail-view ? "简洁视图" : "详细信息";
+                enabled: !root.busy;
+                clicked => { keys.focus(); root.detail-view = !root.detail-view; root.detail-view-toggled(root.detail-view); }
+            }
             MonoLineEdit {
                 width: 200px;
                 placeholder: "搜索文件名…";
@@ -983,9 +999,9 @@ export component AppWindow inherits Window {
                     spacing: 6px;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 0px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
                         Rectangle {
                             horizontal-stretch: 1;
                             height: 18px;
@@ -1002,8 +1018,8 @@ export component AppWindow inherits Window {
                                 clicked => { root.sort-requested("name"); }
                             }
                         }
-                        Text { text: "备注"; font-size: 12px; color: #666666; width: 150px; vertical-alignment: center; }
-                        Rectangle {
+                        if !root.detail-view : Text { text: "备注"; font-size: 12px; color: #666666; width: 150px; vertical-alignment: center; }
+                        if !root.detail-view : Rectangle {
                             width: 96px;
                             height: 18px;
                             Text {
@@ -1020,6 +1036,29 @@ export component AppWindow inherits Window {
                                 clicked => { root.sort-requested("size"); }
                             }
                         }
+                        if root.detail-view : Rectangle {
+                            width: 76px;
+                            height: 18px;
+                            Text {
+                                text: "大小" + (root.sort-key == "size" ? (root.sort-desc ? " ↓" : " ↑") : "");
+                                font-size: 12px;
+                                color: root.sort-key == "size" ? #111111 : #666666;
+                                width: parent.width;
+                                height: parent.height;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.sort-requested("size"); }
+                            }
+                        }
+                        if root.detail-view : Text { text: "压缩后"; font-size: 12px; color: #666666; width: 76px; horizontal-alignment: right; vertical-alignment: center; }
+                        if root.detail-view : Text { text: "修改时间"; font-size: 12px; color: #666666; width: 112px; vertical-alignment: center; }
+                        if root.detail-view : Text { text: "CRC-32"; font-size: 12px; color: #666666; width: 82px; vertical-alignment: center; }
+                        if root.detail-view : Text { text: "方式"; font-size: 12px; color: #666666; width: 66px; vertical-alignment: center; }
+                        if root.detail-view : Text { text: "加密"; font-size: 12px; color: #666666; width: 44px; horizontal-alignment: center; vertical-alignment: center; }
+                        if root.detail-view : Text { text: "备注"; font-size: 12px; color: #666666; width: 110px; vertical-alignment: center; }
                     }
                     Rectangle { height: 1px; background: #ececec; }
 
@@ -1058,7 +1097,7 @@ export component AppWindow inherits Window {
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
                                     }
-                                    Text {
+                                    if !root.detail-view : Text {
                                         text: row.note;
                                         font-size: 11px;
                                         color: #555555;
@@ -1066,12 +1105,67 @@ export component AppWindow inherits Window {
                                         overflow: elide;
                                         vertical-alignment: center;
                                     }
-                                    Text {
+                                    if !root.detail-view : Text {
                                         text: row.size-text;
                                         font-size: 12px;
                                         color: #666666;
                                         width: 96px;
                                         horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.size-text;
+                                        font-size: 12px;
+                                        color: #555555;
+                                        width: 76px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.packed-text;
+                                        font-size: 12px;
+                                        color: #777777;
+                                        width: 76px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.modified-text;
+                                        font-size: 11px;
+                                        color: #666666;
+                                        width: 112px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.crc-text;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #666666;
+                                        width: 82px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.method-text;
+                                        font-size: 11px;
+                                        color: #666666;
+                                        width: 66px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.encrypted-text;
+                                        font-size: 11px;
+                                        color: row.encrypted ? #111111 : #888888;
+                                        width: 44px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.detail-view : Text {
+                                        text: row.note-detail;
+                                        font-size: 11px;
+                                        color: #777777;
+                                        width: 110px;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                 }

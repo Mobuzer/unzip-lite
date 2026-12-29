@@ -526,6 +526,12 @@ pub struct EntryInfo {
     /// 是否知道确切的解压后大小；单文件流等无法从元数据得知时为 false，界面显示“未知”而不是“0 B”。
     pub size_known: bool,
     pub compressed_size: Option<u64>,
+    /// 修改时间（UNIX 秒，UTC）；压缩包未记录时为空。
+    pub modified: Option<i64>,
+    /// 未压缩数据的 CRC-32；格式不提供或不是 CRC 校验时为空。
+    pub crc32: Option<u32>,
+    /// 压缩方式（如“存储”“Deflate”“BZIP2”）；格式无法逐条得知时为空。
+    pub method: Option<String>,
     pub is_dir: bool,
     pub encrypted: bool,
     /// 附加说明（例如“文件名按 GBK 解码”）。
@@ -1035,6 +1041,39 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name} 用正确密码应通过：{e}"));
             assert!(s.files_checked >= 1, "{name}");
         }
+    }
+
+    #[test]
+    fn list_reports_detail_metadata() {
+        let zip = list(&fixture("zip_plain.zip"), None).unwrap();
+        assert!(
+            zip.iter()
+                .any(|e| !e.is_dir && e.modified.is_some() && e.crc32.is_some() && e.method.is_some()),
+            "ZIP 列表应带修改时间、CRC-32 和压缩方式：{zip:?}"
+        );
+        let sz = list(&fixture("sevenz_plain.7z"), None).unwrap();
+        assert!(
+            sz.iter().any(|e| !e.is_dir && e.modified.is_some() && e.crc32.is_some()),
+            "7Z 列表应带修改时间和 CRC：{sz:?}"
+        );
+        for name in ["rar5_compressed.rar", "tar_plain.tar", "tar_gz.tar.gz"] {
+            let es = list(&fixture(name), None).unwrap();
+            assert!(
+                es.iter()
+                    .any(|e| !e.is_dir && e.modified.is_some() && e.method.is_some()),
+                "{name} 列表应带修改时间和压缩方式：{es:?}"
+            );
+        }
+        let rar = list(&fixture("rar5_compressed.rar"), None).unwrap();
+        assert!(
+            rar.iter().any(|e| !e.is_dir && e.crc32.is_some()),
+            "RAR5 列表应带 CRC-32：{rar:?}"
+        );
+        let gz = list(&fixture("single_hello.txt.gz"), None).unwrap();
+        assert_eq!(gz.len(), 1);
+        assert!(gz[0].compressed_size.is_some());
+        assert_eq!(gz[0].method.as_deref(), Some("GZIP"));
+        assert!(gz[0].crc32.is_some(), "GZ 应能从尾部读出 CRC-32");
     }
 
     #[test]

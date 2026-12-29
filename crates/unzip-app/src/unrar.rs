@@ -389,6 +389,10 @@ fn parse_lt(text: &str) -> Vec<EntryInfo> {
                 size: *size,
                 size_known: true,
                 compressed_size: *packed,
+                modified: None,
+                crc32: None,
+                // 外置 UnRAR 的详细列表不给出逐条压缩方式，详细信息里显示“—”
+                method: None,
                 is_dir,
                 encrypted: *encrypted,
                 note: if ty

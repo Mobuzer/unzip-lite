@@ -44,6 +44,15 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<EntryInfo>, Unzip
             size: f.size,
             size_known: true,
             compressed_size: Some(f.compressed_size),
+            modified: if f.has_last_modified_date {
+                crate::timeutil::from_filetime(u64::from(f.last_modified_date))
+                    .and_then(crate::timeutil::unix_seconds)
+            } else {
+                None
+            },
+            crc32: if f.has_crc { Some(f.crc as u32) } else { None },
+            // sevenz-rust2 按文件夹记录编码器，不逐条暴露压缩方式；详细信息里显示“—”
+            method: None,
             is_dir: f.is_directory,
             encrypted: archive.is_file_encrypted(i),
             note: None,

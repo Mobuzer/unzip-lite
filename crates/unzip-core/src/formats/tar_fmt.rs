@@ -38,6 +38,17 @@ fn entry_path(entry: &tar::Entry<'_, Box<dyn Read>>) -> Result<String, UnzipErro
     Ok(p.to_string_lossy().replace('\\', "/"))
 }
 
+fn compression_method_label(format: Format) -> &'static str {
+    match format {
+        Format::Tar => "存储",
+        Format::TarGz | Format::Gz => "GZIP",
+        Format::TarBz2 | Format::Bz2 => "BZIP2",
+        Format::TarXz | Format::Xz => "XZ",
+        Format::TarZst | Format::Zst => "ZSTD",
+        _ => "—",
+    }
+}
+
 pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
     let format = detect_format(path)?;
     let reader = open_decoder(path, format)?;
@@ -51,12 +62,20 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
         let is_dir = kind.is_dir();
         let is_link = kind.is_symlink() || kind.is_hard_link();
         let size = header.size().unwrap_or(0);
+        let modified = header
+            .mtime()
+            .ok()
+            .filter(|&s| s > 0)
+            .and_then(|s| i64::try_from(s).ok());
         out.push(EntryInfo {
             index: i,
             name,
             size,
             size_known: true,
             compressed_size: None,
+            modified,
+            crc32: None,
+            method: Some(compression_method_label(format).to_string()),
             is_dir,
             encrypted: false,
             note: if is_link {
@@ -174,7 +193,18 @@ pub fn list_single(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
         name: single_output_name(path),
         size: known_size.unwrap_or(0),
         size_known: known_size.is_some(),
-        compressed_size: None,
+        compressed_size: std::fs::metadata(path).ok().map(|m| m.len()),
+        modified: if format == Format::Gz {
+            gz_header_mtime(path)
+        } else {
+            None
+        },
+        crc32: if format == Format::Gz {
+            gz_trailer_crc(path)
+        } else {
+            None
+        },
+        method: Some(compression_method_label(format).to_string()),
         is_dir: false,
         encrypted: false,
         note: Some(if known_size.is_some() {
@@ -183,6 +213,36 @@ pub fn list_single(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
             "解压后确定大小".to_string()
         }),
     }])
+}
+
+/// 读取 GZ 头部的原始修改时间（MTIME，UNIX 秒）；0 表示未记录。
+fn gz_header_mtime(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let mut hdr = [0u8; 10];
+    file.read_exact(&mut hdr).ok()?;
+    if hdr[0] != 0x1f || hdr[1] != 0x8b {
+        return None;
+    }
+    let m = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if m == 0 {
+        None
+    } else {
+        Some(m as i64)
+    }
+}
+
+/// 读取 GZ 尾部 CRC32（ISIZE 前 4 字节），仅用于详细信息展示。
+fn gz_trailer_crc(path: &Path) -> Option<u32> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 18 {
+        return None;
+    }
+    file.seek(SeekFrom::End(-8)).ok()?;
+    let mut buf = [0u8; 4];
+    file.read_exact(&mut buf).ok()?;
+    Some(u32::from_le_bytes(buf))
 }
 
 /// 读取 GZ 尾部 ISIZE（解压后大小 mod 2^32）。文件过短或读取失败时返回 None。
