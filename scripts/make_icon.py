@@ -1,12 +1,12 @@
 """生成 UnzipLite 的图标资源。
 
 设计含义：
-- 文件夹：解压到文件夹，对应默认的「解压到单独的文件夹」；
-- 拉链：压缩包 / 解压软件本身；
-- 向下箭头：把内容从压缩包里解出来。
+- 带拉链的压缩包：UnzipLite 处理的压缩归档；
+- 从拉链开口露出的文件：压缩包里被解出来的内容。
+不使用箭头等通用下载符号，也不加入文件夹，让画面只表达「压缩包 + 文件」。
 
-图标使用透明底、近方形构图、细描边。16–32 像素的窗口/任务栏小图标省略拉链，
-只保留文件夹和箭头，避免小尺寸下糊成一团；48 像素起显示完整拉链细节。
+图标使用透明底、近方形构图、细描边。16–32 像素的窗口/任务栏小图标放大文件、
+省略拉链细节，避免小尺寸下糊成一团；48 像素起显示完整拉链与滑块。
 运行：python scripts/make_icon.py
 依赖：Pillow
 """
@@ -36,22 +36,6 @@ def _arc(cx: float, cy: float, radius: float, a0: float, a1: float, steps: int =
     ]
 
 
-def _folder_path():
-    """文件夹外轮廓（256 坐标系）。顶部保留标签，其余转角圆角。"""
-    x0, x1 = 34, 222
-    y_top, y_tab, y_bottom = 76, 48, 216
-    radius = 24
-    pts = [(x0 + radius, y_bottom)]
-    pts += _arc(x0 + radius, y_bottom - radius, radius, 90, 180)
-    pts += [(x0, y_tab + 12)]
-    pts += _arc(x0 + 12, y_tab + 12, 12, 180, 270)
-    pts += [(x0 + 60, y_tab), (x0 + 78, y_top), (x1 - radius, y_top)]
-    pts += _arc(x1 - radius, y_top + radius, radius, 270, 360)
-    pts += [(x1, y_bottom - radius)]
-    pts += _arc(x1 - radius, y_bottom - radius, radius, 0, 90)
-    return pts
-
-
 def _stroke(draw, scale, points, width, closed=False):
     pts = [(x * scale, y * scale) for x, y in points]
     w = max(1, round(width * scale))
@@ -72,6 +56,28 @@ def _rrect(draw, scale, x0, y0, x1, y1, radius, width):
     )
 
 
+def _package_outline(x0, x1, y0, y1, radius, gap0, gap1):
+    """压缩包外轮廓，顶部留出拉链开口 gap0..gap1。"""
+    left = _arc(x0 + radius, y0 + radius, radius, 180, 270) + [(gap0, y0)]
+    right = (
+        [(gap1, y0), (x1 - radius, y0)]
+        + _arc(x1 - radius, y0 + radius, radius, 270, 360)
+        + [(x1, y1 - radius)]
+        + _arc(x1 - radius, y1 - radius, radius, 0, 90)
+        + [(x0 + radius, y1)]
+        + _arc(x0 + radius, y1 - radius, radius, 90, 180)
+        + [(x0, y0 + radius)]
+    )
+    return left, right
+
+
+def _document_outline(x0, y0, x1, y1, fold, corner=8):
+    """右上角折角的文件轮廓。"""
+    pts = [(x0 + corner, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1), (x0, y0 + corner)]
+    pts += _arc(x0 + corner, y0 + corner, corner, 180, 270, 8)
+    return pts
+
+
 def render_icon(size: int) -> Image.Image:
     supersample = 8
     canvas = Image.new("RGBA", (size * supersample, size * supersample), (0, 0, 0, 0))
@@ -84,33 +90,51 @@ def render_icon(size: int) -> Image.Image:
     elif size <= 20:
         stroke_px = 1.1
     elif size <= 24:
-        stroke_px = 1.2
+        stroke_px = 1.25
     elif size <= 32:
-        stroke_px = 1.4
+        stroke_px = 1.55
     elif size <= 64:
         stroke_px = 1.5
     else:
         stroke_px = size * 0.019
     width = stroke_px / (size / 256.0)
 
-    _stroke(draw, scale, _folder_path(), width, closed=True)
+    if size <= 32:
+        # 小图标：放大文件、简化包体，不画拉链和滑块，避免糊成一团。
+        x0, x1, y0, y1, radius = 38, 218, 100, 232, 30
+        gap0, gap1 = 82, 174
+        sx0, sx1, sy0, sy1, fold = 90, 166, 16, 120, 22
+        show_file_lines = size >= 32
+        show_zipper = False
+    else:
+        # 大图标：完整拉链压缩包 + 从中露出的文件。
+        x0, x1, y0, y1, radius = 42, 214, 90, 232, 28
+        gap0, gap1 = 92, 164
+        sx0, sx1, sy0, sy1, fold = 98, 158, 22, 112, 16
+        show_file_lines = True
+        show_zipper = True
 
-    # 拉链：只有 48 像素及以上才画，小图标省略避免糊成一团。
-    if size >= 48:
-        zx = 96
-        tooth_width = max(width * 0.8, 1.15 / (size / 256.0))
-        for i, y in enumerate((92, 106, 120, 134)):
+    left, right = _package_outline(x0, x1, y0, y1, radius, gap0, gap1)
+    _stroke(draw, scale, left, width)
+    _stroke(draw, scale, right, width)
+
+    _stroke(draw, scale, _document_outline(sx0, sy0, sx1, sy1, fold), width, closed=True)
+    _stroke(draw, scale, [(sx1 - fold, sy0), (sx1 - fold, sy0 + fold), (sx1, sy0 + fold)], width)
+    if show_file_lines:
+        line_width = max(width * 0.85, 1.0)
+        _stroke(draw, scale, [(sx0 + 14, 66), (sx1 - 16, 66)], line_width)
+        _stroke(draw, scale, [(sx0 + 14, 82), (sx1 - 24, 82)], line_width)
+
+    if show_zipper:
+        zx = 128
+        _rrect(draw, scale, zx - 16, 110, zx + 16, 128, 5, width)
+        _rrect(draw, scale, zx - 6, 128, zx + 6, 150, 4, width)
+        tooth_width = max(width * 0.85, 1.15 / (size / 256.0))
+        for i, y in enumerate((164, 178, 192, 206)):
             if i % 2 == 0:
                 _stroke(draw, scale, [(zx - 12, y), (zx, y)], tooth_width)
             else:
                 _stroke(draw, scale, [(zx, y), (zx + 12, y)], tooth_width)
-        _rrect(draw, scale, zx - 13, 144, zx + 13, 160, 5, width)
-        _rrect(draw, scale, zx - 6, 160, zx + 6, 180, 5, width)
-
-    # 解压出来的向下箭头
-    ax = 168
-    _stroke(draw, scale, [(ax, 90), (ax, 165)], width)
-    _stroke(draw, scale, [(141, 145), (ax, 184), (195, 145)], width)
 
     return canvas.resize((size, size), Image.LANCZOS)
 
