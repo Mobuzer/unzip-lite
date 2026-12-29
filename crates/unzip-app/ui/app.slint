@@ -283,6 +283,11 @@ export component AppWindow inherits Window {
     in property <string> password-title;
     in property <string> password-error;
     in-out property <string> password-input;
+    // 同名文件冲突弹窗
+    in property <bool> conflict-visible;
+    in property <string> conflict-name;
+    in-out property <bool> conflict-remember: false;
+    callback conflict-choice(string, bool);
     // 提示弹窗
     in property <bool> info-visible;
     in property <string> info-title;
@@ -937,8 +942,8 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---------- 遮罩：密码弹窗 / 提示弹窗 ----------
-    if root.password-visible || root.info-visible : Rectangle {
+    // ---------- 遮罩：密码弹窗 / 同名冲突弹窗 / 提示弹窗 ----------
+    if root.password-visible || root.info-visible || root.conflict-visible : Rectangle {
         background: #00000077;
         width: 100%;
         height: 100%;
@@ -980,6 +985,63 @@ export component AppWindow inherits Window {
                         text: "确定";
                         primary: true;
                         clicked => { root.password-confirmed(root.password-input); }
+                    }
+                }
+            }
+        }
+
+        if root.conflict-visible : Rectangle {
+            width: 500px;
+            height: 248px;
+            background: white;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #e2e2e2;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text { text: "目标位置已有同名文件"; font-size: 17px; font-weight: 600; color: #111111; }
+                Text {
+                    text: root.conflict-name;
+                    font-size: 13px;
+                    color: #333333;
+                    overflow: elide;
+                }
+                Text {
+                    text: "要怎么处理这个文件？";
+                    font-size: 13px;
+                    color: #333333;
+                }
+                MonoCheckBox {
+                    width: 230px;
+                    text: "后面遇到同名都这样处理";
+                    checked <=> root.conflict-remember;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Rectangle { horizontal-stretch: 1; }
+                    MonoButton {
+                        width: 68px;
+                        text: "取消";
+                        clicked => { root.conflict-choice("cancel", root.conflict-remember); }
+                    }
+                    MonoButton {
+                        width: 68px;
+                        text: "跳过";
+                        clicked => { root.conflict-choice("skip", root.conflict-remember); }
+                    }
+                    MonoButton {
+                        width: 68px;
+                        text: "覆盖";
+                        clicked => { root.conflict-choice("overwrite", root.conflict-remember); }
+                    }
+                    MonoButton {
+                        width: 84px;
+                        text: "保留两份";
+                        primary: true;
+                        clicked => { root.conflict-choice("rename", root.conflict-remember); }
                     }
                 }
             }

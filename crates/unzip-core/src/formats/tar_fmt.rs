@@ -96,7 +96,7 @@ pub fn extract(
 
     let reader = open_decoder(path, format)?;
     let mut archive = tar::Archive::new(reader);
-    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite, opts.conflict_resolver);
     let mut p = Progress {
         files_done: 0,
         files_total,
@@ -180,7 +180,7 @@ pub fn extract_single(
     let format = detect_format(path)?;
     let mut reader = open_decoder(path, format)?;
     let name = single_output_name(path);
-    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite, opts.conflict_resolver);
     let mut p = Progress {
         files_done: 0,
         files_total: 1,

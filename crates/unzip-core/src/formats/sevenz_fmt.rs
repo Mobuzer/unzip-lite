@@ -91,7 +91,7 @@ pub fn extract(
         }
     }
 
-    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite, opts.conflict_resolver);
     let mut p = Progress {
         files_done: 0,
         files_total,

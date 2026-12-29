@@ -83,7 +83,7 @@ pub fn extract(
         .map(|(i, _, _)| zip.by_index_data(*i).map(|e| e.size()).unwrap_or(0))
         .sum();
 
-    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite, opts.conflict_resolver);
     let mut p = Progress {
         files_done: 0,
         files_total,

@@ -108,13 +108,25 @@ pub enum OverwritePolicy {
     Rename,
 }
 
-#[derive(Debug, Clone)]
+/// 同名文件冲突时用户的选择（界面弹窗询问后用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Overwrite,
+    Skip,
+    Rename,
+    Cancel,
+}
+
+#[derive(Clone)]
 pub struct ExtractOptions<'a> {
     pub dest: &'a Path,
     pub password: Option<&'a str>,
     pub overwrite: OverwritePolicy,
     /// `None` 表示解压全部文件；`Some` 时只解压这些序号的条目。
     pub selected: Option<&'a [usize]>,
+    /// 可选：当 `overwrite` 为 [`OverwritePolicy::Ask`] 且遇到同名文件时，
+    /// 逐次询问用户怎么处理；为 `None` 时直接返回 [`UnzipError::Conflict`]。
+    pub conflict_resolver: Option<&'a dyn Fn(&str) -> ConflictChoice>,
 }
 
 impl<'a> ExtractOptions<'a> {
@@ -124,6 +136,7 @@ impl<'a> ExtractOptions<'a> {
             password: None,
             overwrite: OverwritePolicy::Ask,
             selected: None,
+            conflict_resolver: None,
         }
     }
 }
@@ -189,14 +202,20 @@ pub fn extract(
 pub(crate) struct ExtractSink<'a> {
     root: &'a Path,
     policy: OverwritePolicy,
+    resolver: Option<&'a dyn Fn(&str) -> ConflictChoice>,
     pub summary: ExtractSummary,
 }
 
 impl<'a> ExtractSink<'a> {
-    pub fn new(root: &'a Path, policy: OverwritePolicy) -> Self {
+    pub fn new(
+        root: &'a Path,
+        policy: OverwritePolicy,
+        resolver: Option<&'a dyn Fn(&str) -> ConflictChoice>,
+    ) -> Self {
         Self {
             root,
             policy,
+            resolver,
             summary: ExtractSummary::default(),
         }
     }
@@ -222,9 +241,21 @@ impl<'a> ExtractSink<'a> {
                     return Ok(None);
                 }
                 OverwritePolicy::Rename => target = unique_target(&target),
-                OverwritePolicy::Ask => {
-                    return Err(UnzipError::Conflict(rel.display().to_string()));
-                }
+                OverwritePolicy::Ask => match self.resolver {
+                    Some(resolve) => {
+                        let display = rel.display().to_string();
+                        match resolve(&display) {
+                            ConflictChoice::Overwrite => {}
+                            ConflictChoice::Skip => {
+                                self.summary.files_skipped += 1;
+                                return Ok(None);
+                            }
+                            ConflictChoice::Rename => target = unique_target(&target),
+                            ConflictChoice::Cancel => return Err(UnzipError::Cancelled),
+                        }
+                    }
+                    None => return Err(UnzipError::Conflict(rel.display().to_string())),
+                },
             }
         }
         if let Some(parent) = target.parent() {

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use unzip_core::formats::{extract, list, ExtractOptions, OverwritePolicy};
+use unzip_core::formats::{extract, list, ConflictChoice, ExtractOptions, OverwritePolicy};
 use unzip_core::UnzipError;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -151,6 +151,64 @@ fn extracts_only_selected_entries() {
     assert!(dest2.join("docs/a.txt").exists());
     assert!(!dest2.join("docs/b.txt").exists());
     assert!(!dest2.join("other.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conflict_resolver_handles_each_choice() {
+    let dir = temp_dir("conflict");
+    let zip_path = dir.join("two.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("a.txt", opts).unwrap();
+        zip.write_all(b"new-a").unwrap();
+        zip.start_file("b.txt", opts).unwrap();
+        zip.write_all(b"new-b").unwrap();
+        zip.finish().unwrap();
+    }
+    let dest = dir.join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("a.txt"), b"old-a").unwrap();
+    std::fs::write(dest.join("b.txt"), b"old-b").unwrap();
+
+    // 第一次冲突选“保留两份”，第二次选“跳过”
+    let choices = [ConflictChoice::Rename, ConflictChoice::Skip];
+    let idx = std::cell::Cell::new(0usize);
+    let resolver = |_: &str| {
+        let i = idx.get();
+        idx.set(i + 1);
+        choices[i.min(choices.len() - 1)]
+    };
+    let mut opts = ExtractOptions::new(&dest);
+    opts.overwrite = OverwritePolicy::Ask;
+    opts.conflict_resolver = Some(&resolver);
+    let summary = extract(&zip_path, &opts, None).unwrap();
+    assert_eq!(summary.files_written, 1);
+    assert_eq!(summary.files_skipped, 1);
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old-a");
+    assert_eq!(std::fs::read(dest.join("a (1).txt")).unwrap(), b"new-a");
+    assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"old-b");
+
+    // 选“覆盖”时原文件被替换
+    let overwrite_all = |_: &str| ConflictChoice::Overwrite;
+    let mut opts2 = ExtractOptions::new(&dest);
+    opts2.overwrite = OverwritePolicy::Ask;
+    opts2.conflict_resolver = Some(&overwrite_all);
+    let summary2 = extract(&zip_path, &opts2, None).unwrap();
+    assert_eq!(summary2.files_written, 2);
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new-a");
+    assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"new-b");
+
+    // 选“取消”时中止解压
+    let cancel_all = |_: &str| ConflictChoice::Cancel;
+    let mut opts3 = ExtractOptions::new(&dest);
+    opts3.overwrite = OverwritePolicy::Ask;
+    opts3.conflict_resolver = Some(&cancel_all);
+    let err = extract(&zip_path, &opts3, None).unwrap_err();
+    assert!(matches!(err, UnzipError::Cancelled), "应取消：{err:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

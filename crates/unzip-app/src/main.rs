@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use unzip_core::formats::{self, ExtractOptions, OverwritePolicy};
+use unzip_core::formats::{self, ConflictChoice, ExtractOptions, OverwritePolicy};
 use unzip_core::redact;
 use unzip_core::UnzipError;
 
@@ -568,6 +568,10 @@ struct AppState {
     pending_archive_dir: Arc<Mutex<Option<String>>>,
     /// 右键菜单当前针对的目标：(路径, 是否文件夹, 是否来自左侧目录树)。
     ctx_target: Arc<Mutex<Option<(String, bool, bool)>>>,
+    /// 同名冲突弹窗的选择回传通道（解压线程阻塞等待用户选择）。
+    conflict_reply: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
+    /// 本次解压中用户勾选“后面都这样处理”后记住的策略；每次解压开始时清空。
+    conflict_remember: Arc<Mutex<Option<ConflictChoice>>>,
 }
 
 impl AppState {
@@ -591,6 +595,8 @@ impl AppState {
             forward_stack: Arc::new(Mutex::new(Vec::new())),
             pending_archive_dir: Arc::new(Mutex::new(None)),
             ctx_target: Arc::new(Mutex::new(None)),
+            conflict_reply: Arc::new(Mutex::new(None)),
+            conflict_remember: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1343,13 +1349,45 @@ fn start_extract(
     let state2 = state.clone();
     let cancel = state_cancel(state);
     cancel.store(false, Ordering::Relaxed);
+    *state.conflict_remember.lock().unwrap() = None;
+    *state.conflict_reply.lock().unwrap() = None;
+    ui.set_conflict_visible(false);
     let pw = state.password.lock().unwrap().clone();
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
+        // 同名冲突：把提示发到界面线程并阻塞等待用户选择；
+        // 勾选“后面都这样处理”后，本次解压剩余冲突直接复用该选择。
+        let conflict_weak = weak.clone();
+        let reply_slot = state2.conflict_reply.clone();
+        let remembered_slot = state2.conflict_remember.clone();
+        let conflict_resolver = move |shown: &str| -> ConflictChoice {
+            if let Some(choice) = *remembered_slot.lock().unwrap() {
+                return choice;
+            }
+            let (tx, rx) = mpsc::channel::<ConflictChoice>();
+            let w = conflict_weak.clone();
+            let slot = reply_slot.clone();
+            let name = shown.to_string();
+            let posted = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = w.upgrade() {
+                    *slot.lock().unwrap() = Some(tx);
+                    ui.set_conflict_name(name.into());
+                    ui.set_conflict_remember(false);
+                    ui.set_conflict_visible(true);
+                    ui.set_info_visible(false);
+                    ui.set_password_visible(false);
+                }
+            });
+            if posted.is_err() {
+                return ConflictChoice::Cancel;
+            }
+            rx.recv().unwrap_or(ConflictChoice::Cancel)
+        };
         let mut opts = ExtractOptions::new(&dest);
-        opts.overwrite = OverwritePolicy::Rename;
+        opts.overwrite = OverwritePolicy::Ask;
         opts.password = pw.as_deref();
+        opts.conflict_resolver = Some(&conflict_resolver);
         if let Some(sel) = selected.as_deref() {
             opts.selected = Some(sel);
         }
@@ -1609,6 +1647,27 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_info_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_info_visible(false);
+            }
+        });
+    }
+    // 同名文件冲突弹窗：覆盖 / 跳过 / 保留两份 / 取消
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_conflict_choice(move |action, remember| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_conflict_visible(false);
+            let choice = match action.as_str() {
+                "overwrite" => ConflictChoice::Overwrite,
+                "skip" => ConflictChoice::Skip,
+                "rename" => ConflictChoice::Rename,
+                _ => ConflictChoice::Cancel,
+            };
+            if remember && choice != ConflictChoice::Cancel {
+                *state.conflict_remember.lock().unwrap() = Some(choice);
+            }
+            if let Some(tx) = state.conflict_reply.lock().unwrap().take() {
+                let _ = tx.send(choice);
             }
         });
     }
