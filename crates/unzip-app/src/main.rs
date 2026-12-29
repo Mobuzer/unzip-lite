@@ -628,6 +628,40 @@ fn archive_on_disk_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// 压缩包记录的压缩后总大小：全部文件都有压缩后大小时用条目记录之和，
+/// 否则退回磁盘文件大小（分卷按整组算），避免把文件头等额外字节算成“压缩后大小”。
+fn packed_bytes_from_entries(path: &Path, entries: &[formats::EntryInfo]) -> u64 {
+    let files: Vec<&formats::EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
+    let packed_sum: u64 = files
+        .iter()
+        .filter_map(|e| e.compressed_size)
+        .fold(0u64, u64::saturating_add);
+    let all_packed = !files.is_empty() && files.iter().all(|e| e.compressed_size.is_some());
+    if all_packed && packed_sum > 0 {
+        packed_sum
+    } else {
+        let disk = archive_on_disk_size(path);
+        if disk > 0 {
+            disk
+        } else if all_packed {
+            packed_sum
+        } else {
+            0
+        }
+    }
+}
+
+/// 读取压缩包元数据计算压缩后大小；读不到（例如加密头需要密码）时退回磁盘大小。
+fn archive_packed_bytes(
+    path: &Path,
+    password: Option<&str>,
+    encoding: Option<NameEncoding>,
+) -> u64 {
+    formats::list_with_encoding(path, password, encoding)
+        .map(|entries| packed_bytes_from_entries(path, &entries))
+        .unwrap_or_else(|_| archive_on_disk_size(path))
+}
+
 /// 测试弹窗里的压缩率文本（压缩后 / 解压后），未知时不乱算。
 fn test_ratio_text(packed: u64, unpacked: u64) -> String {
     if packed > 0 && unpacked > 0 {
@@ -2367,20 +2401,7 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
     };
 
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let packed_sum: u64 = files
-        .iter()
-        .filter_map(|e| e.compressed_size)
-        .fold(0u64, u64::saturating_add);
-    let all_packed = !files.is_empty() && files.iter().all(|e| e.compressed_size.is_some());
-    let packed = if all_packed && packed_sum > 0 {
-        packed_sum
-    } else if file_len > 0 {
-        file_len
-    } else if all_packed {
-        packed_sum
-    } else {
-        0
-    };
+    let packed = packed_bytes_from_entries(path, entries);
     let packed_text = if packed > 0 {
         format_size(packed)
     } else if files.is_empty() && file_len == 0 {
@@ -3856,7 +3877,6 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| archive.display().to_string());
-    let packed_bytes = archive_on_disk_size(&archive);
     ui.set_busy(true);
     ui.set_progress(0.0);
     ui.set_status_text("正在测试压缩包…".into());
@@ -3889,6 +3909,7 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
     println!("{}", redact::log_line("开始测试压缩包", Some(&archive)));
 
     std::thread::spawn(move || {
+        let mut packed_bytes = archive_packed_bytes(&archive, manual_pw.as_deref(), encoding);
         let mut tries: Vec<(Option<String>, bool)> = vec![(manual_pw.clone(), manual_pw.is_some())];
         for cand in candidates {
             if manual_pw.as_deref() != Some(cand.as_str()) && !cand.is_empty() {
@@ -4018,6 +4039,12 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                     used_pw = None;
                     break;
                 }
+            }
+        }
+        if result.is_ok() {
+            if let Ok(entries) = formats::list_with_encoding(&archive, used_pw.as_deref(), encoding)
+            {
+                packed_bytes = packed_bytes_from_entries(&archive, &entries);
             }
         }
         match &result {
@@ -4278,7 +4305,7 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| archive.display().to_string());
-            let packed_size = archive_on_disk_size(archive);
+            let packed_size = archive_packed_bytes(archive, None, encoding);
             let archive_started = Instant::now();
             let mut last_p = formats::Progress {
                 files_done: 0,
@@ -4398,7 +4425,11 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
                     passed += 1;
                     processed_bytes = processed_bytes.saturating_add(s.bytes_checked);
                     processed_files += s.files_checked;
-                    packed_passed = packed_passed.saturating_add(packed_size);
+                    let packed_for_sum =
+                        formats::list_with_encoding(archive, used_pw.as_deref(), encoding)
+                            .map(|entries| packed_bytes_from_entries(archive, &entries))
+                            .unwrap_or(packed_size);
+                    packed_passed = packed_passed.saturating_add(packed_for_sum);
                     if let Some(ref pw) = used_pw {
                         if !pw.is_empty() {
                             record_used_password(&state2, archive, pw);
@@ -6679,6 +6710,50 @@ mod tests {
             bytes_total: 10,
         };
         assert_eq!(test_eta_text(&done, 1.0), "剩余：0 秒");
+    }
+
+    #[test]
+    fn packed_bytes_uses_archive_metadata_instead_of_disk_size() {
+        let dir = std::env::temp_dir().join(format!("unziplite_packed_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("demo.zip");
+        // 磁盘文件比实际内容大（含 ZIP 头尾），不能直接拿它当压缩后大小。
+        std::fs::write(&archive, vec![0u8; 160]).unwrap();
+
+        let mut file = entry("a.txt", false, 52);
+        file.compressed_size = Some(52);
+        let entries = vec![entry("dir/", true, 0), file];
+        assert_eq!(packed_bytes_from_entries(&archive, &entries), 52);
+
+        // 真实 ZIP：测试用的压缩后大小应与条目记录一致，而不是磁盘文件大小。
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../m0_fixtures/zip_plain.zip");
+        if fixture.is_file() {
+            let listed = formats::list_with_encoding(&fixture, None, None).unwrap();
+            let from_meta = packed_bytes_from_entries(&fixture, &listed);
+            let on_disk = std::fs::metadata(&fixture).unwrap().len();
+            assert_eq!(archive_packed_bytes(&fixture, None, None), from_meta);
+            assert!(from_meta > 0 && from_meta < on_disk);
+        }
+
+        // 缺少逐文件压缩后大小时才退回磁盘大小。
+        let no_meta = vec![entry("a.txt", false, 52)];
+        assert_eq!(packed_bytes_from_entries(&archive, &no_meta), 160);
+
+        // 有目录条目也不影响判断。
+        let mut second = entry("b.txt", false, 100);
+        second.compressed_size = Some(30);
+        let two_files = vec![
+            entry("dir/", true, 0),
+            {
+                let mut f = entry("a.txt", false, 52);
+                f.compressed_size = Some(52);
+                f
+            },
+            second,
+        ];
+        assert_eq!(packed_bytes_from_entries(&archive, &two_files), 82);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
