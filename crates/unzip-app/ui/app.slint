@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView, ProgressIndicator } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 
 export struct EntryRow {
     name: string,
@@ -42,7 +42,7 @@ component ToolButton inherits Rectangle {
     width: 80px;
     height: 40px;
     border-radius: 4px;
-    background: ta.pressed && root.active ? #bcdcf5 : (ta.has-hover && root.active ? #dcebfa : transparent);
+    background: ta.pressed && root.active ? #d6d6d6 : (ta.has-hover && root.active ? #e8e8e8 : transparent);
     opacity: root.active ? 1 : 0.38;
 
     VerticalLayout {
@@ -56,7 +56,7 @@ component ToolButton inherits Rectangle {
         Text {
             text: root.label;
             font-size: 11px;
-            color: #1f2937;
+            color: #1a1a1a;
             horizontal-alignment: center;
         }
     }
@@ -70,6 +70,123 @@ component ToolButton inherits Rectangle {
         }
     }
 }
+// 黑白简约按钮
+component MonoButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    callback clicked();
+
+    width: 76px;
+    height: 30px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.primary ? #111111 : #b5b5b5;
+    background: root.primary
+        ? (mta.pressed ? #000000 : (mta.has-hover ? #2c2c2c : #111111))
+        : (mta.pressed ? #d6d6d6 : (mta.has-hover ? #ededed : #ffffff));
+
+    Text {
+        text: root.text;
+        font-size: 12px;
+        color: root.primary ? #ffffff : #111111;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    mta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 黑白简约输入框
+component MonoLineEdit inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> password: false;
+    callback edited(string);
+    callback accepted(string);
+
+    height: 30px;
+    border-radius: 4px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: ti.has-focus ? #111111 : #d4d4d4;
+
+    Text {
+        visible: root.text == "" && root.placeholder != "";
+        x: 9px;
+        y: 0;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: 12px;
+        color: #999999;
+        vertical-alignment: center;
+    }
+    ti := TextInput {
+        x: 8px;
+        y: 0;
+        width: parent.width - 16px;
+        height: parent.height;
+        text <=> root.text;
+        input-type: root.password ? InputType.password : InputType.text;
+        font-size: 12px;
+        color: #111111;
+        selection-background-color: #111111;
+        selection-foreground-color: #ffffff;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        edited => { root.edited(ti.text); }
+        accepted => { root.accepted(ti.text); }
+    }
+}
+
+// 黑白简约复选框
+component MonoCheckBox inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+
+    width: 146px;
+    height: 24px;
+    opacity: root.enabled ? 1 : 0.45;
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 3px;
+            background: root.checked ? #111111 : #ffffff;
+            border-width: 1px;
+            border-color: root.checked ? #111111 : #888888;
+            if root.checked : Path {
+                x: 2px;
+                y: 2px;
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                commands: "M2.5 6.2 L5 8.7 L9.6 3.6";
+                stroke: #ffffff;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            color: #111111;
+            vertical-alignment: center;
+        }
+    }
+    mcta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
 // 菜单项
 component MenuItem inherits Rectangle {
     in property <string> label;
@@ -77,7 +194,7 @@ component MenuItem inherits Rectangle {
 
     width: 100%;
     height: 26px;
-    background: hm.has-hover ? #cce4f7 : transparent;
+    background: hm.has-hover ? #e5e5e5 : transparent;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -85,7 +202,7 @@ component MenuItem inherits Rectangle {
         Text {
             text: root.label;
             font-size: 12px;
-            color: #1f2937;
+            color: #1a1a1a;
             vertical-alignment: center;
         }
     }
@@ -103,14 +220,14 @@ component CtxMenuItem inherits Rectangle {
 
     width: 100%;
     height: 26px;
-    background: (!root.sep && root.enabled && hm.has-hover) ? #cce4f7 : transparent;
+    background: (!root.sep && root.enabled && hm.has-hover) ? #e5e5e5 : transparent;
 
     if root.sep : Rectangle {
         x: 8px;
         y: 12px;
         width: parent.width - 16px;
         height: 1px;
-        background: #e5e7eb;
+        background: #e2e2e2;
     }
     if !root.sep : HorizontalLayout {
         padding-left: 10px;
@@ -118,7 +235,7 @@ component CtxMenuItem inherits Rectangle {
         Text {
             text: root.label;
             font-size: 12px;
-            color: root.enabled ? #1f2937 : #9ca3af;
+            color: root.enabled ? #1a1a1a : #999999;
             vertical-alignment: center;
         }
     }
@@ -138,7 +255,7 @@ export component AppWindow inherits Window {
     width: 980px;
     height: 660px;
     default-font-family: "Microsoft YaHei UI";
-    background: #f5f6f8;
+    background: #f5f5f5;
     forward-focus: keys;
 
     in property <[EntryRow]> entries;
@@ -227,11 +344,11 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: 58px;
                     height: 26px;
-                    background: root.menu-open == "file" ? #cce4f7 : (tfile.has-hover ? #e5f1fb : transparent);
+                    background: root.menu-open == "file" ? #e5e5e5 : (tfile.has-hover ? #eeeeee : transparent);
                     Text {
                         text: "文件(F)";
                         font-size: 12px;
-                        color: #1f2937;
+                        color: #1a1a1a;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -242,11 +359,11 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: 58px;
                     height: 26px;
-                    background: root.menu-open == "view" ? #cce4f7 : (tview.has-hover ? #e5f1fb : transparent);
+                    background: root.menu-open == "view" ? #e5e5e5 : (tview.has-hover ? #eeeeee : transparent);
                     Text {
                         text: "查看(V)";
                         font-size: 12px;
-                        color: #1f2937;
+                        color: #1a1a1a;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -257,11 +374,11 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: 58px;
                     height: 26px;
-                    background: root.menu-open == "help" ? #cce4f7 : (thelp.has-hover ? #e5f1fb : transparent);
+                    background: root.menu-open == "help" ? #e5e5e5 : (thelp.has-hover ? #eeeeee : transparent);
                     Text {
                         text: "帮助(H)";
                         font-size: 12px;
-                        color: #1f2937;
+                        color: #1a1a1a;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -293,7 +410,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M2 7 H12 L15 10 H30 V27 H2 Z";
-                        fill: #e0a100;
+                        fill: #111111;
                     }
                     Path {
                         width: 24px;
@@ -301,7 +418,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M4 12 H28 V26 H4 Z";
-                        fill: #ffd23f;
+                        fill: #f5f5f5;
                     }
                 }
                 ToolButton {
@@ -314,7 +431,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 4 V17 M9 12 L16 19 L23 12";
-                        stroke: #16a34a;
+                        stroke: #111111;
                         stroke-width: 3.6px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -325,7 +442,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M5 20 V27 H27 V20";
-                        stroke: #4b5563;
+                        stroke: #111111;
                         stroke-width: 3px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -341,7 +458,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M3 8 H12 L15 11 H29 V26 H3 Z";
-                        fill: #e0a100;
+                        fill: #111111;
                     }
                     Path {
                         width: 24px;
@@ -349,7 +466,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M3 14 H29 V26 H3 Z";
-                        fill: #ffd23f;
+                        fill: #f5f5f5;
                     }
                     Path {
                         width: 24px;
@@ -357,7 +474,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 15 V24 M11 20 L16 25 L21 20";
-                        stroke: #166534;
+                        stroke: #111111;
                         stroke-width: 3px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -374,7 +491,7 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M8 8 L24 24 M24 8 L8 24";
-                        stroke: #dc2626;
+                        stroke: #111111;
                         stroke-width: 4px;
                         stroke-line-cap: round;
                     }
@@ -408,12 +525,12 @@ export component AppWindow inherits Window {
                         if c.sep : Text {
                             text: " ›";
                             font-size: 13px;
-                            color: #9ca3af;
+                            color: #999999;
                             vertical-alignment: center;
                             horizontal-stretch: 0;
                         }
                         Rectangle {
-                            background: ct.has-hover && c.clickable ? #e5f1fb : transparent;
+                            background: ct.has-hover && c.clickable ? #eeeeee : transparent;
                             border-radius: 3px;
                             horizontal-stretch: 0;
                             HorizontalLayout {
@@ -422,7 +539,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: c.label;
                                     font-size: 13px;
-                                    color: c.clickable ? #2563eb : #374151;
+                                    color: c.clickable ? #111111 : #333333;
                                     font-weight: c.clickable ? 500 : 600;
                                     vertical-alignment: center;
                                 }
@@ -440,10 +557,9 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            LineEdit {
+            MonoLineEdit {
                 width: 200px;
-                height: 30px;
-                placeholder-text: "搜索文件名…";
+                placeholder: "搜索文件名…";
                 text <=> root.search-text;
                 edited(t) => { root.search-changed(t); }
             }
@@ -462,7 +578,7 @@ export component AppWindow inherits Window {
             background: white;
             border-radius: 10px;
             border-width: 1px;
-            border-color: #e5e7eb;
+            border-color: #e2e2e2;
             height: 60px;
             HorizontalLayout {
                 padding-left: 16px;
@@ -471,10 +587,10 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 2px;
                     alignment: center;
-                    Text { text: root.archive-name; font-size: 15px; font-weight: 600; color: #111827; overflow: elide; }
-                    Text { text: root.archive-meta; font-size: 12px; color: #6b7280; overflow: elide; }
+                    Text { text: root.archive-name; font-size: 15px; font-weight: 600; color: #111111; overflow: elide; }
+                    Text { text: root.archive-meta; font-size: 12px; color: #666666; overflow: elide; }
                 }
-                CheckBox {
+                MonoCheckBox {
                     text: "解压到单独的文件夹";
                     checked <=> root.extract-subfolder;
                     enabled: !root.busy;
@@ -493,7 +609,7 @@ export component AppWindow inherits Window {
                 background: white;
                 border-radius: 12px;
                 border-width: 1px;
-                border-color: #e5e7eb;
+                border-color: #e2e2e2;
                 VerticalLayout {
                     padding: 8px;
                     spacing: 4px;
@@ -502,10 +618,10 @@ export component AppWindow inherits Window {
                         Text {
                             text: "文件夹";
                             font-size: 12px;
-                            color: #6b7280;
+                            color: #666666;
                         }
                     }
-                    Rectangle { height: 1px; background: #eef2f6; }
+                    Rectangle { height: 1px; background: #ececec; }
                     ListView {
                         for tr in root.tree : Rectangle {
                             height: 34px;
@@ -515,10 +631,10 @@ export component AppWindow inherits Window {
                                 y: 0;
                                 width: parent.width;
                                 height: 34px;
-                                background: tr.active ? #dbeafe : #ffffff;
+                                background: tr.active ? #e8e8e8 : #ffffff;
                                 border-radius: 4px;
                                 border-width: 1px;
-                                border-color: tr.active ? #93c5fd : #e5e7eb;
+                                border-color: tr.active ? #9e9e9e : #e2e2e2;
                                 HorizontalLayout {
                                     padding-left: 4px;
                                     padding-right: 8px;
@@ -532,13 +648,13 @@ export component AppWindow inherits Window {
                                             viewbox-width: 16;
                                             viewbox-height: 34;
                                             commands: tr.expanded ? "M4 13 L12 13 L8 21 Z" : "M5 12 L12 17 L5 22 Z";
-                                            fill: #6b7280;
+                                            fill: #666666;
                                         }
                                     }
                                     Text {
                                         text: tr.label;
                                         font-size: 13px;
-                                        color: tr.active ? #1d4ed8 : #1f2937;
+                                        color: tr.active ? #111111 : #1a1a1a;
                                         font-weight: tr.active ? 600 : 500;
                                         overflow: elide;
                                         horizontal-stretch: 1;
@@ -579,7 +695,7 @@ export component AppWindow inherits Window {
                 background: white;
                 border-radius: 12px;
                 border-width: 1px;
-                border-color: #e5e7eb;
+                border-color: #e2e2e2;
                 // 点击空白处取消选中；右键空白处打开右键菜单
                 blank-ta := TouchArea {
                     x: 0;
@@ -612,11 +728,11 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
-                        Text { text: "文件名"; font-size: 12px; color: #6b7280; horizontal-stretch: 1; }
-                        Text { text: "备注"; font-size: 12px; color: #6b7280; width: 150px; }
-                        Text { text: "大小"; font-size: 12px; color: #6b7280; width: 96px; horizontal-alignment: right; }
+                        Text { text: "文件名"; font-size: 12px; color: #666666; horizontal-stretch: 1; }
+                        Text { text: "备注"; font-size: 12px; color: #666666; width: 150px; }
+                        Text { text: "大小"; font-size: 12px; color: #666666; width: 96px; horizontal-alignment: right; }
                     }
-                    Rectangle { height: 1px; background: #eef2f6; }
+                    Rectangle { height: 1px; background: #ececec; }
 
                     if root.entries.length == 0 : Text {
                         text: root.empty-text;
@@ -624,7 +740,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         vertical-stretch: 1;
                         font-size: 13px;
-                        color: #9ca3af;
+                        color: #999999;
                     }
 
                     file-list := ListView {
@@ -636,10 +752,10 @@ export component AppWindow inherits Window {
                                 y: 0;
                                 width: parent.width;
                                 height: 34px;
-                                background: row.path == root.selected-path ? #dbeafe : #ffffff;
+                                background: row.path == root.selected-path ? #e8e8e8 : #ffffff;
                                 border-radius: 4px;
                                 border-width: 1px;
-                                border-color: row.path == root.selected-path ? #93c5fd : #dbe3ec;
+                                border-color: row.path == root.selected-path ? #9e9e9e : #dcdcdc;
                                 HorizontalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
@@ -647,7 +763,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: row.name;
                                         font-size: 13px;
-                                        color: row.encrypted ? #92400e : (row.is-dir ? #1d4ed8 : #1f2937);
+                                        color: row.encrypted ? #111111 : (row.is-dir ? #111111 : #1a1a1a);
                                         font-weight: row.is-dir ? 600 : 500;
                                         overflow: elide;
                                         horizontal-stretch: 1;
@@ -656,7 +772,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: row.note;
                                         font-size: 11px;
-                                        color: #d97706;
+                                        color: #555555;
                                         width: 150px;
                                         overflow: elide;
                                         vertical-alignment: center;
@@ -664,7 +780,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: row.size-text;
                                         font-size: 12px;
-                                        color: #6b7280;
+                                        color: #666666;
                                         width: 96px;
                                         horizontal-alignment: right;
                                         vertical-alignment: center;
@@ -703,12 +819,19 @@ export component AppWindow inherits Window {
         // ---------- 底部状态栏 ----------
         HorizontalLayout {
             spacing: 12px;
-            Text { text: root.status-text; font-size: 12px; color: #4b5563; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-            ProgressIndicator {
+            Text { text: root.status-text; font-size: 12px; color: #444444; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+            Rectangle {
                 visible: root.busy;
                 width: 180px;
-                min-height: 6px;
-                progress: root.progress;
+                height: 6px;
+                border-radius: 3px;
+                background: #e2e2e2;
+                Rectangle {
+                    width: parent.width * root.progress;
+                    height: 100%;
+                    border-radius: 3px;
+                    background: #111111;
+                }
             }
         }
         }
@@ -749,7 +872,7 @@ export component AppWindow inherits Window {
                 label: "解压到这里";
                 clicked => { root.menu-open = ""; root.extract-here-requested(); }
             }
-            Rectangle { height: 1px; background: #e5e7eb; }
+            Rectangle { height: 1px; background: #e2e2e2; }
             MenuItem {
                 label: "退出";
                 clicked => { root.menu-open = ""; root.quit-requested(); }
@@ -780,7 +903,7 @@ export component AppWindow inherits Window {
                 label: "刷新";
                 clicked => { root.menu-open = ""; root.refresh-requested(); }
             }
-            Rectangle { height: 1px; background: #e5e7eb; }
+            Rectangle { height: 1px; background: #e2e2e2; }
             MenuItem {
                 label: "打开位置";
                 clicked => { root.menu-open = ""; root.open-location-requested(); }
@@ -789,7 +912,7 @@ export component AppWindow inherits Window {
                 label: "复制路径";
                 clicked => { root.menu-open = ""; root.copy-path-requested(); }
             }
-            Rectangle { height: 1px; background: #e5e7eb; }
+            Rectangle { height: 1px; background: #e2e2e2; }
             MenuItem {
                 label: "压缩包信息 / 所选信息";
                 clicked => { root.menu-open = ""; root.info-requested(); }
@@ -831,21 +954,21 @@ export component AppWindow inherits Window {
             background: white;
             border-radius: 12px;
             border-width: 1px;
-            border-color: #e5e7eb;
+            border-color: #e2e2e2;
             VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
-                Text { text: root.password-title; font-size: 17px; font-weight: 600; color: #111827; }
+                Text { text: root.password-title; font-size: 17px; font-weight: 600; color: #111111; }
                 Text {
                     text: root.password-error;
                     font-size: 12px;
-                    color: #dc2626;
+                    color: #111111;
                     visible: root.password-error != "";
                 }
-                LineEdit {
+                MonoLineEdit {
                     height: 36px;
-                    input-type: InputType.password;
-                    placeholder-text: "请输入密码";
+                    password: true;
+                    placeholder: "请输入密码";
                     text <=> root.password-input;
                     accepted(t) => { root.password-confirmed(t); }
                 }
@@ -854,11 +977,11 @@ export component AppWindow inherits Window {
                     spacing: 10px;
                     alignment: end;
                     Rectangle { horizontal-stretch: 1; }
-                    Button {
+                    MonoButton {
                         text: "取消";
                         clicked => { root.password-cancelled(); }
                     }
-                    Button {
+                    MonoButton {
                         text: "确定";
                         primary: true;
                         clicked => { root.password-confirmed(root.password-input); }
@@ -873,21 +996,21 @@ export component AppWindow inherits Window {
             background: white;
             border-radius: 12px;
             border-width: 1px;
-            border-color: #e5e7eb;
+            border-color: #e2e2e2;
             VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
-                Text { text: root.info-title; font-size: 17px; font-weight: 600; color: #111827; }
+                Text { text: root.info-title; font-size: 17px; font-weight: 600; color: #111111; }
                 Text {
                     text: root.info-message;
                     font-size: 13px;
-                    color: #374151;
+                    color: #333333;
                     wrap: word-wrap;
                     vertical-stretch: 1;
                 }
                 HorizontalLayout {
                     alignment: end;
-                    Button {
+                    MonoButton {
                         text: "知道了";
                         primary: true;
                         clicked => { root.info-closed(); }
@@ -918,7 +1041,7 @@ export component AppWindow inherits Window {
         background: #ffffff;
         border-radius: 6px;
         border-width: 1px;
-        border-color: #cfd6de;
+        border-color: #d4d4d4;
         drop-shadow-blur: 10px;
         drop-shadow-color: #55000000;
         drop-shadow-offset-y: 3px;
