@@ -75,6 +75,242 @@ fn open_folder_in_explorer(path: &Path) {
     }
 }
 
+/// 在资源管理器里定位并选中一个文件。
+/// 注意：explorer 不认被 Rust 转义成 \" 的引号，必须把 /select,"路径" 原样传进去。
+fn reveal_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path.parent() {
+            open_folder_in_explorer(parent);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LocalDateTime {
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+}
+
+#[cfg(windows)]
+fn local_datetime(t: SystemTime) -> Option<LocalDateTime> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+    let dur = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let ticks = dur
+        .as_secs()
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?
+        .saturating_add((dur.subsec_nanos() as u64) / 100);
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    if unsafe { FileTimeToLocalFileTime(&ft, &mut local) } == 0 {
+        return None;
+    }
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToSystemTime(&local, &mut st) } == 0 {
+        return None;
+    }
+    Some(LocalDateTime {
+        year: st.wYear,
+        month: st.wMonth,
+        day: st.wDay,
+        hour: st.wHour,
+        minute: st.wMinute,
+    })
+}
+
+#[cfg(not(windows))]
+fn local_datetime(_t: SystemTime) -> Option<LocalDateTime> {
+    None
+}
+
+#[cfg(windows)]
+fn local_today() -> Option<(u16, u16, u16)> {
+    let mut now: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
+    }
+    Some((now.wYear, now.wMonth, now.wDay))
+}
+
+#[cfg(not(windows))]
+fn local_today() -> Option<(u16, u16, u16)> {
+    None
+}
+
+#[cfg(windows)]
+fn known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p);
+        if hr < 0 || p.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        CoTaskMemFree(p as *const std::ffi::c_void);
+        Some(PathBuf::from(s))
+    }
+}
+
+#[cfg(not(windows))]
+fn known_folder_path(_id: &()) -> Option<PathBuf> {
+    None
+}
+
+fn today_scan_roots() -> Vec<(PathBuf, &'static str)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
+        let mut out = Vec::new();
+        if let Some(p) = known_folder_path(&FOLDERID_Desktop) {
+            out.push((p, "桌面"));
+        }
+        if let Some(p) = known_folder_path(&FOLDERID_Downloads) {
+            out.push((p, "下载"));
+        }
+        if let Some(p) = known_folder_path(&FOLDERID_Documents) {
+            out.push((p, "文档"));
+        }
+        if out.is_empty() {
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let base = PathBuf::from(profile);
+                out.push((base.join("Desktop"), "桌面"));
+                out.push((base.join("Downloads"), "下载"));
+                out.push((base.join("Documents"), "文档"));
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn is_archive_file_name(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "tbz" | "xz"
+            | "txz" | "zst" | "tzst" | "001"
+    )
+}
+
+fn scan_today_dir(
+    dir: &Path,
+    label: &str,
+    depth: u8,
+    today: (u16, u16, u16),
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(String, String, PathBuf, SystemTime)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if depth == 0 && !ft.is_symlink() {
+                let sub_label = format!("{label}\\{name}");
+                scan_today_dir(&entry.path(), &sub_label, depth + 1, today, seen, out);
+            }
+            continue;
+        }
+        if !ft.is_file() || !is_archive_file_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else {
+            continue;
+        };
+        // “今天进入电脑”按创建时间算；个别文件系统没有创建时间时退回修改时间
+        let created = md.created().or_else(|_| md.modified()).ok();
+        let Some(created) = created else {
+            continue;
+        };
+        let Some(dt) = local_datetime(created) else {
+            continue;
+        };
+        if (dt.year, dt.month, dt.day) != today {
+            continue;
+        }
+        let detail = format!(
+            "{:02}:{:02} · {} · {}",
+            dt.hour,
+            dt.minute,
+            format_size(md.len()),
+            label
+        );
+        out.push((name.into_owned(), detail, path, created));
+    }
+}
+
+fn collect_today_archives() -> Vec<(String, String, PathBuf, SystemTime)> {
+    let Some(today) = local_today() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (dir, label) in today_scan_roots() {
+        scan_today_dir(&dir, label, 0, today, &mut seen, &mut out);
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.3));
+    out
+}
+
+fn refresh_today_rows(ui: &AppWindow) {
+    let rows: Vec<TodayRow> = collect_today_archives()
+        .into_iter()
+        .map(|(name, detail, path, _)| TodayRow {
+            name: name.into(),
+            detail: detail.into(),
+            path: path.to_string_lossy().into_owned().into(),
+        })
+        .collect();
+    let count = rows.len();
+    ui.set_today_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_today_summary(
+        format!("今天进入电脑的压缩包（桌面、下载、文档及下一层子文件夹，共 {count} 个）").into(),
+    );
+}
+
 /// 压缩包内文件预览用的临时根目录。
 fn preview_root() -> PathBuf {
     std::env::temp_dir().join("UnzipLite").join("preview")
@@ -1368,6 +1604,7 @@ fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_visible(true);
     ui.set_password_visible(false);
     ui.set_vault_visible(false);
+    ui.set_today_visible(false);
     ui.set_about_visible(false);
 }
 
@@ -3645,6 +3882,68 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // 今日压缩包：打开列表弹窗、刷新、打开某个压缩包、打开所在位置、关闭
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_today_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            refresh_today_rows(&ui);
+            ui.set_info_visible(false);
+            ui.set_password_visible(false);
+            ui.set_conflict_visible(false);
+            ui.set_about_visible(false);
+            ui.set_vault_visible(false);
+            ui.set_vault_confirm_clear(false);
+            ui.set_today_visible(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_today_refresh_requested(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                refresh_today_rows(&ui);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_today_open_requested(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let p = PathBuf::from(path.as_str());
+            ui.set_today_visible(false);
+            if !p.is_file() {
+                refresh_today_rows(&ui);
+                show_info(&ui, "文件不存在", "这个压缩包已经不在原来的位置了，请回到「今日压缩包」刷新后再试。");
+                return;
+            }
+            record_location(&state);
+            *state.password.lock().unwrap() = None;
+            *state.auto_dest.lock().unwrap() = None;
+            *state.archive.lock().unwrap() = Some(p.clone());
+            open_archive(&ui, &state, p);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_today_open_folder_requested(move |path| {
+            let Some(_ui) = ui_weak.upgrade() else { return };
+            let p = PathBuf::from(path.as_str());
+            if p.is_file() {
+                reveal_in_explorer(&p);
+            } else if let Some(parent) = p.parent() {
+                open_folder_in_explorer(parent);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_today_closed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_today_visible(false);
+            }
+        });
+    }
     // 全部解压
     {
         let ui_weak = ui.as_weak();
@@ -4370,9 +4669,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if p.is_dir() {
                     let _ = std::process::Command::new("explorer").arg(&p).spawn();
                 } else {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(format!("/select,\"{}\"", p.display()))
-                        .spawn();
+                    reveal_in_explorer(&p);
                 }
             } else {
                 ui.set_status_text("没有可打开的位置".into());
@@ -5032,6 +5329,28 @@ mod tests {
         assert_eq!(names, vec!["normal.txt".to_string()]);
         assert!(is_hidden_name(".secret"));
         assert!(attr_hidden.is_none() || !names.contains(&"attr_hidden.txt".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_scan_filters_archive_extensions_and_depth() {
+        let Some(today) = local_today() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("unzip_lite_today_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("一级")).unwrap();
+        std::fs::create_dir_all(dir.join("一级").join("二级")).unwrap();
+        std::fs::write(dir.join("今天.zip"), b"zip").unwrap();
+        std::fs::write(dir.join("说明.txt"), b"txt").unwrap();
+        std::fs::write(dir.join("一级").join("里面的.7z"), b"7z").unwrap();
+        std::fs::write(dir.join("一级").join("二级").join("太深.zip"), b"zip").unwrap();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        scan_today_dir(&dir, "下载", 0, today, &mut seen, &mut out);
+        let mut names: Vec<String> = out.into_iter().map(|(n, _, _, _)| n).collect();
+        names.sort();
+        assert_eq!(names, vec!["今天.zip".to_string(), "里面的.7z".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
