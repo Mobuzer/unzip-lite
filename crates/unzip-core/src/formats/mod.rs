@@ -817,11 +817,26 @@ impl<'a> ExtractSink<'a> {
         progress: &mut dyn FnMut(&Progress) -> bool,
         p: &mut Progress,
     ) -> Result<u64, UnzipError> {
+        self.write_file_with_mtime(raw_name, reader, progress, p, None)
+    }
+
+    /// 同 [`Self::write_file`]，并在落盘前把压缩包记录的修改时间写回文件（失败则忽略，不影响解压）。
+    pub fn write_file_with_mtime(
+        &mut self,
+        raw_name: &str,
+        reader: &mut dyn Read,
+        progress: &mut dyn FnMut(&Progress) -> bool,
+        p: &mut Progress,
+        mtime: Option<std::time::SystemTime>,
+    ) -> Result<u64, UnzipError> {
         let Some(mut out) = self.open_target(raw_name)? else {
             return Ok(0);
         };
         match copy_with_progress(reader, &mut out, progress, p) {
             Ok(n) => {
+                if let Some(t) = mtime {
+                    let _ = out.set_modified(t);
+                }
                 drop(out);
                 self.finish_file(n)?;
                 Ok(n)

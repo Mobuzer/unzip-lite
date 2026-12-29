@@ -127,7 +127,12 @@ pub fn extract(
             sink.skip();
             continue;
         }
-        sink.write_file(&name, &mut entry, progress, &mut p)?;
+        let mtime = entry
+            .header()
+            .mtime()
+            .ok()
+            .and_then(|s| crate::timeutil::from_unix(s as i64, 0));
+        sink.write_file_with_mtime(&name, &mut entry, progress, &mut p, mtime)?;
         p.files_done += 1;
         progress(&p);
     }

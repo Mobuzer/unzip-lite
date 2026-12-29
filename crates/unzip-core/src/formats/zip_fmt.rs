@@ -83,6 +83,50 @@ pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<Entr
     Ok(out)
 }
 
+/// 读取 ZIP 条目的修改时间。优先级：扩展时间戳（UTC 秒）> NTFS 时间（FILETIME）> DOS 本地时间。
+/// 劣质压缩包里的 0 或越界时间返回 `None`，此时保持解压时的当前时间。
+fn zip_mtime<R: std::io::Read>(
+    entry: &zip::read::ZipFile<'_, R>,
+) -> Option<std::time::SystemTime> {
+    use crate::timeutil;
+    use zip::extra_fields::ExtraField;
+
+    let mut ext_secs: Option<u32> = None;
+    let mut ntfs_ft: Option<u64> = None;
+    for field in entry.extra_data_fields() {
+        match field {
+            ExtraField::ExtendedTimestamp(ts) => {
+                if ext_secs.is_none() {
+                    ext_secs = ts.mod_time();
+                }
+            }
+            ExtraField::Ntfs(ntfs) => {
+                if ntfs_ft.is_none() {
+                    ntfs_ft = Some(ntfs.mtime());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = ext_secs.and_then(|s| timeutil::from_unix(s as i64, 0)) {
+        return Some(t);
+    }
+    if let Some(t) = ntfs_ft.and_then(timeutil::from_filetime) {
+        return Some(t);
+    }
+    // 没有额外时间字段（或无效）时退回 DOS 时间；DOS 时间按本机时区解释
+    entry.last_modified().and_then(|dt| {
+        timeutil::from_local_civil(
+            dt.year() as i32,
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+        )
+    })
+}
+
 pub fn extract(
     path: &Path,
     opts: &ExtractOptions,
@@ -94,7 +138,7 @@ pub fn extract(
         .map_err(|e| refine_split_err(path, e))?;
     let total = zip.len();
 
-    // 先收集要处理的条目（序号 → 是否目录），文件总数用于进度条。
+    // 先收集要处理的条目（序号 → 名字 → 是否目录），文件总数用于进度条。
     let mut jobs: Vec<(usize, String, bool)> = Vec::new();
     for i in 0..total {
         if let Some(sel) = opts.selected {
@@ -144,7 +188,8 @@ pub fn extract(
             }
         })?;
         // 安全起见：即使压缩包声明为符号链接，也按普通文件内容写出，不创建链接
-        sink.write_file(&name, &mut entry, progress, &mut p)?;
+        let mtime = zip_mtime(&entry);
+        sink.write_file_with_mtime(&name, &mut entry, progress, &mut p, mtime)?;
         p.files_done += 1;
         progress(&p);
     }

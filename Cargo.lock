@@ -5034,6 +5034,7 @@ dependencies = [
  "sevenz-rust2",
  "tar",
  "thiserror 2.0.27",
+ "windows-sys 0.59.0",
  "xz2",
  "zip",
  "zstd",

@@ -129,7 +129,12 @@ pub fn extract(
             abort_err = Some(UnzipError::PasswordRequired);
             return Err(SzError::Other("abort".into()));
         }
-        match sink.write_file(&entry.name, data, progress, &mut p) {
+        let mtime = if entry.has_last_modified_date {
+            crate::timeutil::from_filetime(u64::from(entry.last_modified_date))
+        } else {
+            None
+        };
+        match sink.write_file_with_mtime(&entry.name, data, progress, &mut p, mtime) {
             Ok(_) => {
                 p.files_done += 1;
                 progress(&p);

@@ -89,6 +89,16 @@ impl Write for ProgressWriter<'_> {
     }
 }
 
+/// RAR 条目记录的修改时间：RAR5 为 UTC，RAR4 为打包机器的本地时间（按本机时区换算）。
+fn rar_mtime(dt: rar_reader::DateTime) -> Option<std::time::SystemTime> {
+    use crate::timeutil;
+    if dt.utc {
+        timeutil::from_unix(dt.unix_seconds(), dt.nanosecond)
+    } else {
+        timeutil::from_local_civil(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    }
+}
+
 pub fn extract(
     path: &Path,
     opts: &ExtractOptions,
@@ -145,6 +155,7 @@ pub fn extract(
         let Some(mut out) = sink.open_target(&entry.name)? else {
             continue;
         };
+        let mtime = entry.modified.and_then(rar_mtime);
         let mut writer = ProgressWriter {
             file: &mut out,
             p: &mut p,
@@ -154,17 +165,24 @@ pub fn extract(
         let res = archive.extract(i, &mut writer);
         let cancelled = writer.cancelled;
         drop(writer);
-        drop(out);
         if cancelled {
+            drop(out);
             return Err(UnzipError::Cancelled);
         }
         match res {
             Ok(bytes) => {
+                if let Some(t) = mtime {
+                    let _ = out.set_modified(t);
+                }
+                drop(out);
                 sink.finish_file(bytes)?;
                 p.files_done += 1;
                 progress(&p);
             }
-            Err(e) => return Err(map_err(e)),
+            Err(e) => {
+                drop(out);
+                return Err(map_err(e));
+            }
         }
     }
 
