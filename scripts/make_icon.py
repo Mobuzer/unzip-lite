@@ -191,6 +191,12 @@ def render_icon(size: int) -> Image.Image:
         hole_box = tuple(v * scale for v in (122 - hr, 198.5 - hr, 122 + hr, 198.5 + hr))
         draw.ellipse(hole_box, outline=BLACK, width=max(1, round(hole_w * scale)))
 
+    # 白色底板切圆角，四角之外保持透明。
+    mask = Image.new("L", canvas.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, canvas.width - 1, canvas.height - 1), radius=46 * scale, fill=255
+    )
+    canvas.putalpha(mask)
     return canvas.resize((size, size), Image.LANCZOS)
 
 
