@@ -491,6 +491,7 @@ export component AppWindow inherits Window {
     in property <string> archive-meta;
     in property <string> status-text;
     in property <bool> busy;
+    in property <string> busy-label: "取消解压";
     in property <float> progress;
     in property <bool> has-archive;
     // 工具栏下拉菜单：「全部解压」的常用位置和解压选项、「解压到这里」的解压方式
@@ -844,23 +845,6 @@ export component AppWindow inherits Window {
                         commands: "M4 10.5 V8 Q4 6 6 6 H11.6 Q12.4 6 13 6.6 L15.4 9 H26 Q28 9 28 11 V24 Q28 26 26 26 H6 Q4 26 4 24 Z M12.5 14.5 L19.5 21.5 M19.5 14.5 L12.5 21.5";
                         stroke: #111111;
                         stroke-width: 2.2px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
-                }
-                ToolButton {
-                    label: "取消";
-                    active: root.busy;
-                    visible: root.busy;
-                    clicked => { root.menu-open = ""; root.cancel-requested(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M9 9 L23 23 M23 9 L9 23";
-                        stroke: #111111;
-                        stroke-width: 2.4px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
                     }
@@ -1517,10 +1501,10 @@ export component AppWindow inherits Window {
                     background: #111111;
                 }
             }
-            if root.busy : MonoButton {
-                width: 84px;
+            if root.busy && !root.test-visible : MonoButton {
+                width: 90px;
                 height: 24px;
-                text: "取消解压";
+                text: root.busy-label;
                 clicked => { root.cancel-requested(); }
             }
         }
