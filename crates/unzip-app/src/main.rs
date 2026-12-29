@@ -93,6 +93,52 @@ fn reveal_in_explorer(path: &Path) {
     }
 }
 
+/// 把本机文件/文件夹移到 Windows 回收站（不直接永久删除）。
+#[cfg(windows)]
+fn recycle_paths(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, SHFILEOPSTRUCTW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_WANTNUKEWARNING, FO_DELETE,
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_WANTNUKEWARNING) as u16;
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(format!("系统返回错误码 {rc}"));
+    }
+    if op.fAnyOperationsAborted != 0 {
+        return Err("操作已取消".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle_paths(_paths: &[PathBuf]) -> Result<(), String> {
+    Err("当前系统不支持回收站".into())
+}
+
+/// 只允许删除本机绝对路径下的具体条目，拒绝盘符根目录等危险目标。
+fn is_deletable_local_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && std::fs::symlink_metadata(path).is_ok()
+}
+
 #[derive(Clone, Copy)]
 struct LocalDateTime {
     year: u16,
@@ -1055,6 +1101,8 @@ struct AppState {
     pending_archive_dir: Arc<Mutex<Option<String>>>,
     /// 右键菜单当前针对的目标：(路径, 是否文件夹, 是否来自左侧目录树)。
     ctx_target: Arc<Mutex<Option<(String, bool, bool)>>>,
+    /// 等待用户确认移到回收站的本机文件/文件夹。
+    pending_delete: Arc<Mutex<Vec<PathBuf>>>,
     /// 同名冲突弹窗的选择回传通道（解压线程阻塞等待用户选择）。
     conflict_reply: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
     /// 本次解压中用户勾选“后面都这样处理”后记住的策略；每次解压开始时清空。
@@ -1225,6 +1273,7 @@ impl AppState {
             forward_stack: Arc::new(Mutex::new(Vec::new())),
             pending_archive_dir: Arc::new(Mutex::new(None)),
             ctx_target: Arc::new(Mutex::new(None)),
+            pending_delete: Arc::new(Mutex::new(Vec::new())),
             conflict_reply: Arc::new(Mutex::new(None)),
             conflict_remember: Arc::new(Mutex::new(None)),
             batch_password_reply: Arc::new(Mutex::new(None)),
@@ -1350,6 +1399,130 @@ fn clear_selected(state: &AppState) {
     *state.selected.lock().unwrap() = None;
     state.multi_selected.lock().unwrap().clear();
     *state.sel_anchor.lock().unwrap() = None;
+}
+
+/// 弹出“移到回收站”确认弹窗（只接受本机可删除的具体文件/文件夹）。
+fn prompt_delete_local_paths(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if !is_deletable_local_path(&p) {
+            continue;
+        }
+        if !targets.iter().any(|q| q == &p) {
+            targets.push(p);
+        }
+    }
+    if targets.is_empty() {
+        ui.set_status_text("没有可删除的项目".into());
+        return;
+    }
+    let total = targets.len();
+    let entries: Vec<String> = targets
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            let kind = if p.is_dir() { "文件夹" } else { "文件" };
+            format!("· {name}（{kind}）")
+        })
+        .collect();
+    let mut shown: Vec<String> = entries.iter().take(4).cloned().collect();
+    if total > 4 {
+        shown.push(format!("… 等共 {total} 项"));
+    }
+    let message = format!(
+        "以下 {total} 个项目将移到回收站，之后可以从回收站还原：\n\n{}",
+        shown.join("\n")
+    );
+    *state.pending_delete.lock().unwrap() = targets;
+    ui.set_delete_message(message.into());
+    ui.set_delete_visible(true);
+}
+
+/// Delete 键：删除当前本机列表选中的条目；压缩包内条目和磁盘根目录不处理。
+fn request_delete_selection(ui: &AppWindow, state: &AppState) {
+    if modal_blocking(ui) {
+        return;
+    }
+    if !*state.local_mode.lock().unwrap() {
+        if state.selected.lock().unwrap().is_some() {
+            ui.set_status_text("压缩包里的内容不能直接删除".into());
+        }
+        return;
+    }
+    if state.local_dir.lock().unwrap().is_none() {
+        if state.selected.lock().unwrap().is_some() {
+            ui.set_status_text("不能删除磁盘".into());
+        }
+        return;
+    }
+    let targets: Vec<String> = {
+        let multi = state.multi_selected.lock().unwrap().clone();
+        if !multi.is_empty() {
+            multi
+        } else {
+            state.selected.lock().unwrap().clone().into_iter().collect()
+        }
+    };
+    if targets.is_empty() {
+        return;
+    }
+    prompt_delete_local_paths(ui, state, targets.into_iter().map(PathBuf::from).collect());
+}
+
+/// 取消删除确认。
+fn cancel_pending_delete(ui: &AppWindow, state: &AppState) {
+    state.pending_delete.lock().unwrap().clear();
+    ui.set_delete_visible(false);
+    ui.set_delete_message("".into());
+}
+
+/// 确认删除：调用系统回收站接口；失败时不改用永久删除，只提示错误。
+fn confirm_pending_delete(ui: &AppWindow, state: &AppState) {
+    let targets = std::mem::take(&mut *state.pending_delete.lock().unwrap());
+    ui.set_delete_visible(false);
+    ui.set_delete_message("".into());
+    if targets.is_empty() {
+        return;
+    }
+    let total = targets.len();
+    match recycle_paths(&targets) {
+        Ok(()) => {
+            let mut moved_up = false;
+            {
+                let mut cur = state.local_dir.lock().unwrap();
+                if let Some(c) = cur.clone() {
+                    if let Some(hit) = targets.iter().find(|p| c == **p || c.starts_with(p)) {
+                        *cur = hit.parent().map(|x| x.to_path_buf());
+                        moved_up = true;
+                    }
+                }
+            }
+            if moved_up {
+                *state.search.lock().unwrap() = String::new();
+                ui.set_search_text("".into());
+            }
+            {
+                let mut expanded = state.local_tree_expanded.lock().unwrap();
+                expanded.retain(|e| !targets.iter().any(|p| e == p || e.starts_with(p)));
+            }
+            clear_selected(state);
+            ui.set_selected_path("".into());
+            refresh_local_view(ui, state);
+            ui.set_status_text(format!("已移到回收站：{total} 项").into());
+        }
+        Err(e) => {
+            show_info(
+                ui,
+                "移到回收站失败",
+                &format!(
+                    "没有删除任何内容：{e}。\n如果这个位置不支持回收站，请在资源管理器中手动处理。"
+                ),
+            );
+        }
+    }
 }
 
 /// 单选：把某个条目设为唯一选中项。
@@ -2520,6 +2693,8 @@ fn modal_blocking(ui: &AppWindow) -> bool {
         || ui.get_conflict_visible()
         || ui.get_vault_visible()
         || ui.get_about_visible()
+        || ui.get_today_visible()
+        || ui.get_delete_visible()
 }
 
 /// 右侧列表单击：普通点击单选；Ctrl 切换单项；Shift 连选一段。
@@ -4002,6 +4177,25 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     // 提示弹窗关闭
+    // 删除到回收站确认弹窗
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_delete_confirmed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                confirm_pending_delete(&ui, &state);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_delete_cancelled(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                cancel_pending_delete(&ui, &state);
+            }
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         ui.on_info_closed(move || {
@@ -4388,13 +4582,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     items.push(ctx_row("打开位置", "open-location", true));
                 }
                 items.push(ctx_row("信息", "info", true));
+                if local {
+                    items.push(ctx_sep());
+                    items.push(ctx_row("删除到回收站", "delete", true));
+                }
             }
             let n = items.len() as f32;
             ui.set_ctx_items(ModelRc::new(VecModel::from(items)));
             let h = 8.0 + n * 26.0;
             let ws = ui.window().size();
-            let nx = x.max(0.0).min((ws.width as f32 - 196.0).max(0.0));
-            let ny = y.max(0.0).min((ws.height as f32 - h).max(0.0));
+            let scale = ui.window().scale_factor().max(0.5);
+            let nx = x.max(0.0).min(((ws.width as f32 / scale) - 196.0).max(0.0));
+            let ny = y.max(0.0).min(((ws.height as f32 / scale) - h).max(0.0));
             ui.set_ctx_x(nx);
             ui.set_ctx_y(ny);
             ui.set_ctx_open(true);
@@ -4422,12 +4621,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 items.push(ctx_row("复制路径", "copy-path", true));
             }
             items.push(ctx_row("刷新", "refresh", true));
+            if local && Path::new(&raw).parent().is_some() {
+                items.push(ctx_sep());
+                items.push(ctx_row("删除到回收站", "delete", true));
+            }
             let n = items.len() as f32;
             ui.set_ctx_items(ModelRc::new(VecModel::from(items)));
             let h = 8.0 + n * 26.0;
             let ws = ui.window().size();
-            let nx = x.max(0.0).min((ws.width as f32 - 196.0).max(0.0));
-            let ny = y.max(0.0).min((ws.height as f32 - h).max(0.0));
+            let scale = ui.window().scale_factor().max(0.5);
+            let nx = x.max(0.0).min(((ws.width as f32 / scale) - 196.0).max(0.0));
+            let ny = y.max(0.0).min(((ws.height as f32 / scale) - h).max(0.0));
             ui.set_ctx_x(nx);
             ui.set_ctx_y(ny);
             ui.set_ctx_open(true);
@@ -4461,6 +4665,24 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.invoke_extract_requested(sub);
                 }
                 "copy-files" => copy_selected_files_action(&ui, &state),
+                "delete" => {
+                    if !*state.local_mode.lock().unwrap() {
+                        return;
+                    }
+                    if let Some((p, _, is_tree)) = tgt {
+                        if is_tree {
+                            prompt_delete_local_paths(&ui, &state, vec![PathBuf::from(p)]);
+                        } else {
+                            let multi = state.multi_selected.lock().unwrap().clone();
+                            let paths: Vec<PathBuf> = if multi.iter().any(|m| m == &p) {
+                                multi.into_iter().map(PathBuf::from).collect()
+                            } else {
+                                vec![PathBuf::from(p)]
+                            };
+                            prompt_delete_local_paths(&ui, &state, paths);
+                        }
+                    }
+                }
                 "copy-path" => {
                     if let Some((p, _, true)) = tgt {
                         if copy_to_clipboard(&p) {
@@ -4582,6 +4804,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "refresh" => refresh_action(&ui, &state),
                 "select-all" => select_all_action(&ui, &state),
                 "copy-files" => copy_selected_files_action(&ui, &state),
+                "delete" => request_delete_selection(&ui, &state),
                 "escape" => {
                     if !state.search.lock().unwrap().trim().is_empty() {
                         *state.search.lock().unwrap() = String::new();
@@ -4783,7 +5006,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  8. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。\n\
                  9. 加密 RAR：点右上角「帮助」→「关于 UnzipLite」→「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
                  10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
-                 11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。\n\
+                 11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。本机列表里的文件或文件夹可按 Delete（或右键「删除到回收站」）移到回收站。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
                  13. 今日压缩包：工具栏点「今日压缩包」可查看今天新进入电脑的压缩包（桌面、下载、文档及下一层子文件夹），支持打开、所在位置和刷新。",
             );
