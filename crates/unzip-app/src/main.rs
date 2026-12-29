@@ -374,6 +374,124 @@ fn refresh_today_rows(ui: &AppWindow) {
     ui.set_today_summary(
         format!("今天进入电脑的压缩包（桌面、下载、文档及下一层子文件夹，共 {count} 个）").into(),
     );
+    ui.set_today_empty_text(
+        "今天还没有新进入电脑的压缩包。\n把压缩包下载或复制到桌面、下载、文档后，点「刷新」即可看到。"
+            .into(),
+    );
+}
+
+/// 把一条记录插到最前，去重（Windows 路径不区分大小写）并限制总条数。
+fn push_recent_archive(list: &mut Vec<RecentArchive>, path: &Path, opened_at: u64) {
+    let key = path.to_string_lossy().to_lowercase();
+    list.retain(|e| e.path.to_string_lossy().to_lowercase() != key);
+    list.insert(
+        0,
+        RecentArchive {
+            path: path.to_path_buf(),
+            opened_at,
+        },
+    );
+    list.truncate(MAX_RECENT_ARCHIVES);
+}
+
+/// 成功打开压缩包后记入最近打开记录，并写入本机设置文件。
+fn record_recent_archive(state: &AppState, path: &Path) {
+    let opened_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    {
+        let mut list = state.recent_opened.lock().unwrap();
+        push_recent_archive(&mut list, path, opened_at);
+    }
+    save_settings_file(state);
+}
+
+fn format_recent_opened_at(secs: u64) -> String {
+    let Some(dt) = local_datetime(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)) else {
+        return "—".to_string();
+    };
+    let today = local_today();
+    if today == Some((dt.year, dt.month, dt.day)) {
+        format!("今天 {:02}:{:02}", dt.hour, dt.minute)
+    } else if today.map(|(y, _, _)| y == dt.year).unwrap_or(false) {
+        format!("{:02}-{:02} {:02}:{:02}", dt.month, dt.day, dt.hour, dt.minute)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute
+        )
+    }
+}
+
+fn recent_archive_rows(entries: &[RecentArchive]) -> Vec<TodayRow> {
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for entry in entries {
+        let key = entry.path.to_string_lossy().to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(md) = std::fs::metadata(&entry.path) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        let name = entry
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.path.display().to_string());
+        let parent_label = entry
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                entry
+                    .path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let detail = format!(
+            "{} · {} · {}",
+            format_recent_opened_at(entry.opened_at),
+            format_size(md.len()),
+            parent_label
+        );
+        rows.push(TodayRow {
+            name: name.into(),
+            detail: detail.into(),
+            path: entry.path.to_string_lossy().into_owned().into(),
+        });
+    }
+    rows
+}
+
+fn refresh_recent_rows(ui: &AppWindow, state: &AppState) {
+    let entries = state.recent_opened.lock().unwrap().clone();
+    let rows = recent_archive_rows(&entries);
+    let count = rows.len();
+    ui.set_today_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_today_summary(
+        format!("最近打开过的压缩包（共 {count} 个，最多保留 {MAX_RECENT_ARCHIVES} 个）").into(),
+    );
+    ui.set_today_empty_text(
+        "还没有打开过压缩包。\n从工具栏「打开」或双击压缩包打开后，会记在这里，下次启动也能看到。"
+            .into(),
+    );
+}
+
+fn show_today_tab(ui: &AppWindow, state: &AppState, tab: i32) {
+    ui.set_today_tab(tab);
+    if tab == 1 {
+        refresh_today_rows(ui);
+    } else {
+        refresh_recent_rows(ui, state);
+    }
 }
 
 /// 压缩包内文件预览用的临时根目录。
@@ -1291,6 +1409,15 @@ struct PasswordReply {
     remember: bool,
 }
 
+/// 最近打开过的压缩包（按打开时间倒序，最多保留 12 条）。
+#[derive(Clone, Debug)]
+struct RecentArchive {
+    path: PathBuf,
+    opened_at: u64,
+}
+
+const MAX_RECENT_ARCHIVES: usize = 12;
+
 #[derive(Clone)]
 struct AppState {
     archive: Arc<Mutex<Option<PathBuf>>>,
@@ -1356,6 +1483,8 @@ struct AppState {
     last_open_dir: Arc<Mutex<Option<PathBuf>>>,
     /// 上次关闭时的窗口位置和大小，下次启动恢复。
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+    /// 最近打开过的压缩包（保存到本机设置文件）。
+    recent_opened: Arc<Mutex<Vec<RecentArchive>>>,
     /// 打开压缩包的序号：连续快速打开多个压缩包时，忽略先前那个迟到的读取结果。
     open_seq: Arc<AtomicU64>,
 }
@@ -1374,6 +1503,7 @@ struct LoadedSettings {
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
+    recent_opened: Vec<RecentArchive>,
 }
 
 /// 本机简易设置：%APPDATA%\UnzipLite\settings.ini
@@ -1390,6 +1520,7 @@ fn load_settings_file() -> LoadedSettings {
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
+        recent_opened: Vec::new(),
     };
     let mut wx: Option<i32> = None;
     let mut wy: Option<i32> = None;
@@ -1425,6 +1556,17 @@ fn load_settings_file() -> LoadedSettings {
                     ww = v.trim().parse::<u32>().ok();
                 } else if let Some(v) = line.strip_prefix("window_h=") {
                     wh = v.trim().parse::<u32>().ok();
+                } else if let Some(v) = line.strip_prefix("recent_opened=") {
+                    if out.recent_opened.len() < MAX_RECENT_ARCHIVES {
+                        if let Some((ts, p)) = v.split_once('\t') {
+                            if let (Ok(opened_at), true) = (ts.trim().parse::<u64>(), !p.trim().is_empty()) {
+                                out.recent_opened.push(RecentArchive {
+                                    path: PathBuf::from(p.trim()),
+                                    opened_at,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1470,6 +1612,13 @@ fn save_settings_file(state: &AppState) {
             g.x, g.y, g.w, g.h
         ));
     }
+    for entry in state.recent_opened.lock().unwrap().iter() {
+        let p = entry
+            .path
+            .to_string_lossy()
+            .replace(['\r', '\n', '\t'], " ");
+        text.push_str(&format!("recent_opened={}\t{}\n", entry.opened_at, p));
+    }
     // 先写同目录临时文件再改名，避免写入过程中崩溃/断电时把设置文件截断成空文件。
     let tmp = path.with_extension("ini.tmp");
     if std::fs::write(&tmp, &text).is_ok() {
@@ -1490,6 +1639,7 @@ impl AppState {
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
+        let recent_opened = loaded.recent_opened;
         Self {
             archive: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
@@ -1525,6 +1675,7 @@ impl AppState {
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
+            recent_opened: Arc::new(Mutex::new(recent_opened)),
             open_seq: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -2392,6 +2543,9 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                     println!("{}", redact::log_line("已打开", Some(&path)));
                     // 右键菜单启动：列表读好后自动解压到预设位置
                     let auto = state2.auto_dest.lock().unwrap().take();
+                    if auto.is_none() {
+                        record_recent_archive(&state2, &path);
+                    }
                     if let Some(dest) = auto {
                         start_extract(&ui, &state2, path, dest, None);
                     }
@@ -5066,12 +5220,19 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // 今日压缩包：打开列表弹窗、刷新、打开某个压缩包、打开所在位置、关闭
+    // 最近压缩包：包含「最近打开」和「今日新增」两个页签
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_today_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            refresh_today_rows(&ui);
+            let recent_empty = recent_archive_rows(&state.recent_opened.lock().unwrap()).is_empty();
+            let tab = if recent_empty && !collect_today_archives().is_empty() {
+                1
+            } else {
+                0
+            };
+            show_today_tab(&ui, &state, tab);
             ui.set_info_visible(false);
             ui.set_password_visible(false);
             ui.set_conflict_visible(false);
@@ -5083,9 +5244,19 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_today_tab_requested(move |tab| {
+            if let Some(ui) = ui_weak.upgrade() {
+                show_today_tab(&ui, &state, tab);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_today_refresh_requested(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                refresh_today_rows(&ui);
+                show_today_tab(&ui, &state, ui.get_today_tab());
             }
         });
     }
@@ -5097,8 +5268,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let p = PathBuf::from(path.as_str());
             ui.set_today_visible(false);
             if !p.is_file() {
-                refresh_today_rows(&ui);
-                show_info(&ui, "文件不存在", "这个压缩包已经不在原来的位置了，请回到「今日压缩包」刷新后再试。");
+                show_today_tab(&ui, &state, ui.get_today_tab());
+                show_info(&ui, "文件不存在", "这个压缩包已经不在原来的位置了，请回到「最近压缩包」刷新后再试。");
                 return;
             }
             record_location(&state);
@@ -6078,7 +6249,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
                  11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。本机列表里的文件或文件夹可按 Delete（或右键「删除到回收站」）移到回收站。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
-                 13. 今日压缩包：工具栏点「今日压缩包」可查看今天新进入电脑的压缩包（桌面、下载、文档及下一层子文件夹），支持打开、所在位置和刷新。\n\
+                 13. 最近压缩包：工具栏点「最近压缩包」可查看最近打开的记录，以及今天新进入电脑的压缩包（桌面、下载、文档等），支持打开、所在位置和刷新。\n\
                  14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消；结果会显示剩余时间、压缩率和错误数。本机多选 2 个及以上压缩包时，可右键「批量测试所选」或直接点工具栏「测试压缩包」一次检查多个。",
             );
             ui.set_info_tall(true);
@@ -6693,6 +6864,40 @@ mod tests {
         let mut names: Vec<String> = out.into_iter().map(|(n, _, _, _)| n).collect();
         names.sort();
         assert_eq!(names, vec!["今天.zip".to_string(), "里面的.7z".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_archives_dedup_limit_and_filter_missing() {
+        let mut list = Vec::new();
+        for i in 0..15 {
+            push_recent_archive(&mut list, Path::new(&format!("C:/demo/a{i}.zip")), i);
+        }
+        assert_eq!(list.len(), MAX_RECENT_ARCHIVES);
+        assert_eq!(list[0].path, PathBuf::from("C:/demo/a14.zip"));
+        push_recent_archive(&mut list, Path::new("c:/demo/A10.ZIP"), 99);
+        assert_eq!(list[0].opened_at, 99);
+        assert_eq!(list.len(), MAX_RECENT_ARCHIVES);
+        assert_eq!(
+            list.iter()
+                .filter(|e| e.path.to_string_lossy().eq_ignore_ascii_case("C:/demo/a10.zip"))
+                .count(),
+            1
+        );
+
+        let dir = std::env::temp_dir().join(format!("unzip_lite_recent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("有.zip");
+        std::fs::write(&file, b"zip").unwrap();
+        let entries = vec![
+            RecentArchive { path: file.clone(), opened_at: 1 },
+            RecentArchive { path: dir.join("没有.zip"), opened_at: 2 },
+        ];
+        let rows = recent_archive_rows(&entries);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_str(), "有.zip");
+        assert!(rows[0].detail.contains("3 B"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -417,13 +417,16 @@ export component AppWindow inherits Window {
     callback about-closed();
     callback about-download-unrar();
 
-    // 今日压缩包弹窗：今天新进入电脑（按创建时间）的压缩包
+    // 最近压缩包弹窗：最近打开记录 + 今天新进入电脑（按创建时间）的压缩包
     in property <bool> today-visible;
     in property <[TodayRow]> today-rows;
     in property <string> today-summary;
+    in property <string> today-empty-text;
+    in property <int> today-tab: 0;
     callback today-requested();
     callback today-closed();
     callback today-refresh-requested();
+    callback today-tab-requested(int);
     callback today-open-requested(string);
     callback today-open-folder-requested(string);
 
@@ -563,7 +566,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 ToolButton {
-                    label: "今日压缩包";
+                    label: "最近压缩包";
                     active: !root.busy;
                     clicked => { root.menu-open = ""; root.today-requested(); }
                     Path {
@@ -1754,7 +1757,7 @@ export component AppWindow inherits Window {
 
         if root.today-visible : Rectangle {
             width: 660px;
-            height: 528px;
+            height: 556px;
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -1762,7 +1765,29 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: 20px;
                 spacing: 10px;
-                Text { text: "今日压缩包"; font-size: 17px; font-weight: 600; color: #111111; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "最近压缩包";
+                        font-size: 17px;
+                        font-weight: 600;
+                        color: #111111;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    MonoButton {
+                        width: 86px;
+                        text: "最近打开";
+                        primary: root.today-tab == 0;
+                        clicked => { root.today-tab-requested(0); }
+                    }
+                    MonoButton {
+                        width: 86px;
+                        text: "今日新增";
+                        primary: root.today-tab == 1;
+                        clicked => { root.today-tab-requested(1); }
+                    }
+                }
                 Text {
                     text: root.today-summary;
                     font-size: 12px;
@@ -1778,7 +1803,7 @@ export component AppWindow inherits Window {
                     if root.today-rows.length == 0 : Text {
                         width: 100%;
                         height: 100%;
-                        text: "今天还没有新进入电脑的压缩包。\n把压缩包下载或复制到桌面、下载、文档后，点「刷新」即可看到。";
+                        text: root.today-empty-text;
                         font-size: 12px;
                         color: #999999;
                         horizontal-alignment: center;
