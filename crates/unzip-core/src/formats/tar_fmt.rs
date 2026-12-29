@@ -55,6 +55,7 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
             index: i,
             name,
             size,
+            size_known: true,
             compressed_size: None,
             is_dir,
             encrypted: false,
@@ -161,15 +162,41 @@ pub fn list_single(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
     let reader = open_decoder(path, format)?;
     let mut probe = [0u8; 1];
     let _ = reader.take(1).read(&mut probe).map_err(tar_err)?;
+    // GZ 尾部 4 字节按规范保存解压后大小（未压缩数据 mod 2^32），可以直接显示；
+    // BZ2/XZ/ZST 的流头通常不携带解压后大小，标为未知，界面显示“未知”而不是“0 B”。
+    let known_size = if format == Format::Gz {
+        gz_trailer_size(path)
+    } else {
+        None
+    };
     Ok(vec![EntryInfo {
         index: 0,
         name: single_output_name(path),
-        size: 0,
+        size: known_size.unwrap_or(0),
+        size_known: known_size.is_some(),
         compressed_size: None,
         is_dir: false,
         encrypted: false,
-        note: Some("单文件压缩流，大小解压后确定".to_string()),
+        note: Some(if known_size.is_some() {
+            "单文件压缩流".to_string()
+        } else {
+            "解压后确定大小".to_string()
+        }),
     }])
+}
+
+/// 读取 GZ 尾部 ISIZE（解压后大小 mod 2^32）。文件过短或读取失败时返回 None。
+fn gz_trailer_size(path: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 18 {
+        return None;
+    }
+    file.seek(SeekFrom::End(-4)).ok()?;
+    let mut buf = [0u8; 4];
+    file.read_exact(&mut buf).ok()?;
+    Some(u32::from_le_bytes(buf) as u64)
 }
 
 pub fn extract_single(
@@ -197,4 +224,35 @@ pub fn extract_single(
     p.files_done = 1;
     progress(&p);
     Ok(sink.into_summary())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../m0_fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn single_stream_reports_known_gz_size_and_unknown_stream_size() {
+        let gz = list_single(&fixture("single_hello.txt.gz")).unwrap();
+        assert_eq!(gz.len(), 1);
+        assert!(gz[0].size_known);
+        assert_eq!(gz[0].size, 34);
+        assert_eq!(gz[0].note.as_deref(), Some("单文件压缩流"));
+
+        for name in [
+            "single_hello.txt.bz2",
+            "single_hello.txt.xz",
+            "single_hello.txt.zst",
+        ] {
+            let entries = list_single(&fixture(name)).unwrap();
+            assert_eq!(entries.len(), 1, "{name}");
+            assert!(!entries[0].size_known, "{name} 不应显示为已知 0 B");
+            assert_eq!(entries[0].note.as_deref(), Some("解压后确定大小"), "{name}");
+        }
+    }
 }

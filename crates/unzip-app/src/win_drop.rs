@@ -155,6 +155,64 @@ pub fn clamp_window_rect(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, u32, u32)
     (x, y, w, h)
 }
 
+/// 读取窗口当前所在显示器的实际 DPI 缩放（例如 125% 返回 1.25）。
+/// 比在窗口刚创建时读 Slint 的 scale_factor 更可靠，避免高 DPI 下把物理像素当成逻辑像素。
+pub fn window_scale_factor(window: &slint::Window) -> Option<f32> {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    let hwnd = hwnd_of(window)?;
+    let dpi = unsafe { GetDpiForWindow(hwnd as HWND) };
+    if dpi > 0 {
+        Some(dpi as f32 / 96.0)
+    } else {
+        None
+    }
+}
+
+/// 首次启动（没有保存过位置时）按主屏工作区居中，并限制在任务栏上方的可用范围内。
+pub fn centered_window_rect(w: u32, h: u32) -> (i32, i32, u32, u32) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SystemParametersInfoW, SPI_GETWORKAREA,
+    };
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) };
+    let (vx, vy, vw, vh) = if ok != 0 && work.right > work.left && work.bottom > work.top {
+        (
+            work.left,
+            work.top,
+            (work.right - work.left) as u32,
+            (work.bottom - work.top) as u32,
+        )
+    } else {
+        let (sx, sy, sw, sh) = unsafe {
+            (
+                GetSystemMetrics(0),
+                GetSystemMetrics(1),
+                GetSystemMetrics(78),
+                GetSystemMetrics(79),
+            )
+        };
+        if sw >= 640 && sh >= 480 {
+            (sx, sy, sw as u32, sh as u32)
+        } else {
+            return (0, 0, w.max(1180), h.max(800));
+        }
+    };
+    let max_w = vw.saturating_sub(40).max(640);
+    let max_h = vh.saturating_sub(60).max(480);
+    let w = w.clamp(640, max_w);
+    let h = h.clamp(480, max_h);
+    let x = vx + ((vw as i32 - w as i32) / 2).max(0);
+    let y = vy + ((vh as i32 - h as i32) / 2).max(0);
+    (x, y, w, h)
+}
+
 /// M0 自测辅助：构造一个 HDROP 并向窗口发送 WM_DROPFILES，等价于资源管理器拖进一个或多个文件。
 pub fn simulate_drop(hwnd: isize, path: &str) {
     simulate_drop_many(hwnd, &[path.to_string()]);

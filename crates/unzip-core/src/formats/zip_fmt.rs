@@ -74,6 +74,7 @@ pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<Entr
             index: i,
             name,
             size: entry.size(),
+            size_known: true,
             compressed_size: Some(entry.compressed_size()),
             is_dir: entry.is_dir(),
             encrypted: entry.encrypted(),

@@ -61,6 +61,7 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
             index: i,
             name: e.name.replace('\\', "/"),
             size: e.size,
+            size_known: true,
             compressed_size: Some(e.packed_size),
             is_dir: e.is_dir(),
             encrypted: e.encrypted,

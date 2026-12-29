@@ -387,6 +387,7 @@ fn parse_lt(text: &str) -> Vec<EntryInfo> {
                 index,
                 name: norm,
                 size: *size,
+                size_known: true,
                 compressed_size: *packed,
                 is_dir,
                 encrypted: *encrypted,

@@ -38,6 +38,7 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<EntryInfo>, Unzip
             index: i,
             name: f.name.replace('\\', "/"),
             size: f.size,
+            size_known: true,
             compressed_size: Some(f.compressed_size),
             is_dir: f.is_directory,
             encrypted: archive.is_file_encrypted(i),

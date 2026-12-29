@@ -137,6 +137,34 @@ fn cleanup_old_previews() {
     }
 }
 
+fn format_duration(seconds: f64) -> String {
+    let s = seconds.ceil().max(1.0);
+    if s < 60.0 {
+        format!("{} 秒", s as u64)
+    } else if s < 3600.0 {
+        format!("{} 分 {} 秒", (s / 60.0) as u64, (s % 60.0) as u64)
+    } else {
+        format!("{} 小时 {} 分", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+    }
+}
+
+/// 解压速度与预计剩余时间；刚开始或总大小未知时返回空串，不显示不靠谱的估算。
+fn format_progress_eta(p: &formats::Progress, elapsed_secs: f64) -> String {
+    if elapsed_secs < 0.5 || p.bytes_done == 0 {
+        return String::new();
+    }
+    let speed = p.bytes_done as f64 / elapsed_secs;
+    if !speed.is_finite() || speed <= 0.0 {
+        return String::new();
+    }
+    let mut out = format!("{} /s", format_size(speed as u64));
+    if p.bytes_total > p.bytes_done {
+        let eta = (p.bytes_total - p.bytes_done) as f64 / speed;
+        out.push_str(&format!("，约剩 {}", format_duration(eta)));
+    }
+    out
+}
+
 fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes as f64;
@@ -231,8 +259,10 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         name: display.into(),
         size_text: if e.is_dir {
             "文件夹".into()
-        } else {
+        } else if e.size_known {
             format_size(e.size).into()
+        } else {
+            "未知".into()
         },
         note: match (e.encrypted, &e.note) {
             (true, Some(n)) => format!("已加密 · {n}").into(),
@@ -843,6 +873,9 @@ fn load_settings_file() -> LoadedSettings {
     let mut wy: Option<i32> = None;
     let mut ww: Option<u32> = None;
     let mut wh: Option<u32> = None;
+    // 旧版本的窗口尺寸记的是物理像素，x/y 也是旧版的偏左上位置；
+    // 没有 v2 标记时不沿用旧几何，首次启动按新默认尺寸居中一次，之后正常记忆。
+    let mut geom_v2 = false;
     if let Some(path) = settings_file_path() {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
@@ -858,6 +891,8 @@ fn load_settings_file() -> LoadedSettings {
                     if !v.is_empty() {
                         out.last_open_dir = Some(PathBuf::from(v));
                     }
+                } else if let Some(v) = line.strip_prefix("window_geom_v2=") {
+                    geom_v2 = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("window_x=") {
                     wx = v.trim().parse::<i32>().ok();
                 } else if let Some(v) = line.strip_prefix("window_y=") {
@@ -870,9 +905,11 @@ fn load_settings_file() -> LoadedSettings {
             }
         }
     }
-    if let (Some(x), Some(y), Some(w), Some(h)) = (wx, wy, ww, wh) {
-        if w >= 520 && h >= 380 && w <= 10000 && h <= 10000 {
-            out.window_geometry = Some(WindowGeometry { x, y, w, h });
+    if geom_v2 {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (wx, wy, ww, wh) {
+            if w >= 520 && h >= 380 && w <= 10000 && h <= 10000 {
+                out.window_geometry = Some(WindowGeometry { x, y, w, h });
+            }
         }
     }
     out
@@ -903,7 +940,7 @@ fn save_settings_file(state: &AppState) {
     );
     if let Some(g) = geom {
         text.push_str(&format!(
-            "window_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\n",
+            "window_geom_v2=1\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\n",
             g.x, g.y, g.w, g.h
         ));
     }
@@ -1420,19 +1457,26 @@ fn show_password_dialog(
     pending: Pending,
     title: &str,
     error: &str,
+    prefill: &str,
 ) {
     *state.pending.lock().unwrap() = Some(pending);
     ui.set_password_title(title.into());
     ui.set_password_error(error.into());
-    ui.set_password_input("".into());
+    ui.set_password_input(prefill.into());
     ui.set_password_show(false);
-    // 手动输入的新密码默认勾选“保存到密码库”，验证成功后便于以后自动尝试；用户可取消勾选。
-    ui.set_password_remember(true);
+    // 保存密码默认不勾选，避免不熟悉的人在不知情时把密码写入本机；勾选时会显示加密保存说明。
+    ui.set_password_remember(false);
     ui.set_password_visible(true);
     set_window_ime(ui, false);
     ui.set_info_visible(false);
     ui.set_vault_visible(false);
+    ui.set_vault_confirm_clear(false);
     ui.set_about_visible(false);
+    // 密码输错后保留原输入并全选，用户可直接改写，也可以看清水印后重新输入
+    if !prefill.is_empty() {
+        let next = ui.get_password_select_token().wrapping_add(1);
+        ui.set_password_select_token(next);
+    }
 
     // 自动化自测：环境变量提供密码时直接代填，等价于用户输入后点“确定”。
     if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
@@ -1654,10 +1698,13 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     restore_local_after_open_failure(ui, state);
     match e {
         UnzipError::PasswordRequired => {
+            *state.password.lock().unwrap() = None;
             ui.set_status_text("这个压缩包需要密码".into());
-            show_password_dialog(ui, state, Pending::Open { path }, "这个压缩包需要密码", "");
+            show_password_dialog(ui, state, Pending::Open { path }, "这个压缩包需要密码", "", "");
         }
         UnzipError::WrongPassword => {
+            // 保留刚才手动输入的密码，弹窗会全选，方便直接修改
+            let prefill = state.password.lock().unwrap().clone().unwrap_or_default();
             ui.set_status_text("密码不对，请重新输入".into());
             show_password_dialog(
                 ui,
@@ -1665,6 +1712,7 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
                 Pending::Open { path },
                 "这个压缩包需要密码",
                 "密码不对，请重新输入",
+                &prefill,
             );
         }
         UnzipError::RarEncrypted => {
@@ -2465,10 +2513,16 @@ fn start_open_archive_entry(
                         },
                         "这个文件需要密码",
                         "",
+                        "",
                     );
                 }
                 Err(UnzipError::WrongPassword) => {
-                    *state2.password.lock().unwrap() = None;
+                    let prefill = state2
+                        .password
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_default();
                     ui.set_status_text("密码不对，请重新输入".into());
                     show_password_dialog(
                         &ui,
@@ -2479,6 +2533,7 @@ fn start_open_archive_entry(
                         },
                         "这个文件需要密码",
                         "密码不对，请重新输入",
+                        &prefill,
                     );
                 }
                 Err(e) => {
@@ -2640,6 +2695,21 @@ fn pick_extract_dest(state: &AppState, path: &Path, subfolder: bool) -> Option<P
     })
 }
 
+/// “解压到这里”的目标目录：勾选“单独的文件夹”时放在压缩包旁边的同名文件夹，
+/// 未勾选时才直接放到压缩包所在目录。
+fn extract_here_dest(path: &Path, subfolder: bool) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if subfolder {
+        parent.join(archive_stem(path))
+    } else {
+        parent
+    }
+}
+
 /// 点“全部解压”：选位置（默认放进与压缩包同名的单独文件夹），然后开始解压。
 fn choose_and_extract(ui: &AppWindow, state: &AppState, subfolder: bool) {
     let Some(path) = current_archive(state) else {
@@ -2779,6 +2849,7 @@ fn start_extract(
                 opts.selected = Some(sel);
             }
             let mut last_update = Instant::now() - Duration::from_secs(1);
+            let attempt_started = Instant::now();
             let weak_progress = weak.clone();
             let cancel_cb = cancel.clone();
             let mut cb = |p: &formats::Progress| -> bool {
@@ -2796,11 +2867,18 @@ fn start_extract(
                     };
                     let name = p.current_name.clone();
                     let pct = (frac * 100.0).round() as u32;
+                    let detail =
+                        format_progress_eta(p, attempt_started.elapsed().as_secs_f64());
                     let w = weak_progress.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = w.upgrade() {
                             ui.set_progress(frac);
-                            ui.set_status_text(format!("正在解压：{name}（{pct}%）").into());
+                            let text = if detail.is_empty() {
+                                format!("正在解压：{name}（{pct}%）")
+                            } else {
+                                format!("正在解压：{name}（{pct}% · {detail}）")
+                            };
+                            ui.set_status_text(text.into());
                         }
                     });
                 }
@@ -2863,6 +2941,10 @@ fn start_extract(
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
+            // 密码错误时把刚才手动输入的错误密码放回状态，供密码框预填并全选
+            if matches!(&result, Err(UnzipError::WrongPassword)) {
+                *state2.password.lock().unwrap() = manual_pw.clone();
+            }
             handle_extract_result(&ui, &state2, archive, dest, selected, result);
         });
     });
@@ -2914,10 +2996,11 @@ fn handle_extract_result(
                 },
                 "这个压缩包需要密码",
                 "",
+                "",
             );
         }
         Err(UnzipError::WrongPassword) => {
-            *state.password.lock().unwrap() = None;
+            let prefill = state.password.lock().unwrap().take().unwrap_or_default();
             ui.set_progress(0.0);
             ui.set_status_text("密码不对，请重新输入".into());
             show_password_dialog(
@@ -2930,6 +3013,7 @@ fn handle_extract_result(
                 },
                 "这个压缩包需要密码",
                 "密码不对，请重新输入",
+                &prefill,
             );
         }
         Err(UnzipError::RarEncrypted) => {
@@ -2954,6 +3038,7 @@ fn ask_batch_password(
     reply_slot: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
     label: &str,
     error: &str,
+    prefill: &str,
 ) -> Option<PasswordReply> {
     // 自动化自测：环境变量提供密码时直接使用，不弹窗
     if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
@@ -2969,20 +3054,26 @@ fn ask_batch_password(
     let slot = reply_slot;
     let label = label.to_string();
     let error = error.to_string();
+    let prefill = prefill.to_string();
     let posted = slint::invoke_from_event_loop(move || {
         if let Some(ui) = w.upgrade() {
             *slot.lock().unwrap() = Some(tx);
             ui.set_password_title(format!("「{label}」需要密码").into());
             ui.set_password_error(error.into());
-            ui.set_password_input("".into());
+            ui.set_password_input(prefill.clone().into());
             ui.set_password_show(false);
-            // 手动输入的密码默认勾选保存，验证成功后写入密码库，下次自动尝试
-            ui.set_password_remember(true);
+            // 默认不勾选保存，勾选后界面会说明加密保存方式
+            ui.set_password_remember(false);
             ui.set_password_visible(true);
             set_window_ime(&ui, false);
             ui.set_info_visible(false);
             ui.set_conflict_visible(false);
+            ui.set_vault_confirm_clear(false);
             ui.set_about_visible(false);
+            if !prefill.is_empty() {
+                let next = ui.get_password_select_token().wrapping_add(1);
+                ui.set_password_select_token(next);
+            }
         }
     });
     if posted.is_err() {
@@ -3160,11 +3251,17 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 } else {
                     String::new()
                 };
+                let batch_prefill = if password_from_manual && wrong {
+                    password.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 match ask_batch_password(
                     weak.clone(),
                     state2.batch_password_reply.clone(),
                     &name,
                     &password_error,
+                    &batch_prefill,
                 ) {
                     Some(reply) => {
                         password = Some(reply.password);
@@ -3631,6 +3728,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             refresh_vault_ui(&ui, &state);
             ui.set_vault_new_password("".into());
+            ui.set_vault_confirm_clear(false);
             ui.set_info_visible(false);
             ui.set_password_visible(false);
             set_window_ime(&ui, true);
@@ -3666,6 +3764,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(()) => {
                     refresh_vault_ui(&ui, &state);
                     ui.set_vault_new_password("".into());
+                    ui.set_vault_confirm_clear(false);
                     ui.set_status_text("已添加到密码库".into());
                 }
                 Err(e) => {
@@ -3680,6 +3779,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_vault_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_vault_confirm_clear(false);
                 ui.set_vault_visible(false);
                 set_window_ime(&ui, true);
             }
@@ -3705,6 +3805,25 @@ fn main() -> Result<(), slint::PlatformError> {
                     );
                 }
             }
+            ui.set_vault_confirm_clear(false);
+            refresh_vault_ui(&ui, &state);
+        });
+    }
+    // 彻底清空已保存密码：先确认，确认后删除密码库文件并清空内存列表
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_vault_clear_saved(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match vault::save(&[]) {
+                Ok(()) => {
+                    state.saved_passwords.lock().unwrap().clear();
+                    ui.set_status_text("已清空密码库".into());
+                }
+                Err(e) => {
+                    ui.set_status_text(format!("清空密码库失败：{e}").into());
+                }
+            }
             refresh_vault_ui(&ui, &state);
         });
     }
@@ -3714,6 +3833,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_vault_clear_used(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             state.used_passwords.lock().unwrap().clear();
+            ui.set_vault_confirm_clear(false);
             refresh_vault_ui(&ui, &state);
         });
     }
@@ -4145,12 +4265,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(path) = current_archive(&state) else {
                 return;
             };
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            start_extract(&ui, &state, path, parent, None);
+            // 与“全部解压”保持一致：勾选“解压到单独的文件夹”时，就在压缩包旁边新建同名文件夹；
+            // 取消勾选才直接把文件散放到压缩包所在目录。
+            let dest = extract_here_dest(&path, ui.get_extract_subfolder());
+            start_extract(&ui, &state, path, dest, None);
         });
     }
     // 列表表头点击排序：再次点击同一列切换升序/降序
@@ -4389,14 +4507,26 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.show()?;
 
-    // 恢复上次窗口位置和大小（夹回当前屏幕范围，避免跑到屏幕外）
-    if let Some(g) = *state.window_geometry.lock().unwrap() {
-        let (x, y, w, h) = win_drop::clamp_window_rect(g.x, g.y, g.w, g.h);
-        ui.window().set_position(slint::PhysicalPosition::new(x, y));
-        // 等首帧窗口创建完成后再调整大小，否则会被 Slint 初始 width/height 覆盖。
+    // 恢复上次窗口位置和大小（宽度/高度按逻辑像素保存，乘以当前 DPI 缩放得到物理像素）；
+    // 首次启动没有记录时按主屏可用区域居中，并采用更合适的大屏默认尺寸。
+    // 先等首帧创建完成、拿到窗口真实 DPI 后再设置位置和大小，避免高 DPI 下内容被裁切。
+    {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         slint::Timer::single_shot(Duration::from_millis(120), move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let scale = win_drop::window_scale_factor(ui.window())
+                .unwrap_or_else(|| ui.window().scale_factor())
+                .max(0.5);
+            let (x, y, w, h) = if let Some(g) = *state.window_geometry.lock().unwrap() {
+                let phys_w = (g.w as f32 * scale).round().max(640.0) as u32;
+                let phys_h = (g.h as f32 * scale).round().max(480.0) as u32;
+                win_drop::clamp_window_rect(g.x, g.y, phys_w, phys_h)
+            } else {
+                let want_w = (1180.0 * scale).round().max(640.0) as u32;
+                let want_h = (800.0 * scale).round().max(480.0) as u32;
+                win_drop::centered_window_rect(want_w, want_h)
+            };
             ui.window().set_size(slint::PhysicalSize::new(w, h));
             ui.window().set_position(slint::PhysicalPosition::new(x, y));
         });
@@ -4414,6 +4544,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(ui) = ui_weak.upgrade() else { return };
                 let pos = ui.window().position();
                 let sz = ui.window().size();
+                let scale = win_drop::window_scale_factor(ui.window())
+                    .unwrap_or_else(|| ui.window().scale_factor())
+                    .max(0.5);
                 if sz.width < 520
                     || sz.height < 380
                     || sz.width > 10000
@@ -4426,8 +4559,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let geom = WindowGeometry {
                     x: pos.x,
                     y: pos.y,
-                    w: sz.width,
-                    h: sz.height,
+                    // 记逻辑尺寸，换到不同 DPI 缩放的显示器或重启后保持同样的界面大小
+                    w: ((sz.width as f32 / scale).round() as u32).max(520),
+                    h: ((sz.height as f32 / scale).round() as u32).max(380),
                 };
                 let mut guard = state.window_geometry.lock().unwrap();
                 if *guard != Some(geom) {
@@ -4689,6 +4823,7 @@ mod tests {
             index: 0,
             name: name.to_string(),
             size,
+            size_known: true,
             compressed_size: None,
             is_dir,
             encrypted: false,
@@ -4719,6 +4854,23 @@ mod tests {
         assert_eq!(names, vec!["中文资料", "数据", "hello.txt"]);
         assert!(rows[0].is_dir && rows[1].is_dir && !rows[2].is_dir);
         assert_eq!(rows[0].path.as_str(), "中文资料");
+    }
+
+    #[test]
+    fn extract_here_honors_subfolder_checkbox() {
+        let archive = Path::new("C:/下载/demo.zip");
+        assert_eq!(
+            extract_here_dest(archive, true),
+            PathBuf::from("C:/下载/demo")
+        );
+        assert_eq!(
+            extract_here_dest(archive, false),
+            PathBuf::from("C:/下载")
+        );
+        assert_eq!(
+            extract_here_dest(Path::new("C:/下载/备份.tar.gz"), true),
+            PathBuf::from("C:/下载/备份")
+        );
     }
 
     #[test]

@@ -523,6 +523,8 @@ pub struct EntryInfo {
     /// 解码后的显示名，统一用 `/` 分隔。
     pub name: String,
     pub size: u64,
+    /// 是否知道确切的解压后大小；单文件流等无法从元数据得知时为 false，界面显示“未知”而不是“0 B”。
+    pub size_known: bool,
     pub compressed_size: Option<u64>,
     pub is_dir: bool,
     pub encrypted: bool,

@@ -208,7 +208,7 @@ pub fn save(entries: &[VaultEntry]) -> Result<(), String> {
     };
     if entries.is_empty() {
         if path.exists() {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).map_err(|e| format!("无法删除密码库文件：{e}"))?;
         }
         return Ok(());
     }
@@ -254,5 +254,20 @@ mod tests {
         let mut data = encode(&[]);
         data.push(0);
         assert_eq!(decode(&data), Some(Vec::new()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_blob_hides_plaintext_password() {
+        let entries = vec![VaultEntry {
+            password: "PlainText-Secret-2026".to_string(),
+            source: "demo.zip".to_string(),
+        }];
+        let cipher = protect(&encode(&entries)).expect("DPAPI 加密应成功");
+        assert!(!cipher
+            .windows(b"PlainText-Secret-2026".len())
+            .any(|w| w == b"PlainText-Secret-2026"));
+        let plain = unprotect(&cipher).expect("DPAPI 解密应成功");
+        assert_eq!(decode(&plain), Some(entries));
     }
 }
