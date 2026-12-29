@@ -652,13 +652,26 @@ pub(crate) struct ExtractSink<'a> {
     pub summary: ExtractSummary,
     pending_target: Option<PathBuf>,
     pending_temp: Option<PathBuf>,
+    pending_new: bool,
+    /// 本次解压新建的文件/目录（按创建顺序），解压失败或取消时倒序删除。
+    created: Vec<PathBuf>,
+    committed: bool,
 }
 
 impl<'a> Drop for ExtractSink<'a> {
     fn drop(&mut self) {
-        // 解压中途取消或失败时，不留下写到一半的文件；写一半的临时文件直接删掉。
+        // 解压中途取消或失败时，不留下写到一半的文件或新建的文件/目录。
         if let Some(temp) = self.pending_temp.take() {
             let _ = std::fs::remove_file(temp);
+        }
+        if !self.committed {
+            for p in self.created.drain(..).rev() {
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
     }
 }
@@ -676,14 +689,43 @@ impl<'a> ExtractSink<'a> {
             summary: ExtractSummary::default(),
             pending_target: None,
             pending_temp: None,
+            pending_new: false,
+            created: Vec::new(),
+            committed: false,
         }
+    }
+
+    /// 逐级创建目录，并把本次新建的目录记入回滚列表。
+    fn ensure_dir_tracked(&mut self, dir: &Path) -> Result<(), UnzipError> {
+        if dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(d) = cur {
+            if d.exists() {
+                break;
+            }
+            missing.push(d.to_path_buf());
+            if d == self.root {
+                break;
+            }
+            cur = d.parent();
+        }
+        if !missing.is_empty() {
+            std::fs::create_dir_all(dir)?;
+            for d in missing.into_iter().rev() {
+                self.created.push(d);
+            }
+        }
+        Ok(())
     }
 
     /// 创建目录条目（同样走路径安全校验）。
     pub fn create_dir(&mut self, raw_name: &str) -> Result<(), UnzipError> {
         let rel = safety::sanitize_entry_path(raw_name)?;
         let target = self.root.join(rel);
-        std::fs::create_dir_all(&target)?;
+        self.ensure_dir_tracked(&target)?;
         Ok(())
     }
 
@@ -717,8 +759,9 @@ impl<'a> ExtractSink<'a> {
                 },
             }
         }
+        let is_new = !target.exists();
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            self.ensure_dir_tracked(parent)?;
         }
         // 先写到同目录临时文件，完整写完后再改名成目标文件；
         // 中途取消或出错时只会留下临时文件，由 Drop 删除，不会留下半截目标文件。
@@ -728,10 +771,12 @@ impl<'a> ExtractSink<'a> {
         let file = std::fs::File::create(&temp)?;
         self.pending_target = Some(target);
         self.pending_temp = Some(temp);
+        self.pending_new = is_new;
         Ok(Some(file))
     }
 
     pub fn into_summary(mut self) -> ExtractSummary {
+        self.committed = true;
         std::mem::take(&mut self.summary)
     }
 
@@ -744,7 +789,12 @@ impl<'a> ExtractSink<'a> {
         };
         if let Err(e) = std::fs::rename(&temp, &target) {
             let _ = std::fs::remove_file(&temp);
+            self.pending_new = false;
             return Err(e.into());
+        }
+        if self.pending_new {
+            self.created.push(target);
+            self.pending_new = false;
         }
         self.summary.files_written += 1;
         self.summary.bytes_written += bytes;
@@ -753,6 +803,7 @@ impl<'a> ExtractSink<'a> {
 
     fn discard_pending(&mut self) {
         self.pending_target = None;
+        self.pending_new = false;
         if let Some(temp) = self.pending_temp.take() {
             let _ = std::fs::remove_file(temp);
         }

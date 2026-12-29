@@ -21,7 +21,9 @@ fn map_zip_err(e: ZipError) -> UnzipError {
             UnzipError::PasswordRequired
         }
         ZipError::Io(io) => UnzipError::Io(io),
-        // 面向普通用户的坏包/截断包统一用中文，不把 zip 库的英文内部信息直接露在界面上
+        // 面向普通用户的坏包/截断包统一用中文，不把 zip 库的英文内部信息直接露在界面上；
+        // 分卷主文件缺少 .z01/.z02 时保留原始标记，交给 refine_split_err 给出缺卷提示
+        ZipError::InvalidArchive(msg) if msg.contains("Multi-disk") => corrupt(msg),
         ZipError::InvalidArchive(_) => corrupt("不是有效的 ZIP 压缩包，文件可能已损坏或被截断"),
         ZipError::CompressionMethodNotSupported(_) => corrupt("ZIP 使用了暂不支持的压缩方式"),
         other => corrupt(other),

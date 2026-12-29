@@ -86,5 +86,23 @@ fn z01_split_zip_lists_and_extracts() {
     let got = std::fs::read(out.join("hello.txt")).unwrap();
     assert_eq!(got, content);
 
+    // 只有最后的主文件、缺少 .z01/.z02：给出明确中文缺卷提示
+    let alone = temp_dir("alone");
+    std::fs::copy(&final_zip, alone.join("sample.zip")).unwrap();
+    let err = list(&alone.join("sample.zip"), None).unwrap_err().to_string();
+    assert!(
+        err.contains("缺少配套的 .z01/.z02 分卷"),
+        "缺 .z01 提示不对：{err}"
+    );
+
+    // 缺中间分卷：提示具体缺哪一卷
+    let partial = temp_dir("partial");
+    std::fs::copy(&final_zip, partial.join("sample.zip")).unwrap();
+    std::fs::copy(dir.join("sample.z01"), partial.join("sample.z01")).unwrap();
+    let err2 = list(&partial.join("sample.zip"), None).unwrap_err().to_string();
+    assert!(err2.contains("缺少 sample.z02"), "缺 .z02 提示不对：{err2}");
+
+    let _ = std::fs::remove_dir_all(&alone);
+    let _ = std::fs::remove_dir_all(&partial);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -137,14 +137,22 @@ component MonoLineEdit inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
     in property <bool> password: false;
+    in property <bool> auto-focus: false;
     callback edited(string);
     callback submitted(string);
+    callback cancelled();
 
     height: 30px;
     border-radius: 4px;
     background: #ffffff;
     border-width: 1px;
     border-color: ti.has-focus ? #111111 : #d4d4d4;
+
+    init => {
+        if (root.auto-focus) {
+            ti.focus();
+        }
+    }
 
     Text {
         visible: root.text == "" && root.placeholder != "";
@@ -175,6 +183,10 @@ component MonoLineEdit inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.Return) {
                 root.submitted(ti.text);
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.cancelled();
                 return accept;
             }
             return reject;
@@ -1216,10 +1228,12 @@ export component AppWindow inherits Window {
                 MonoLineEdit {
                     height: 36px;
                     password: !root.password-show;
+                    auto-focus: true;
                     placeholder: "请输入密码";
                     text <=> root.password-input;
                     edited(t) => { root.password-input = t; }
                     submitted(t) => { root.password-input = t; root.password-confirmed(t); }
+                    cancelled => { root.password-cancelled(); }
                 }
                 HorizontalLayout {
                     spacing: 12px;
@@ -1552,6 +1566,7 @@ export component AppWindow inherits Window {
                         placeholder: "输入要保存的密码";
                         text <=> root.vault-new-password;
                         submitted(t) => { root.vault-new-password = t; root.vault-add-manual(t); }
+                        cancelled => { root.vault-closed(); }
                     }
                     MonoButton {
                         x: parent.width - 100px;

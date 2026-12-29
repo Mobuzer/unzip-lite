@@ -218,3 +218,52 @@ fn conflict_resolver_handles_each_choice() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cancel_rolls_back_new_files_and_dirs_but_keeps_existing() {
+    let dir = temp_dir("cancel_existing");
+    let zip_path = dir.join("two.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("first.txt", opts).unwrap();
+        zip.write_all(b"first").unwrap();
+        zip.start_file("sub/big.bin", opts).unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..8 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    let dest = dir.join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("keep.txt"), b"keep").unwrap();
+
+    let mut opts = ExtractOptions::new(&dest);
+    opts.overwrite = OverwritePolicy::Ask;
+    let mut calls = 0usize;
+    let result = extract(
+        &zip_path,
+        &opts,
+        Some(&mut |_p| {
+            calls += 1;
+            calls < 4
+        }),
+    );
+    assert!(matches!(result, Err(UnzipError::Cancelled)), "应取消：{result:?}");
+    // 本次已写完的 first.txt、新建的 sub 目录和写一半的临时文件都要清掉
+    assert!(!dest.join("first.txt").exists(), "取消后不应残留本次新建的 first.txt");
+    assert!(!dest.join("sub").exists(), "取消后不应残留本次新建的 sub 目录");
+    // 原有文件和目标目录必须保留
+    assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep");
+    let leftovers: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(leftovers, vec![std::ffi::OsString::from("keep.txt")]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
