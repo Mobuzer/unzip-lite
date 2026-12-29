@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use unzip_core::formats::{extract, ExtractOptions, OverwritePolicy};
+use unzip_core::formats::{extract, list, ExtractOptions, OverwritePolicy};
 use unzip_core::UnzipError;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -96,6 +96,61 @@ fn rename_policy_never_silently_overwrites() {
         matches!(err, UnzipError::Conflict(_)),
         "应返回冲突：{err:?}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extracts_only_selected_entries() {
+    let dir = temp_dir("selected");
+    let zip_path = dir.join("pick.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.add_directory("docs/", opts).unwrap();
+        zip.start_file("docs/a.txt", opts).unwrap();
+        zip.write_all(b"aaa").unwrap();
+        zip.start_file("docs/b.txt", opts).unwrap();
+        zip.write_all(b"bbb").unwrap();
+        zip.start_file("other.txt", opts).unwrap();
+        zip.write_all(b"other").unwrap();
+        zip.finish().unwrap();
+    }
+    let entries = list(&zip_path, None).unwrap();
+    // 模拟界面：选中文件夹 docs/ 和单独的 other.txt，自动包含 docs 下的全部文件
+    let selected: Vec<usize> = entries
+        .iter()
+        .filter(|e| e.name == "docs/" || e.name.starts_with("docs/") || e.name == "other.txt")
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(selected.len(), 4);
+
+    let dest = dir.join("out");
+    let mut opts = ExtractOptions::new(&dest);
+    opts.overwrite = OverwritePolicy::Rename;
+    opts.selected = Some(&selected);
+    let summary = extract(&zip_path, &opts, None).unwrap();
+    assert_eq!(summary.files_written, 3);
+    assert_eq!(std::fs::read(dest.join("docs/a.txt")).unwrap(), b"aaa");
+    assert_eq!(std::fs::read(dest.join("docs/b.txt")).unwrap(), b"bbb");
+    assert_eq!(std::fs::read(dest.join("other.txt")).unwrap(), b"other");
+
+    // 只选一个文件时，其他文件不应出现
+    let dest2 = dir.join("one");
+    let only_a: Vec<usize> = entries
+        .iter()
+        .filter(|e| e.name == "docs/a.txt")
+        .map(|e| e.index)
+        .collect();
+    let mut opts2 = ExtractOptions::new(&dest2);
+    opts2.overwrite = OverwritePolicy::Rename;
+    opts2.selected = Some(&only_a);
+    let summary2 = extract(&zip_path, &opts2, None).unwrap();
+    assert_eq!(summary2.files_written, 1);
+    assert!(dest2.join("docs/a.txt").exists());
+    assert!(!dest2.join("docs/b.txt").exists());
+    assert!(!dest2.join("other.txt").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

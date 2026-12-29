@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use unzip_core::formats::{self, ExtractOptions, OverwritePolicy};
 use unzip_core::redact;
@@ -524,8 +524,14 @@ enum Location {
 /// 正在等待用户输入密码之后要做的事。
 #[derive(Clone)]
 enum Pending {
-    Open { path: PathBuf },
-    Extract { path: PathBuf, dest: PathBuf },
+    Open {
+        path: PathBuf,
+    },
+    Extract {
+        path: PathBuf,
+        dest: PathBuf,
+        selected: Option<Vec<usize>>,
+    },
 }
 
 #[derive(Clone)]
@@ -549,8 +555,12 @@ struct AppState {
     local_dir: Arc<Mutex<Option<PathBuf>>>,
     /// 本机目录树里已展开的文件夹（路径集合）。
     local_tree_expanded: Arc<Mutex<HashSet<PathBuf>>>,
-    /// 当前在右侧列表中选中的条目路径。
+    /// 当前在右侧列表中选中的主条目路径（最后一次点击/键盘焦点）。
     selected: Arc<Mutex<Option<String>>>,
+    /// 多选中的全部条目路径（至少包含主条目；普通单选时只有一项）。
+    multi_selected: Arc<Mutex<Vec<String>>>,
+    /// Shift 连选时的起点条目路径。
+    sel_anchor: Arc<Mutex<Option<String>>>,
     /// 后退/前进历史栈（鼠标侧键）。
     back_stack: Arc<Mutex<Vec<Location>>>,
     forward_stack: Arc<Mutex<Vec<Location>>>,
@@ -575,6 +585,8 @@ impl AppState {
             local_dir: Arc::new(Mutex::new(None)),
             local_tree_expanded: Arc::new(Mutex::new(HashSet::new())),
             selected: Arc::new(Mutex::new(None)),
+            multi_selected: Arc::new(Mutex::new(Vec::new())),
+            sel_anchor: Arc::new(Mutex::new(None)),
             back_stack: Arc::new(Mutex::new(Vec::new())),
             forward_stack: Arc::new(Mutex::new(Vec::new())),
             pending_archive_dir: Arc::new(Mutex::new(None)),
@@ -583,12 +595,67 @@ impl AppState {
     }
 }
 
+/// 清空所有选中状态（主选中项、多选集合、连选起点）。
+fn clear_selected(state: &AppState) {
+    *state.selected.lock().unwrap() = None;
+    state.multi_selected.lock().unwrap().clear();
+    *state.sel_anchor.lock().unwrap() = None;
+}
+
+/// 单选：把某个条目设为唯一选中项。
+fn set_single_selected(state: &AppState, path: &str) {
+    *state.selected.lock().unwrap() = Some(path.to_string());
+    *state.multi_selected.lock().unwrap() = vec![path.to_string()];
+    *state.sel_anchor.lock().unwrap() = Some(path.to_string());
+}
+
+/// 在已显示的列表模型上原地更新选中高亮，不重建列表、不丢滚动位置。
+fn sync_selection_visual(ui: &AppWindow, state: &AppState) {
+    let multi = state.multi_selected.lock().unwrap().clone();
+    let model = ui.get_entries();
+    if let Some(vec) = model.as_any().downcast_ref::<VecModel<EntryRow>>() {
+        for i in 0..vec.row_count() {
+            if let Some(mut row) = vec.row_data(i) {
+                let want = multi.iter().any(|p| p == row.path.as_str());
+                if row.selected != want {
+                    row.selected = want;
+                    vec.set_row_data(i, row);
+                }
+            }
+        }
+    }
+}
+
+/// 把右侧列表选中的条目路径换算成压缩包条目序号（选中文件夹时自动包含其下全部内容）。
+fn entry_indices_for_selection(entries: &[formats::EntryInfo], selected: &[String]) -> Vec<usize> {
+    let mut indices: Vec<usize> = entries
+        .iter()
+        .filter(|e| {
+            let name = normalize_entry_name(&e.name);
+            selected.iter().any(|p| {
+                let p = p.trim_matches('/');
+                !p.is_empty()
+                    && (name == p
+                        || name
+                            .strip_prefix(p)
+                            .map(|rest| rest.starts_with('/'))
+                            .unwrap_or(false))
+            })
+        })
+        .map(|e| e.index)
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
 /// 本机磁盘浏览模式下的界面刷新：左侧盘符列表 + 右侧当前目录内容。
 fn refresh_local_view(ui: &AppWindow, state: &AppState) {
     let dir = state.local_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
     let expanded = state.local_tree_expanded.lock().unwrap().clone();
     let sel = state.selected.lock().unwrap().clone();
+    let multi = state.multi_selected.lock().unwrap().clone();
     ui.set_selected_path(sel.clone().unwrap_or_default().into());
     ui.set_selected_index(-1);
     let tree = local_tree_rows(dir.as_deref(), &expanded);
@@ -609,7 +676,7 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
 
     let mut rows = local_rows(dir.as_deref());
     for r in &mut rows {
-        r.selected = sel.as_deref() == Some(r.path.as_str());
+        r.selected = multi.iter().any(|p| p == r.path.as_str());
     }
     if !query.is_empty() {
         let q = query.to_lowercase();
@@ -634,6 +701,7 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     let dir = state.current_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
     let sel = state.selected.lock().unwrap().clone();
+    let multi = state.multi_selected.lock().unwrap().clone();
     ui.set_selected_path(sel.clone().unwrap_or_default().into());
     ui.set_selected_index(-1);
 
@@ -651,7 +719,7 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
         rows_for_search(&entries, &query)
     };
     for r in &mut rows {
-        r.selected = sel.as_deref() == Some(r.path.as_str());
+        r.selected = multi.iter().any(|p| p == r.path.as_str());
     }
     if query.is_empty() {
         let count = rows.len();
@@ -713,7 +781,11 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str) {
     };
     match pending {
         Pending::Open { path } => open_archive(ui, state, path),
-        Pending::Extract { path, dest } => start_extract(ui, state, path, dest),
+        Pending::Extract {
+            path,
+            dest,
+            selected,
+        } => start_extract(ui, state, path, dest, selected),
     }
 }
 
@@ -732,7 +804,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_breadcrumb("正在读取…".into());
     ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
     ui.set_empty_text("正在读取压缩包…".into());
-    *state.selected.lock().unwrap() = None;
+    clear_selected(&state);
     ui.set_selected_path("".into());
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
@@ -779,7 +851,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                     // 右键菜单启动：列表读好后自动解压到预设位置
                     let auto = state2.auto_dest.lock().unwrap().take();
                     if let Some(dest) = auto {
-                        start_extract(&ui, &state2, path, dest);
+                        start_extract(&ui, &state2, path, dest, None);
                     }
                 }
                 Err(e) => {
@@ -939,10 +1011,28 @@ fn select_index(ui: &AppWindow, state: &AppState, path: &str, is_dir: bool, inde
     let local = *state.local_mode.lock().unwrap();
     let p = Path::new(path);
     let is_arc = local && p.is_file() && is_archive_file(p);
-    *state.selected.lock().unwrap() = Some(path.to_string());
+    set_single_selected(state, path);
     ui.set_selected_path(path.into());
     ui.set_selected_index(index);
     ui.set_can_extract((local && is_arc) || !local);
+    sync_selection_visual(ui, state);
+    ui.set_status_text(selection_status_text(state, path, is_dir, is_arc, 1).into());
+}
+
+/// 选中状态栏提示：单选沿用原来的操作提示，多选时提示数量与右键解压。
+fn selection_status_text(
+    state: &AppState,
+    path: &str,
+    is_dir: bool,
+    is_arc: bool,
+    count: usize,
+) -> String {
+    if count > 1 {
+        if *state.local_mode.lock().unwrap() {
+            return format!("已选中 {count} 项");
+        }
+        return format!("已选中 {count} 项 · 右键可「解压所选…」");
+    }
     let trimmed = path.trim_end_matches(['\\', '/']);
     let name = if trimmed.len() == 2 && trimmed.ends_with(':') {
         format!(
@@ -960,10 +1050,71 @@ fn select_index(ui: &AppWindow, state: &AppState, path: &str, is_dir: bool, inde
         "双击或按 → 打开"
     } else if is_arc {
         "双击或按 → 打开 / 解压"
-    } else {
+    } else if *state.local_mode.lock().unwrap() {
         "可点「信息」「复制路径」「打开位置」"
+    } else {
+        "Ctrl / Shift 可多选 · 右键可「解压所选…」"
     };
-    ui.set_status_text(format!("已选中：{name} · {hint}").into());
+    format!("已选中：{name} · {hint}")
+}
+
+/// 右侧列表单击：普通点击单选；Ctrl 切换单项；Shift 连选一段。
+fn selection_click(ui: &AppWindow, state: &AppState, path: &str, ctrl: bool, shift: bool) {
+    let rows = visible_rows(state);
+    let Some(idx) = rows.iter().position(|r| r.path == path) else {
+        return;
+    };
+    let is_dir = rows[idx].is_dir;
+    if shift {
+        let anchor = state.sel_anchor.lock().unwrap().clone();
+        let a = anchor
+            .as_deref()
+            .and_then(|p| rows.iter().position(|r| r.path == p));
+        if a.is_none() {
+            *state.sel_anchor.lock().unwrap() = Some(rows[idx].path.to_string());
+        }
+        let a = a.unwrap_or(idx);
+        let (lo, hi) = if a <= idx { (a, idx) } else { (idx, a) };
+        *state.multi_selected.lock().unwrap() =
+            rows[lo..=hi].iter().map(|r| r.path.to_string()).collect();
+    } else if ctrl {
+        let mut multi = state.multi_selected.lock().unwrap();
+        if let Some(pos) = multi.iter().position(|p| p == path) {
+            multi.remove(pos);
+        } else {
+            multi.push(path.to_string());
+        }
+        *state.sel_anchor.lock().unwrap() = Some(path.to_string());
+    } else {
+        set_single_selected(state, path);
+    }
+    let multi = state.multi_selected.lock().unwrap().clone();
+    let primary = if multi.iter().any(|p| p == path) {
+        Some(path.to_string())
+    } else {
+        multi.last().cloned()
+    };
+    *state.selected.lock().unwrap() = primary.clone();
+    ui.set_selected_path(primary.clone().unwrap_or_default().into());
+
+    let local = *state.local_mode.lock().unwrap();
+    let primary_path = primary.as_deref().unwrap_or("");
+    let p = Path::new(primary_path);
+    let is_arc = local && p.is_file() && is_archive_file(p);
+    ui.set_can_extract((local && is_arc) || !local);
+    sync_selection_visual(ui, state);
+    if multi.is_empty() {
+        ui.set_status_text("已取消选中".into());
+    } else {
+        let primary_is_dir = rows
+            .iter()
+            .find(|r| r.path == primary_path)
+            .map(|r| r.is_dir)
+            .unwrap_or(is_dir);
+        ui.set_status_text(
+            selection_status_text(state, primary_path, primary_is_dir, is_arc, multi.len()).into(),
+        );
+    }
 }
 
 /// 进入文件夹/打开压缩包（双击、按 →/Enter 共用）。
@@ -975,7 +1126,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             *state.local_dir.lock().unwrap() = Some(p.clone());
             expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
             *state.search.lock().unwrap() = String::new();
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         } else if !is_dir && is_archive_file(&p) {
@@ -997,7 +1148,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     record_location(state);
     *state.current_dir.lock().unwrap() = raw.to_string();
     *state.search.lock().unwrap() = String::new();
-    *state.selected.lock().unwrap() = None;
+    clear_selected(&state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
 }
@@ -1011,7 +1162,7 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
             let parent = d.parent().map(|p| p.to_path_buf());
             *state.local_dir.lock().unwrap() = parent;
             *state.search.lock().unwrap() = String::new();
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         }
@@ -1028,7 +1179,7 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
     };
     *state.current_dir.lock().unwrap() = parent;
     *state.search.lock().unwrap() = String::new();
-    *state.selected.lock().unwrap() = None;
+    clear_selected(&state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
 }
@@ -1076,7 +1227,7 @@ fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
             *state.local_dir.lock().unwrap() = dir;
             *state.archive.lock().unwrap() = None;
             *state.search.lock().unwrap() = String::new();
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         }
@@ -1086,7 +1237,7 @@ fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
             if same {
                 *state.current_dir.lock().unwrap() = dir;
                 *state.search.lock().unwrap() = String::new();
-                *state.selected.lock().unwrap() = None;
+                clear_selected(&state);
                 ui.set_search_text("".into());
                 refresh_view(ui, state);
             } else {
@@ -1129,32 +1280,61 @@ fn go_forward_action(ui: &AppWindow, state: &AppState) {
     drop(back);
     apply_location(ui, state, next);
 }
+/// 选解压目标位置：默认放进与压缩包同名的单独文件夹，取消勾选则直接放在所选目录。
+fn pick_extract_dest(path: &Path, subfolder: bool) -> Option<PathBuf> {
+    // 自动化自测时可跳过系统文件夹选择框
+    let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
+        PathBuf::from(dir)
+    } else {
+        rfd::FileDialog::new()
+            .set_title("选择解压到的位置")
+            .pick_folder()?
+    };
+    Some(if subfolder {
+        parent.join(archive_stem(path))
+    } else {
+        parent
+    })
+}
+
 /// 点“全部解压”：选位置（默认放进与压缩包同名的单独文件夹），然后开始解压。
 fn choose_and_extract(ui: &AppWindow, state: &AppState, subfolder: bool) {
     let Some(path) = current_archive(state) else {
         return;
     };
-    // 自动化自测时可跳过系统文件夹选择框
-    let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
-        PathBuf::from(dir)
-    } else {
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("选择解压到的位置")
-            .pick_folder()
-        else {
-            return;
-        };
-        dir
+    let Some(dest) = pick_extract_dest(&path, subfolder) else {
+        return;
     };
-    let dest = if subfolder {
-        parent.join(archive_stem(&path))
-    } else {
-        parent
-    };
-    start_extract(ui, state, path, dest);
+    start_extract(ui, state, path, dest, None);
 }
 
-fn start_extract(ui: &AppWindow, state: &AppState, archive: PathBuf, dest: PathBuf) {
+/// 右键“解压所选…”：只解压右侧列表里选中的一个或多个条目（选中文件夹时包含里面全部内容）。
+fn choose_and_extract_selected(ui: &AppWindow, state: &AppState, subfolder: bool) {
+    let Some(path) = current_archive(state) else {
+        return;
+    };
+    let selected = state.multi_selected.lock().unwrap().clone();
+    let indices = {
+        let entries = state.entries_all.lock().unwrap();
+        entry_indices_for_selection(&entries, &selected)
+    };
+    if indices.is_empty() {
+        ui.set_status_text("请先选中要解压的文件或文件夹".into());
+        return;
+    }
+    let Some(dest) = pick_extract_dest(&path, subfolder) else {
+        return;
+    };
+    start_extract(ui, state, path, dest, Some(indices));
+}
+
+fn start_extract(
+    ui: &AppWindow,
+    state: &AppState,
+    archive: PathBuf,
+    dest: PathBuf,
+    selected: Option<Vec<usize>>,
+) {
     ui.set_busy(true);
     ui.set_progress(0.0);
     ui.set_status_text("正在解压…".into());
@@ -1170,6 +1350,9 @@ fn start_extract(ui: &AppWindow, state: &AppState, archive: PathBuf, dest: PathB
         let mut opts = ExtractOptions::new(&dest);
         opts.overwrite = OverwritePolicy::Rename;
         opts.password = pw.as_deref();
+        if let Some(sel) = selected.as_deref() {
+            opts.selected = Some(sel);
+        }
         let mut last_update = Instant::now() - Duration::from_secs(1);
         let weak_progress = weak.clone();
         let cancel_cb = cancel.clone();
@@ -1211,7 +1394,7 @@ fn start_extract(ui: &AppWindow, state: &AppState, archive: PathBuf, dest: PathB
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
-            handle_extract_result(&ui, &state2, archive, dest, result);
+            handle_extract_result(&ui, &state2, archive, dest, selected, result);
         });
     });
 }
@@ -1221,6 +1404,7 @@ fn handle_extract_result(
     state: &AppState,
     path: PathBuf,
     dest: PathBuf,
+    selected: Option<Vec<usize>>,
     result: Result<formats::ExtractSummary, UnzipError>,
 ) {
     match result {
@@ -1254,7 +1438,11 @@ fn handle_extract_result(
             show_password_dialog(
                 ui,
                 state,
-                Pending::Extract { path, dest },
+                Pending::Extract {
+                    path,
+                    dest,
+                    selected,
+                },
                 "这个压缩包需要密码",
                 "",
             );
@@ -1266,7 +1454,11 @@ fn handle_extract_result(
             show_password_dialog(
                 ui,
                 state,
-                Pending::Extract { path, dest },
+                Pending::Extract {
+                    path,
+                    dest,
+                    selected,
+                },
                 "这个压缩包需要密码",
                 "密码不对，请重新输入",
             );
@@ -1447,7 +1639,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let raw = path.to_string();
             record_location(&state);
             *state.search.lock().unwrap() = String::new();
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             ui.set_search_text("".into());
             if *state.local_mode.lock().unwrap() {
                 let dir = if raw.is_empty() {
@@ -1485,20 +1677,13 @@ fn main() -> Result<(), slint::PlatformError> {
             refresh_local_view(&ui, &state);
         });
     }
-    // 右侧列表：单击选中一行（只更新选中状态，不重建列表，保证双击可靠）
+    // 右侧列表：单击选中一行；Ctrl 切换单项，Shift 连选一段
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        ui.on_select_row(move |path| {
+        ui.on_select_row(move |path, ctrl, shift| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let raw = path.to_string();
-            let rows = visible_rows(&state);
-            let is_dir = rows
-                .iter()
-                .find(|r| r.path == raw)
-                .map(|r| r.is_dir)
-                .unwrap_or_else(|| Path::new(&raw).is_dir());
-            select_index(&ui, &state, &raw, is_dir, -1);
+            selection_click(&ui, &state, path.as_str(), ctrl, shift);
         });
     }
     // 点击列表空白处：取消选中
@@ -1507,7 +1692,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_clear_selection(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             refresh_action(&ui, &state);
         });
     } // 右侧列表：双击打开文件夹/压缩包
@@ -1544,12 +1729,34 @@ fn main() -> Result<(), slint::PlatformError> {
                 items.push(ctx_sep());
                 items.push(ctx_row("信息", "info", true));
             } else {
-                *state.ctx_target.lock().unwrap() = Some((raw.clone(), is_dir, false));
+                // 右键点在已选中的多选项上时保留多选；点在未选中项上时改为单选该项
+                let already = state
+                    .multi_selected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == &raw);
                 let p = PathBuf::from(&raw);
                 let archive_here = local && p.is_file() && is_archive_file(&p);
+                if !already {
+                    set_single_selected(&state, &raw);
+                    ui.set_selected_path(raw.clone().into());
+                    ui.set_can_extract((local && archive_here) || !local);
+                    sync_selection_visual(&ui, &state);
+                }
+                *state.ctx_target.lock().unwrap() = Some((raw.clone(), is_dir, false));
                 let can_extract = current_archive(&state).is_some();
+                let can_extract_selected =
+                    !local && can_extract && !state.multi_selected.lock().unwrap().is_empty();
                 items.push(ctx_row("打开", "open", is_dir || archive_here));
                 items.push(ctx_sep());
+                if !local {
+                    items.push(ctx_row(
+                        "解压所选…",
+                        "extract-selected",
+                        can_extract_selected,
+                    ));
+                }
                 items.push(ctx_row("解压到这里", "extract-here", can_extract));
                 items.push(ctx_row("全部解压…", "extract-all", can_extract));
                 items.push(ctx_sep());
@@ -1621,6 +1828,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "extract-here" => ui.invoke_extract_here_requested(),
+                "extract-selected" => {
+                    let sub = ui.get_extract_subfolder();
+                    choose_and_extract_selected(&ui, &state, sub);
+                }
                 "extract-all" => {
                     let sub = ui.get_extract_subfolder();
                     ui.invoke_extract_requested(sub);
@@ -1665,7 +1876,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_search_changed(move |text| {
             let Some(ui) = ui_weak.upgrade() else { return };
             *state.search.lock().unwrap() = text.to_string();
-            *state.selected.lock().unwrap() = None;
+            clear_selected(&state);
             if *state.local_mode.lock().unwrap() {
                 refresh_local_view(&ui, &state);
             } else {
@@ -1730,7 +1941,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     // 搜索状态下，←/Backspace 先退出搜索，再按一次才返回上一级
                     if !state.search.lock().unwrap().trim().is_empty() {
                         *state.search.lock().unwrap() = String::new();
-                        *state.selected.lock().unwrap() = None;
+                        clear_selected(&state);
                         ui.set_search_text("".into());
                         refresh_action(&ui, &state);
                     } else {
@@ -1745,7 +1956,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         *state.search.lock().unwrap() = String::new();
                         ui.set_search_text("".into());
                     }
-                    *state.selected.lock().unwrap() = None;
+                    clear_selected(&state);
                     refresh_action(&ui, &state);
                 }
                 _ => {}
@@ -1766,7 +1977,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            start_extract(&ui, &state, path, parent);
+            start_extract(&ui, &state, path, parent, None);
         });
     }
     // 工具栏“复制路径”：把当前压缩包/选中项/当前文件夹路径复制到剪贴板
@@ -1884,8 +2095,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包。\n\
                  2. 顶部路径栏的每一段都可以点击，直接跳到那一级。\n\
                  3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置。\n\
-                 4. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
-                 5. 也支持在资源管理器里右键压缩包直接解压。",
+                 4. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
+                 5. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
+                 6. 也支持在资源管理器里右键压缩包直接解压。",
             );
         });
     }
@@ -2012,7 +2224,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let dest = PathBuf::from(dest_dir).join(stem);
                     let p = state2.archive.lock().unwrap().clone();
                     if let Some(p) = p {
-                        start_extract(&ui2, &state2, p, dest);
+                        start_extract(&ui2, &state2, p, dest, None);
                     }
                 }
             });
@@ -2095,7 +2307,7 @@ mod tests {
     }
 
     fn sample() -> Vec<formats::EntryInfo> {
-        vec![
+        let mut list = vec![
             entry("hello.txt", false, 12),
             entry("中文资料/", true, 0),
             entry("中文资料/说明.txt", false, 2048),
@@ -2103,7 +2315,11 @@ mod tests {
             entry("中文资料/子目录/deep.bin", false, 4096),
             entry("数据/data.bin", false, 1024),
             entry("数据/notes/readme.md", false, 10),
-        ]
+        ];
+        for (i, e) in list.iter_mut().enumerate() {
+            e.index = i;
+        }
+        list
     }
 
     #[test]
@@ -2168,5 +2384,22 @@ mod tests {
         assert_eq!(breadcrumb_for(""), "全部文件");
         assert_eq!(breadcrumb_for("中文资料"), "全部文件 / 中文资料");
         assert_eq!(breadcrumb_for("a/b"), "全部文件 / a / b");
+    }
+
+    #[test]
+    fn selection_expands_folders_without_matching_similar_names() {
+        let entries = sample();
+        let sel = vec!["中文资料".to_string()];
+        assert_eq!(
+            entry_indices_for_selection(&entries, &sel),
+            vec![1, 2, 3, 4]
+        );
+
+        let sel = vec!["hello.txt".to_string(), "数据/notes/readme.md".to_string()];
+        assert_eq!(entry_indices_for_selection(&entries, &sel), vec![0, 6]);
+
+        // “中文”不是完整文件夹名，不能误匹配“中文资料/...”
+        let sel = vec!["中文".to_string()];
+        assert!(entry_indices_for_selection(&entries, &sel).is_empty());
     }
 }
