@@ -508,6 +508,9 @@ export component AppWindow inherits Window {
     in property <string> sort-key;
     in property <bool> sort-desc;
     callback sort-requested(string);
+    // 本机杀毒扫描入口（默认关闭，仅调用本机 Windows 安全中心，不联网上传文件）
+    in property <bool> av-scan-enabled: false;
+    callback av-scan-toggle-requested();
     // 简洁视图 / 详细信息视图（类似 7-Zip，显示压缩后大小、修改时间、CRC-32、压缩方式等）
     in-out property <bool> detail-view: false;
     callback detail-view-toggled(bool);
@@ -1535,7 +1538,7 @@ export component AppWindow inherits Window {
         x: root.width - 176px;
         y: 44px;
         width: 170px;
-        height: 60px;
+        height: 88px;
         background: white;
         border-radius: 2px;
         border-width: 1px;
@@ -1554,6 +1557,10 @@ export component AppWindow inherits Window {
             MenuItem {
                 label: "关于 UnzipLite";
                 clicked => { root.menu-open = ""; root.about-requested(); }
+            }
+            MenuItem {
+                label: root.av-scan-enabled ? "关闭本机杀毒扫描" : "启用本机杀毒扫描";
+                clicked => { root.menu-open = ""; root.av-scan-toggle-requested(); }
             }
         }
     }

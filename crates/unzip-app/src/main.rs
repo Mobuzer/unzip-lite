@@ -1515,6 +1515,8 @@ struct AppState {
     conflict_default: Arc<Mutex<String>>,
     /// 解压完成后是否自动打开目标文件夹。
     auto_open_folder: Arc<Mutex<bool>>,
+    /// 是否在右键菜单显示本机安全中心扫描入口（默认关闭）。
+    av_scan_enabled: Arc<Mutex<bool>>,
     /// 压缩包内文件预览的请求序号：快速切换选中项时丢弃迟到的预览结果。
     preview_seq: Arc<AtomicU64>,
     /// 当前预览解出的临时文件，切换预览或关闭时及时清理。
@@ -1546,6 +1548,7 @@ struct LoadedSettings {
     detail_view: bool,
     conflict_default: String,
     auto_open_folder: bool,
+    av_scan_enabled: bool,
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
@@ -1565,6 +1568,7 @@ fn load_settings_file() -> LoadedSettings {
         detail_view: false,
         conflict_default: "ask".to_string(),
         auto_open_folder: false,
+        av_scan_enabled: false,
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
@@ -1591,6 +1595,8 @@ fn load_settings_file() -> LoadedSettings {
                     }
                 } else if let Some(v) = line.strip_prefix("auto_open_folder=") {
                     out.auto_open_folder = v.trim() == "1";
+                } else if let Some(v) = line.strip_prefix("av_scan_enabled=") {
+                    out.av_scan_enabled = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -1653,15 +1659,17 @@ fn save_settings_file(state: &AppState) {
     let detail = *state.detail_view.lock().unwrap();
     let conflict_default = state.conflict_default.lock().unwrap().clone();
     let auto_open = *state.auto_open_folder.lock().unwrap();
+    let av_scan = *state.av_scan_enabled.lock().unwrap();
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
         conflict_default,
         if auto_open { 1 } else { 0 },
+        if av_scan { 1 } else { 0 },
         last,
         last_open
     );
@@ -1697,6 +1705,7 @@ impl AppState {
         let detail_view = loaded.detail_view;
         let conflict_default = loaded.conflict_default;
         let auto_open_folder = loaded.auto_open_folder;
+        let av_scan_enabled = loaded.av_scan_enabled;
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
@@ -1735,6 +1744,7 @@ impl AppState {
             detail_view: Arc::new(Mutex::new(detail_view)),
             conflict_default: Arc::new(Mutex::new(conflict_default)),
             auto_open_folder: Arc::new(Mutex::new(auto_open_folder)),
+            av_scan_enabled: Arc::new(Mutex::new(av_scan_enabled)),
             preview_seq: Arc::new(AtomicU64::new(0)),
             preview_temp_file: Arc::new(Mutex::new(None)),
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
@@ -4501,6 +4511,241 @@ fn start_extract(
 
 /// 测试压缩包完整性：只读取并校验数据，不往磁盘写解压文件；支持进度、取消和密码库自动尝试。
 /// 进行中与结果都显示在测试弹窗里，给出文件数、大小、速度、用时和出错详情（参考 7-Zip 的测试界面）。
+/// 查找本机 Windows 安全中心的命令行扫描程序（只走本机，不联网上传文件）。
+#[cfg(windows)]
+fn find_windows_defender() -> Option<PathBuf> {
+    if let Ok(pd) = std::env::var("ProgramData") {
+        let root = PathBuf::from(pd)
+            .join("Microsoft")
+            .join("Windows Defender")
+            .join("Platform");
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+                            .unwrap_or(false)
+                })
+                .collect();
+            dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            for d in dirs {
+                let exe = d.join("MpCmdRun.exe");
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let exe = PathBuf::from(pf)
+            .join("Windows Defender")
+            .join("MpCmdRun.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// 用 Windows 安全中心命令行扫描一个本机路径，返回退出码和输出摘要。
+/// 使用 -DisableRemediation 只扫描报告，不自动删除或隔离文件。
+#[cfg(windows)]
+fn scan_path_with_defender(
+    exe: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(i32, String), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(exe)
+        .arg("-Scan")
+        .arg("-ScanType")
+        .arg("3")
+        .arg("-File")
+        .arg(path)
+        .arg("-DisableRemediation")
+        .creation_flags(0x08000000)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("已取消".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let code = output.status.code().unwrap_or(-1);
+    let raw = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let filtered: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            !(low == "scan starting..."
+                || low == "scan finished."
+                || low == "scan starting"
+                || low == "scan finished")
+        })
+        .collect();
+    let start = filtered.len().saturating_sub(2);
+    Ok((code, filtered[start..].join("；")))
+}
+
+fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
+    if ui.get_busy() || !*state.av_scan_enabled.lock().unwrap() {
+        return;
+    }
+    let mut items: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.exists() && !items.contains(&p) {
+            items.push(p);
+        }
+    }
+    if items.is_empty() {
+        ui.set_status_text("要扫描的文件或文件夹已经不存在".into());
+        return;
+    }
+    #[cfg(windows)]
+    let exe = {
+        let Some(exe) = find_windows_defender() else {
+            show_info(
+                ui,
+                "找不到安全中心",
+                "本机没有找到 Windows 安全中心的命令行扫描程序（MpCmdRun.exe）。\n\n这不影响解压功能；需要扫描时请手动打开 Windows 安全中心。",
+            );
+            return;
+        };
+        exe
+    };
+    #[cfg(not(windows))]
+    {
+        show_info(
+            ui,
+            "当前系统不支持",
+            "本机杀毒扫描入口目前只支持 Windows 安全中心。",
+        );
+        return;
+    }
+
+    let total = items.len();
+    ui.set_busy(true);
+    ui.set_progress(0.0);
+    ui.set_status_text("正在用 Windows 安全中心扫描…".into());
+    let cancel = state_cancel(state);
+    cancel.store(false, Ordering::Relaxed);
+    let weak = ui.as_weak();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let mut lines: Vec<String> = Vec::new();
+        let mut threats = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = false;
+        for (i, p) in items.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            {
+                let w = weak.clone();
+                let msg = format!(
+                    "正在用 Windows 安全中心扫描（{} / {}）：{name}",
+                    i + 1,
+                    total
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_status_text(msg.into());
+                    }
+                });
+            }
+            #[cfg(windows)]
+            match scan_path_with_defender(&exe, p, &cancel) {
+                Ok((0, _)) => lines.push(format!("· {name}：未发现威胁")),
+                Ok((2, detail)) => {
+                    threats += 1;
+                    lines.push(format!("· {name}：发现威胁（只报告，没有自动删除或隔离）"));
+                    if !detail.is_empty() {
+                        lines.push(format!("  {detail}"));
+                    }
+                }
+                Ok((code, detail)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    failed += 1;
+                    lines.push(format!("· {name}：扫描未完成（退出码 {code}）"));
+                    if !detail.is_empty() {
+                        lines.push(format!("  {detail}"));
+                    }
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    failed += 1;
+                    lines.push(format!("· {name}：扫描失败（{e}）"));
+                }
+            }
+        }
+        let elapsed = format_elapsed_short(started.elapsed().as_secs_f64());
+        let done = total.min(lines.iter().filter(|l| l.starts_with("· ")).count());
+        let mut body = String::new();
+        if cancelled {
+            body.push_str("已取消扫描。\n\n");
+        }
+        body.push_str(&format!("已扫描 {done} / {total} 项 · 用时 {elapsed}\n\n"));
+        body.push_str(&lines.join("\n"));
+        if threats > 0 {
+            body.push_str("\n\n发现威胁时本程序不会自动处理，请打开 Windows 安全中心查看并处理。");
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_busy(false);
+            ui.set_progress(0.0);
+            if cancelled {
+                ui.set_status_text("已取消安全扫描".into());
+                show_info(&ui, "已取消扫描", &body);
+            } else if threats > 0 {
+                ui.set_status_text(format!("安全扫描完成：发现 {threats} 项威胁").into());
+                show_info(&ui, "安全扫描：发现威胁", &body);
+            } else if failed > 0 {
+                ui.set_status_text("安全扫描未全部完成".into());
+                show_info(&ui, "安全扫描未全部完成", &body);
+            } else {
+                ui.set_status_text(format!("安全扫描完成：已扫描 {done} 项，未发现威胁").into());
+                show_info(&ui, "安全扫描完成", &body);
+            }
+        });
+    });
+}
+
 fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
     if ui.get_busy() {
         return;
@@ -5851,6 +6096,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let start_mode = parse_args();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
+    ui.set_av_scan_enabled(*state.av_scan_enabled.lock().unwrap());
     refresh_destination_menu(&ui, &state);
     refresh_tabs(&ui, &state);
     {
@@ -5962,6 +6208,29 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_detail_view_toggled(move |v| {
             *state.detail_view.lock().unwrap() = v;
             save_settings_file(&state);
+        });
+    }
+    // 帮助菜单：启用/关闭本机安全中心扫描入口（默认关闭，只在本机执行，不联网上传文件）
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_av_scan_toggle_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let next = {
+                let mut guard = state.av_scan_enabled.lock().unwrap();
+                *guard = !*guard;
+                *guard
+            };
+            save_settings_file(&state);
+            ui.set_av_scan_enabled(next);
+            ui.set_status_text(
+                if next {
+                    "已启用本机杀毒扫描：本机文件/文件夹右键菜单会显示「用安全中心扫描」"
+                } else {
+                    "已关闭本机杀毒扫描入口"
+                }
+                .into(),
+            );
         });
     }
 
@@ -6543,6 +6812,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 items.push(ctx_row("信息", "info", true));
                 if local {
+                    if *state.av_scan_enabled.lock().unwrap() {
+                        items.push(ctx_row("用安全中心扫描", "av-scan", true));
+                    }
                     items.push(ctx_sep());
                     items.push(ctx_row("删除到回收站", "delete", true));
                 }
@@ -6579,6 +6851,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if local {
                 items.push(ctx_row("打开位置", "open-location", true));
                 items.push(ctx_row("复制路径", "copy-path", true));
+                if *state.av_scan_enabled.lock().unwrap() {
+                    items.push(ctx_row("用安全中心扫描", "av-scan", true));
+                }
             }
             items.push(ctx_row("刷新", "refresh", true));
             if local && Path::new(&raw).parent().is_some() {
@@ -6640,6 +6915,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "copy-files" => copy_selected_files_action(&ui, &state),
+                "av-scan" => {
+                    if let Some((p, _, _)) = tgt {
+                        let mut paths: Vec<PathBuf> = Vec::new();
+                        let multi = state.multi_selected.lock().unwrap().clone();
+                        if multi.iter().any(|m| m == &p) {
+                            for m in multi {
+                                let pb = PathBuf::from(m);
+                                if !paths.contains(&pb) {
+                                    paths.push(pb);
+                                }
+                            }
+                        } else {
+                            paths.push(PathBuf::from(p));
+                        }
+                        start_local_av_scan(&ui, &state, paths);
+                    }
+                }
                 "delete" => {
                     if !*state.local_mode.lock().unwrap() {
                         return;
