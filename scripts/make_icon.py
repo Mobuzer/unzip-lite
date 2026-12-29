@@ -86,7 +86,7 @@ def _folder_path():
     return pts
 
 
-def _sheet_paths(width=58, height=100, radius=7, fold=13.5):
+def _sheet_paths(width=64, height=92, radius=7, fold=14):
     """文件轮廓：左上圆角，右上折角外侧带小圆角；另返回折角内部折线。"""
     outline = [(0, radius)] + _arc(radius, radius, radius, 180, 270, 10) + [(width - fold, 0)]
     outline += _bezier((width - fold, 0), (width, fold), (width, fold), (width, fold + 3), 12)
@@ -129,10 +129,10 @@ def render_icon(size: int) -> Image.Image:
     folder = [fit(p) for p in _folder_path()]
     outline, flap = _sheet_paths()
 
-    front = [fit(p) for p in _transform(outline, 18, 162, 36)]
-    front_flap = [fit(p) for p in _transform(flap, 18, 162, 36)]
-    back_edge = [(36, 0)] + _arc(7, 7, 7, 270, 180, 10) + [(0, 52)]
-    back_edge = [fit(p) for p in _transform(back_edge, 15, 160, 34.5)]
+    front = [fit(p) for p in _transform(outline, 18, 160, 36)]
+    front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
+    back_edge = [(40, 0)] + _arc(7, 7, 7, 270, 180, 10) + [(0, 52)]
+    back_edge = [fit(p) for p in _transform(back_edge, 15, 158, 34.5)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
     paper = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -147,8 +147,8 @@ def render_icon(size: int) -> Image.Image:
 
     if size >= 32:
         line_width = max(width * 0.85, 1.0)
-        for x0, x1, y in ((12, 53, 37), (12, 51, 55), (12, 42, 73)):
-            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 162, 36)]
+        for x0, x1, y in ((13, 58, 34), (13, 55, 52), (13, 45, 70)):
+            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 36)]
             _stroke(paper_draw, scale, segment, line_width)
 
     folder_polygon = [(x * scale, y * scale) for x, y in folder]
