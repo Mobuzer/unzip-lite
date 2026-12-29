@@ -860,6 +860,43 @@ fn set_single_selected(state: &AppState, path: &str) {
     *state.sel_anchor.lock().unwrap() = Some(path.to_string());
 }
 
+/// 全选当前列表里显示的条目（Ctrl+A 或右键「全选」）。
+fn select_all_action(ui: &AppWindow, state: &AppState) {
+    let rows = visible_rows(state);
+    if rows.is_empty() {
+        return;
+    }
+    let local = *state.local_mode.lock().unwrap();
+    // 本机模式优先把选中的压缩包作为主选中项，方便直接点「全部解压」或「解压到这里」。
+    let primary_idx = rows
+        .iter()
+        .position(|r| {
+            let p = Path::new(r.path.as_str());
+            if local {
+                !r.is_dir && p.is_file() && is_archive_file(p)
+            } else {
+                !r.is_dir
+            }
+        })
+        .unwrap_or(0);
+    let primary = rows[primary_idx].clone();
+    let paths: Vec<String> = rows.iter().map(|r| r.path.to_string()).collect();
+    let count = paths.len();
+    *state.multi_selected.lock().unwrap() = paths;
+    *state.selected.lock().unwrap() = Some(primary.path.to_string());
+    *state.sel_anchor.lock().unwrap() = Some(primary.path.to_string());
+    ui.set_selected_path(primary.path.clone());
+    let is_arc = local && {
+        let p = Path::new(primary.path.as_str());
+        p.is_file() && is_archive_file(p)
+    };
+    ui.set_can_extract((local && is_arc) || !local);
+    sync_selection_visual(ui, state);
+    ui.set_status_text(
+        selection_status_text(state, primary.path.as_str(), primary.is_dir, is_arc, count).into(),
+    );
+}
+
 /// 在已显示的列表模型上原地更新选中高亮，不重建列表、不丢滚动位置。
 fn sync_selection_visual(ui: &AppWindow, state: &AppState) {
     let multi = state.multi_selected.lock().unwrap().clone();
@@ -1060,10 +1097,24 @@ fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_title(title.into());
     ui.set_info_message(message.into());
     ui.set_info_open_folder_visible(false);
+    ui.set_info_extra_visible(false);
+    ui.set_info_extra_label("".into());
+    ui.set_info_tall(false);
     ui.set_info_visible(true);
     ui.set_password_visible(false);
     ui.set_vault_visible(false);
     ui.set_about_visible(false);
+}
+
+/// 提示需要安装可选 UnRAR 模块，并提供直达「关于」窗口的按钮。
+fn show_unrar_needed(ui: &AppWindow, title: &str) {
+    show_info(
+        ui,
+        title,
+        "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开「帮助 → 关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。",
+    );
+    ui.set_info_extra_label("去下载 UnRAR".into());
+    ui.set_info_extra_visible(true);
 }
 
 fn show_info_with_folder(
@@ -1340,11 +1391,7 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
         UnzipError::RarEncrypted => {
             ui.set_has_archive(false);
             ui.set_status_text("无法打开：这个 RAR 有密码".into());
-            show_info(
-                ui,
-                "无法打开加密的 RAR",
-                "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：请点右上角「关于」→「下载 UnRAR」安装后再试；不安装时程序不会调用它。",
-            );
+            show_unrar_needed(ui, "无法打开加密的 RAR");
         }
         other => {
             ui.set_has_archive(false);
@@ -2324,11 +2371,7 @@ fn handle_extract_result(
         }
         Err(UnzipError::RarEncrypted) => {
             ui.set_status_text("无法解压：这个 RAR 有密码".into());
-            show_info(
-                ui,
-                "无法解压加密的 RAR",
-                "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：请点右上角「关于」→「下载 UnRAR」安装后再试；不安装时程序不会调用它。",
-            );
+            show_unrar_needed(ui, "无法解压加密的 RAR");
         }
         Err(UnzipError::Cancelled) => {
             ui.set_progress(0.0);
@@ -2609,7 +2652,9 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                         UnzipError::PasswordRequired | UnzipError::WrongPassword => {
                             "密码不正确，已跳过".to_string()
                         }
-                        UnzipError::RarEncrypted => "加密的 RAR 需要先在「关于」里下载 UnRAR 模块".to_string(),
+                        UnzipError::RarEncrypted => {
+                "加密的 RAR 需要先在「帮助 → 关于 UnzipLite」里下载 UnRAR 模块".to_string()
+            }
                         UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
                         other => other.to_string(),
                     };
@@ -2851,7 +2896,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     "压缩包",
                     &[
                         "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz",
-                        "zst", "tzst",
+                        "zst", "tzst", "001",
                     ],
                 )
                 .pick_file()
@@ -2914,7 +2959,19 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_info_visible(false);
                 ui.set_info_open_folder_visible(false);
+                ui.set_info_extra_visible(false);
+                ui.set_info_tall(false);
             }
+        });
+    }
+    // 提示弹窗附加按钮：加密 RAR 提示里直达「关于」窗口下载 UnRAR
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_info_extra(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_info_visible(false);
+            ui.set_info_extra_visible(false);
+            open_about_dialog(&ui);
         });
     }
     // 解压完成弹窗里的「打开文件夹」
@@ -3141,6 +3198,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     true
                 };
                 items.push(ctx_row("返回上一级", "go-up", can_up));
+                items.push(ctx_row("全选", "select-all", !visible_rows(&state).is_empty()));
                 items.push(ctx_sep());
                 let has_target = current_target_path(&state).is_some();
                 items.push(ctx_row("打开位置", "open-location", has_target));
@@ -3294,6 +3352,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "info" => ui.invoke_info_requested(),
                 "refresh" => ui.invoke_refresh_requested(),
                 "go-up" => ui.invoke_go_up(),
+                "select-all" => select_all_action(&ui, &state),
                 _ => {}
             }
         });
@@ -3388,6 +3447,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "back" | "alt-left" => go_back_action(&ui, &state),
                 "forward" | "alt-right" => go_forward_action(&ui, &state),
                 "refresh" => refresh_action(&ui, &state),
+                "select-all" => select_all_action(&ui, &state),
                 "escape" => {
                     if !state.search.lock().unwrap().trim().is_empty() {
                         *state.search.lock().unwrap() = String::new();
@@ -3546,17 +3606,20 @@ fn main() -> Result<(), slint::PlatformError> {
             show_info(
                 &ui,
                 "UnzipLite 使用说明",
-                "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包。\n\
-                 2. 顶部路径栏的每一段都可以点击，直接跳到那一级。\n\
-                 3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置。\n\
+                "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包；本机隐藏/系统文件默认不显示。\n\
+                 2. 顶部路径栏的每一段都可以点击，直接跳到那一级；工具栏可「打开位置」「复制路径」。\n\
+                 3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置，或点「解压到这里」直接解到压缩包旁边。\n\
                  4. 双击压缩包里的普通文件，会先解到临时目录再用系统默认程序打开；本机普通文件同样双击即可打开。\n\
-                 5. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
+                 5. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」；Ctrl+A 可全选。\n\
                  6. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。解压完成弹窗可点「打开文件夹」。\n\
-                 7. ZIP 文件名如果是中文乱码，可点击压缩包信息栏里的「文件名编码」按钮切换自动 / GBK / UTF-8。\n\
+                 7. ZIP 文件名如果是中文乱码，可点击压缩包信息栏里的「文件名编码」按钮切换自动 / GBK / UTF-8 / 原始。\n\
                  8. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。\n\
-                 9. 加密 RAR：在「关于」窗口点击「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
-                 10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。",
+                 9. 加密 RAR：点顶部「帮助 → 关于 UnzipLite」→「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
+                 10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
+                 11. 拖出文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器或桌面。\n\
+                 12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，把 .001 那一卷拖进来或打开即可。",
             );
+            ui.set_info_tall(true);
         });
     }
     // 菜单：关于 UnzipLite（含 UnRAR 可选模块下载）
