@@ -5,6 +5,14 @@ export struct EntryRow {
     size-text: string,
     note: string,
     encrypted: bool,
+    path: string,
+    is-dir: bool,
+}
+
+export struct TreeRow {
+    path: string,
+    label: string,
+    active: bool,
 }
 
 export component AppWindow inherits Window {
@@ -15,6 +23,11 @@ export component AppWindow inherits Window {
     background: #f5f6f8;
 
     in property <[EntryRow]> entries;
+    in property <[TreeRow]> tree;
+    in property <string> breadcrumb;
+    in property <bool> can-go-up;
+    in property <string> empty-text;
+    in-out property <string> search-text;
     in property <string> archive-name;
     in property <string> archive-meta;
     in property <string> status-text;
@@ -40,6 +53,9 @@ export component AppWindow inherits Window {
     callback password-confirmed(string);
     callback password-cancelled();
     callback info-closed();
+    callback enter-folder(string);
+    callback go-up();
+    callback search-changed(string);
 
     VerticalLayout {
         padding: 20px;
@@ -122,55 +138,149 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ---------- 文件列表 ----------
-        if root.has-archive : Rectangle {
+        // ---------- 文件夹目录树 + 文件列表 + 搜索 ----------
+        if root.has-archive : HorizontalLayout {
             vertical-stretch: 1;
-            background: white;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: #e5e7eb;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    Text { text: "文件名"; font-size: 12px; color: #6b7280; horizontal-stretch: 1; }
-                    Text { text: "备注"; font-size: 12px; color: #6b7280; width: 150px; }
-                    Text { text: "大小"; font-size: 12px; color: #6b7280; width: 96px; horizontal-alignment: right; }
+            spacing: 10px;
+
+            // 左侧目录树
+            Rectangle {
+                width: 200px;
+                background: white;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #e5e7eb;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        Text {
+                            text: "文件夹";
+                            font-size: 12px;
+                            color: #6b7280;
+                        }
+                    }
+                    Rectangle { height: 1px; background: #eef2f6; }
+                    ListView {
+                        for tr in root.tree : Rectangle {
+                            height: 30px;
+                            background: tr.active ? #dbeafe : transparent;
+                            border-radius: 4px;
+                            TouchArea {
+                                clicked => { root.enter-folder(tr.path); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: tr.label;
+                                    font-size: 13px;
+                                    color: tr.active ? #1d4ed8 : #1f2937;
+                                    font-weight: tr.active ? 600 : 400;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
                 }
-                Rectangle { height: 1px; background: #eef2f6; }
-                ListView {
-                    for row in root.entries : Rectangle {
-                        height: 34px;
-                        background: transparent;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 8px;
-                            Text {
-                                text: row.name;
-                                font-size: 13px;
-                                color: row.encrypted ? #92400e : #1f2937;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
+            }
+
+            // 右侧：路径/搜索栏 + 文件列表
+            Rectangle {
+                horizontal-stretch: 1;
+                background: white;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #e5e7eb;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    // 路径栏 + 搜索框
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "上一级";
+                            enabled: root.can-go-up;
+                            clicked => { root.go-up(); }
+                        }
+                        Text {
+                            text: root.breadcrumb;
+                            font-size: 13px;
+                            color: #374151;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        LineEdit {
+                            width: 220px;
+                            height: 32px;
+                            placeholder-text: "搜索文件名…";
+                            text <=> root.search-text;
+                            edited(t) => { root.search-changed(t); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text { text: "文件名"; font-size: 12px; color: #6b7280; horizontal-stretch: 1; }
+                        Text { text: "备注"; font-size: 12px; color: #6b7280; width: 150px; }
+                        Text { text: "大小"; font-size: 12px; color: #6b7280; width: 96px; horizontal-alignment: right; }
+                    }
+                    Rectangle { height: 1px; background: #eef2f6; }
+
+                    if root.entries.length == 0 : Text {
+                        text: root.empty-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        vertical-stretch: 1;
+                        font-size: 13px;
+                        color: #9ca3af;
+                    }
+
+                    ListView {
+                        for row in root.entries : Rectangle {
+                            height: 34px;
+                            background: transparent;
+                            TouchArea {
+                                clicked => {
+                                    if (row.is-dir) {
+                                        root.enter-folder(row.path);
+                                    }
+                                }
                             }
-                            Text {
-                                text: row.note;
-                                font-size: 11px;
-                                color: #d97706;
-                                width: 150px;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.size-text;
-                                font-size: 12px;
-                                color: #6b7280;
-                                width: 96px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                Text {
+                                    text: row.name;
+                                    font-size: 13px;
+                                    color: row.encrypted ? #92400e : (row.is-dir ? #1d4ed8 : #1f2937);
+                                    font-weight: row.is-dir ? 600 : 400;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: row.note;
+                                    font-size: 11px;
+                                    color: #d97706;
+                                    width: 150px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: row.size-text;
+                                    font-size: 12px;
+                                    color: #6b7280;
+                                    width: 96px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
                     }

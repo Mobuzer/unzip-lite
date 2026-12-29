@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -60,25 +61,172 @@ fn archive_stem(path: &Path) -> String {
     }
 }
 
-fn entry_rows(entries: &[formats::EntryInfo]) -> Vec<EntryRow> {
+/// 把压缩包内条目名统一成 `/` 分隔、无首尾斜杠、无 `./` 前缀的形式。
+fn normalize_entry_name(name: &str) -> String {
+    let n = name.replace('\\', "/");
+    let n = n.trim_start_matches("./");
+    let n = n.trim_start_matches('/');
+    let n = n.trim_end_matches('/');
+    if n == "." {
+        String::new()
+    } else {
+        n.to_string()
+    }
+}
+
+fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
+    EntryRow {
+        name: display.into(),
+        size_text: if e.is_dir {
+            "文件夹".into()
+        } else {
+            format_size(e.size).into()
+        },
+        note: match (e.encrypted, &e.note) {
+            (true, Some(n)) => format!("已加密 · {n}").into(),
+            (true, None) => "已加密".into(),
+            (false, Some(n)) => n.clone().into(),
+            (false, None) => "".into(),
+        },
+        encrypted: e.encrypted,
+        path: path.into(),
+        is_dir: e.is_dir,
+    }
+}
+
+/// 目录树节点（仅用于把文件夹路径整理成有序的层级结构）。
+#[derive(Default)]
+struct FolderNode {
+    children: BTreeMap<String, FolderNode>,
+}
+
+/// 生成左侧目录树：根节点“全部文件” + 所有文件夹（按名称排序、按层级缩进）。
+fn build_tree_rows(entries: &[formats::EntryInfo], current_dir: &str) -> Vec<TreeRow> {
+    let mut root = FolderNode::default();
+    for e in entries {
+        let name = normalize_entry_name(&e.name);
+        if name.is_empty() {
+            continue;
+        }
+        let mut parts: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
+        if !e.is_dir {
+            parts.pop();
+        }
+        let mut node = &mut root;
+        for p in parts {
+            node = node.children.entry(p.to_string()).or_default();
+        }
+    }
+
+    fn walk(node: &FolderNode, prefix: &str, depth: usize, current: &str, out: &mut Vec<TreeRow>) {
+        for (name, child) in &node.children {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let label = format!("{}{}", "  ".repeat(depth), name);
+            out.push(TreeRow {
+                path: path.clone().into(),
+                label: label.into(),
+                active: path == current,
+            });
+            walk(child, &path, depth + 1, current, out);
+        }
+    }
+
+    let mut out = vec![TreeRow {
+        path: "".into(),
+        label: "全部文件".into(),
+        active: current_dir.is_empty(),
+    }];
+    walk(&root, "", 1, current_dir, &mut out);
+    out
+}
+
+/// 当前文件夹里直接可见的子项：子文件夹（排在前面）+ 文件。
+fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut dirs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut files: Vec<&formats::EntryInfo> = Vec::new();
+    for e in entries {
+        let n = normalize_entry_name(&e.name);
+        if n.is_empty() {
+            continue;
+        }
+        let Some(rest) = n.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        match rest.find('/') {
+            Some(pos) => {
+                let seg = &rest[..pos];
+                if !seg.is_empty() {
+                    dirs.entry(seg.to_string()).or_insert(0);
+                }
+            }
+            None => {
+                if e.is_dir {
+                    dirs.entry(rest.to_string()).or_insert(0);
+                } else {
+                    files.push(e);
+                }
+            }
+        }
+    }
+    let mut out: Vec<EntryRow> = Vec::new();
+    for seg in dirs.keys() {
+        let path = format!("{prefix}{seg}");
+        out.push(EntryRow {
+            name: format!("{seg}/").into(),
+            size_text: "文件夹".into(),
+            note: "".into(),
+            encrypted: false,
+            path: path.into(),
+            is_dir: true,
+        });
+    }
+    files.sort_by(|a, b| normalize_entry_name(&a.name).cmp(&normalize_entry_name(&b.name)));
+    for e in files {
+        let n = normalize_entry_name(&e.name);
+        let display = n.strip_prefix(&prefix).unwrap_or(&n).to_string();
+        out.push(make_row(e, display, n));
+    }
+    out
+}
+
+/// 按文件名搜索整个压缩包：忽略大小写，结果显示完整路径。
+fn rows_for_search(entries: &[formats::EntryInfo], query: &str) -> Vec<EntryRow> {
+    let q = query.to_lowercase();
     entries
         .iter()
-        .map(|e| EntryRow {
-            name: e.name.clone().into(),
-            size_text: if e.is_dir {
-                "文件夹".into()
-            } else {
-                format_size(e.size).into()
-            },
-            note: match (e.encrypted, &e.note) {
-                (true, Some(n)) => format!("已加密 · {n}").into(),
-                (true, None) => "已加密".into(),
-                (false, Some(n)) => n.clone().into(),
-                (false, None) => "".into(),
-            },
-            encrypted: e.encrypted,
+        .filter_map(|e| {
+            let n = normalize_entry_name(&e.name);
+            if n.is_empty() || !n.to_lowercase().contains(&q) {
+                return None;
+            }
+            let display = if e.is_dir { format!("{n}/") } else { n.clone() };
+            Some(make_row(e, display, n))
         })
         .collect()
+}
+
+fn breadcrumb_for(dir: &str) -> String {
+    if dir.is_empty() {
+        return "全部文件".into();
+    }
+    let mut s = String::from("全部文件");
+    for p in dir.split('/').filter(|x| !x.is_empty()) {
+        s.push_str(" / ");
+        s.push_str(p);
+    }
+    s
 }
 
 /// 正在等待用户输入密码之后要做的事。
@@ -97,6 +245,12 @@ struct AppState {
     cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// 右键菜单启动时预设的解压目标；列表读取成功后自动开始解压并清空。
     auto_dest: Arc<Mutex<Option<PathBuf>>>,
+    /// 当前压缩包的全部条目（用于目录浏览与搜索）。
+    entries_all: Arc<Mutex<Vec<formats::EntryInfo>>>,
+    /// 当前浏览的文件夹路径（为空表示压缩包根目录）。
+    current_dir: Arc<Mutex<String>>,
+    /// 当前搜索关键词（为空表示普通目录浏览）。
+    search: Arc<Mutex<String>>,
 }
 
 impl AppState {
@@ -107,7 +261,37 @@ impl AppState {
             password: Arc::new(Mutex::new(None)),
             cancel: Arc::new(Mutex::new(None)),
             auto_dest: Arc::new(Mutex::new(None)),
+            entries_all: Arc::new(Mutex::new(Vec::new())),
+            current_dir: Arc::new(Mutex::new(String::new())),
+            search: Arc::new(Mutex::new(String::new())),
         }
+    }
+}
+
+/// 按当前文件夹/搜索词刷新目录树、面包屑和文件列表。
+fn refresh_view(ui: &AppWindow, state: &AppState) {
+    let entries = state.entries_all.lock().unwrap().clone();
+    let dir = state.current_dir.lock().unwrap().clone();
+    let query = state.search.lock().unwrap().trim().to_string();
+
+    ui.set_tree(ModelRc::new(VecModel::from(build_tree_rows(
+        &entries, &dir,
+    ))));
+    ui.set_breadcrumb(breadcrumb_for(&dir).into());
+    ui.set_can_go_up(!dir.is_empty());
+
+    if query.is_empty() {
+        let rows = rows_for_dir(&entries, &dir);
+        let count = rows.len();
+        ui.set_empty_text("这个文件夹是空的".into());
+        ui.set_entries(ModelRc::new(VecModel::from(rows)));
+        ui.set_status_text(format!("{}：{count} 项", breadcrumb_for(&dir)).into());
+    } else {
+        let rows = rows_for_search(&entries, &query);
+        let count = rows.len();
+        ui.set_empty_text("没有找到匹配的文件".into());
+        ui.set_entries(ModelRc::new(VecModel::from(rows)));
+        ui.set_status_text(format!("搜索「{query}」：找到 {count} 项").into());
     }
 }
 
@@ -165,6 +349,13 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_has_archive(true);
     ui.set_busy(true);
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_breadcrumb("".into());
+    ui.set_can_go_up(false);
+    ui.set_search_text("".into());
+    state.entries_all.lock().unwrap().clear();
+    *state.current_dir.lock().unwrap() = String::new();
+    *state.search.lock().unwrap() = String::new();
 
     let weak = ui.as_weak();
     let state2 = state.clone();
@@ -187,7 +378,11 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                         encrypted
                     );
                     ui.set_archive_meta(meta.into());
-                    ui.set_entries(ModelRc::new(VecModel::from(entry_rows(&entries))));
+                    *state2.entries_all.lock().unwrap() = entries.clone();
+                    *state2.current_dir.lock().unwrap() = String::new();
+                    *state2.search.lock().unwrap() = String::new();
+                    ui.set_search_text("".into());
+                    refresh_view(&ui, &state2);
                     ui.set_status_text(
                         format!("已打开 {file_name}，共 {} 个条目", entries.len()).into(),
                     );
@@ -531,6 +726,45 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // 进入文件夹（左侧目录树或右侧文件夹行）
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_enter_folder(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            *state.current_dir.lock().unwrap() = path.to_string();
+            *state.search.lock().unwrap() = String::new();
+            ui.set_search_text("".into());
+            refresh_view(&ui, &state);
+        });
+    }
+    // 返回上一级文件夹
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_go_up(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let cur = state.current_dir.lock().unwrap().clone();
+            let parent = match cur.rfind('/') {
+                Some(p) => cur[..p].to_string(),
+                None => String::new(),
+            };
+            *state.current_dir.lock().unwrap() = parent;
+            *state.search.lock().unwrap() = String::new();
+            ui.set_search_text("".into());
+            refresh_view(&ui, &state);
+        });
+    }
+    // 搜索框输入变化
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_search_changed(move |text| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            *state.search.lock().unwrap() = text.to_string();
+            refresh_view(&ui, &state);
+        });
+    }
 
     ui.show()?;
 
@@ -666,6 +900,13 @@ fn main() -> Result<(), slint::PlatformError> {
                         "".into()
                     },
                     encrypted: i % 97 == 0,
+                    path: format!(
+                        "测试目录_{:02}/很长的中文文件名_测试文件_{:05}.bin",
+                        i % 20,
+                        i
+                    )
+                    .into(),
+                    is_dir: false,
                 });
             }
             let t0 = Instant::now();
@@ -693,4 +934,97 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, is_dir: bool, size: u64) -> formats::EntryInfo {
+        formats::EntryInfo {
+            index: 0,
+            name: name.to_string(),
+            size,
+            compressed_size: None,
+            is_dir,
+            encrypted: false,
+            note: None,
+        }
+    }
+
+    fn sample() -> Vec<formats::EntryInfo> {
+        vec![
+            entry("hello.txt", false, 12),
+            entry("中文资料/", true, 0),
+            entry("中文资料/说明.txt", false, 2048),
+            entry("中文资料/子目录/", true, 0),
+            entry("中文资料/子目录/deep.bin", false, 4096),
+            entry("数据/data.bin", false, 1024),
+            entry("数据/notes/readme.md", false, 10),
+        ]
+    }
+
+    #[test]
+    fn root_lists_folders_first_then_files() {
+        let rows = rows_for_dir(&sample(), "");
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["中文资料/", "数据/", "hello.txt"]);
+        assert!(rows[0].is_dir && rows[1].is_dir && !rows[2].is_dir);
+        assert_eq!(rows[0].path.as_str(), "中文资料");
+    }
+
+    #[test]
+    fn subfolder_lists_only_direct_children() {
+        let rows = rows_for_dir(&sample(), "中文资料");
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["子目录/", "说明.txt"]);
+        let rows = rows_for_dir(&sample(), "中文资料/子目录");
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["deep.bin"]);
+        // 数据文件夹里没有显式的目录条目，notes 由文件路径推导出来
+        let rows = rows_for_dir(&sample(), "数据");
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["notes/", "data.bin"]);
+    }
+
+    #[test]
+    fn tree_is_ordered_and_indented() {
+        let tree = build_tree_rows(&sample(), "中文资料");
+        let labels: Vec<&str> = tree.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "全部文件",
+                "  中文资料",
+                "    子目录",
+                "  数据",
+                "    notes"
+            ]
+        );
+        let paths: Vec<&str> = tree.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["", "中文资料", "中文资料/子目录", "数据", "数据/notes"]
+        );
+        assert!(tree[1].active && !tree[0].active);
+    }
+
+    #[test]
+    fn search_matches_case_insensitive_and_shows_full_path() {
+        let rows = rows_for_search(&sample(), "DEEP");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_str(), "中文资料/子目录/deep.bin");
+        assert_eq!(rows[0].path.as_str(), "中文资料/子目录/deep.bin");
+        let rows = rows_for_search(&sample(), "说明");
+        assert_eq!(rows.len(), 1);
+        let rows = rows_for_search(&sample(), "不存在的文件");
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn breadcrumb_formats_nested_path() {
+        assert_eq!(breadcrumb_for(""), "全部文件");
+        assert_eq!(breadcrumb_for("中文资料"), "全部文件 / 中文资料");
+        assert_eq!(breadcrumb_for("a/b"), "全部文件 / a / b");
+    }
 }

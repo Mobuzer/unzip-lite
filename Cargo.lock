@@ -5024,7 +5024,7 @@ checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 
 [[package]]
 name = "unzip-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bzip2",
  "encoding_rs",
@@ -5041,7 +5041,7 @@ dependencies = [
 
 [[package]]
 name = "unzip-lite"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "log",
  "raw-window-handle",
