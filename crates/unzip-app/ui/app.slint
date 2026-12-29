@@ -94,6 +94,7 @@ export component AppWindow inherits Window {
     height: 660px;
     default-font-family: "Microsoft YaHei UI";
     background: #f5f6f8;
+    forward-focus: keys;
 
     in property <[EntryRow]> entries;
     in property <[TreeRow]> tree;
@@ -112,6 +113,8 @@ export component AppWindow inherits Window {
     in property <bool> can-extract;
     // 当前选中的条目路径（由界面即时更新，避免每次单击都重建列表）
     in-out property <string> selected-path: "";
+    // 键盘上下移动时把选中行滚动到可见位置
+    in-out property <int> selected-index: -1;
 
     // 密码弹窗
     in property <bool> password-visible;
@@ -141,6 +144,13 @@ export component AppWindow inherits Window {
     callback select-row(string);
     callback open-row(string, bool);
     callback clear-selection();
+    callback nav-key(string);
+
+    changed selected-index => {
+        if (root.selected-index >= 0) {
+            file-list.ensure-row-visible(root.selected-index, ScrollBehavior.smooth);
+        }
+    }
     callback quit-requested();
     callback refresh-requested();
     callback about-requested();
@@ -528,6 +538,7 @@ export component AppWindow inherits Window {
                                 mouse-cursor: c.clickable ? pointer : default;
                                 clicked => {
                                     if (c.clickable) {
+                                        keys.focus();
                                         root.crumb-clicked(c.path);
                                     }
                                 }
@@ -648,7 +659,7 @@ export component AppWindow inherits Window {
                                 width: 22px;
                                 height: parent.height;
                                 mouse-cursor: pointer;
-                                clicked => { root.toggle-tree(tr.path); }
+                                clicked => { keys.focus(); root.toggle-tree(tr.path); }
                             }
                             TouchArea {
                                 x: 24px;
@@ -656,7 +667,7 @@ export component AppWindow inherits Window {
                                 width: parent.width - 24px;
                                 height: parent.height;
                                 mouse-cursor: pointer;
-                                clicked => { root.enter-folder(tr.path); }
+                                clicked => { keys.focus(); root.enter-folder(tr.path); }
                             }
                         }
                     }
@@ -677,6 +688,7 @@ export component AppWindow inherits Window {
                     width: 100%;
                     height: 100%;
                     clicked => {
+                        keys.focus();
                         if (root.selected-path != "") {
                             root.selected-path = "";
                             root.clear-selection();
@@ -705,7 +717,7 @@ export component AppWindow inherits Window {
                         color: #9ca3af;
                     }
 
-                    ListView {
+                    file-list := ListView {
                         for row in root.entries : Rectangle {
                             height: 34px;
                             background: transparent;
@@ -752,10 +764,12 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
+                                    keys.focus();
                                     root.selected-path = row.path;
                                     root.select-row(row.path);
                                 }
                                 double-clicked => {
+                                    keys.focus();
                                     root.selected-path = row.path;
                                     root.open-row(row.path, row.is-dir);
                                 }
@@ -942,6 +956,39 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // 键盘操作：↑↓ 选择，→/Enter 打开，←/Backspace 上一级，F5 刷新，Esc 取消选中
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.nav-key("up");
+                return accept;
+            } else if (event.text == Key.DownArrow) {
+                root.nav-key("down");
+                return accept;
+            } else if (event.text == Key.RightArrow) {
+                root.nav-key("right");
+                return accept;
+            } else if (event.text == Key.LeftArrow || event.text == Key.Backspace) {
+                root.nav-key("left");
+                return accept;
+            } else if (event.text == Key.Return) {
+                root.nav-key("enter");
+                return accept;
+            } else if (event.text == Key.F5) {
+                root.nav-key("refresh");
+                return accept;
+            } else if (event.text == Key.Escape) {
+                root.nav-key("escape");
+                return accept;
+            }
+            reject
         }
     }
 }
