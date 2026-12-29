@@ -447,6 +447,19 @@ export component AppWindow inherits Window {
     callback info-extra();
     // 长文本提示（如使用说明）使用更高的弹窗，避免内容被裁切
     in property <bool> info-tall;
+    // 测试压缩包弹窗：校验进行中显示进度，结束后原地显示结果
+    in property <bool> test-visible;
+    in property <bool> test-busy;
+    in property <string> test-title;
+    in property <string> test-status;
+    in property <string> test-detail;
+    in property <string> test-files-text;
+    in property <string> test-bytes-text;
+    in property <string> test-speed-text;
+    in property <string> test-time-text;
+    in property <string> test-error;
+    in property <float> test-progress;
+    callback test-dismiss-requested();
     // 删除到回收站确认弹窗
     in property <bool> delete-visible;
     in property <string> delete-message;
@@ -1261,6 +1274,12 @@ export component AppWindow inherits Window {
                     root.ctx-open = false;
                     return accept;
                 }
+                if (root.test-visible) {
+                    if (!root.test-busy) {
+                        root.test-dismiss-requested();
+                    }
+                    return accept;
+                }
                 root.nav-key("escape");
                 return accept;
             }
@@ -1271,7 +1290,8 @@ export component AppWindow inherits Window {
     changed password-visible => { if (!root.password-visible && !root.vault-visible && !root.today-visible) { keys.focus(); } }
     changed vault-visible => { if (!root.vault-visible && !root.password-visible && !root.today-visible) { keys.focus(); } }
     changed today-visible => { if (!root.today-visible && !root.password-visible && !root.vault-visible) { keys.focus(); } }
-    if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible || root.about-visible || root.today-visible || root.delete-visible : Rectangle {
+    changed test-visible => { if (!root.test-visible && !root.password-visible && !root.vault-visible && !root.today-visible) { keys.focus(); } }
+    if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible || root.about-visible || root.today-visible || root.delete-visible || root.test-visible : Rectangle {
         background: #00000077;
         width: 100%;
         height: 100%;
@@ -1479,6 +1499,95 @@ export component AppWindow inherits Window {
                         text: "知道了";
                         primary: true;
                         clicked => { root.info-closed(); }
+                    }
+                }
+            }
+        }
+
+        if root.test-visible : Rectangle {
+            width: 500px;
+            height: root.test-error != "" ? 360px : 300px;
+            background: white;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #e2e2e2;
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                Text { text: root.test-title; font-size: 18px; font-weight: 600; color: #111111; }
+                Text {
+                    text: root.test-status;
+                    font-size: 13px;
+                    color: #333333;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: #ececec;
+                    clip: true;
+                    Rectangle {
+                        height: parent.height;
+                        width: parent.width * root.test-progress;
+                        background: #111111;
+                        border-radius: 4px;
+                    }
+                }
+                Text {
+                    text: root.test-detail;
+                    font-size: 12px;
+                    color: #555555;
+                    overflow: elide;
+                }
+                Rectangle {
+                    background: #f7f7f7;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e4e4e4;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Text { text: root.test-files-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: root.test-bytes-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                        }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Text { text: root.test-speed-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: root.test-time-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                        }
+                    }
+                }
+                if root.test-error != "" : Rectangle {
+                    background: #fff5f4;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e3b3b0;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text { text: "错误详情"; font-size: 12px; font-weight: 600; color: #b71c1c; }
+                        Text {
+                            text: root.test-error;
+                            font-size: 12px;
+                            color: #333333;
+                            wrap: word-wrap;
+                            vertical-stretch: 1;
+                        }
+                    }
+                }
+                if root.test-error == "" : Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Rectangle { horizontal-stretch: 1; }
+                    MonoButton {
+                        width: 92px;
+                        text: root.test-busy ? "取消" : "关闭";
+                        primary: true;
+                        clicked => { root.test-dismiss-requested(); }
                     }
                 }
             }

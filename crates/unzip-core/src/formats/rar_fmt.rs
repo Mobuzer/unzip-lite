@@ -266,7 +266,15 @@ pub fn verify(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, 
                 p.files_done += 1;
                 progress(&p);
             }
-            Err(e) => return Err(map_err(e)),
+            Err(e) => {
+                let name = p.current_name.clone();
+                return Err(match map_err(e) {
+                    UnzipError::Corrupt(d) => UnzipError::Corrupt(format!(
+                        "RAR 数据校验失败，文件「{name}」可能已损坏：{d}"
+                    )),
+                    other => other,
+                });
+            }
         }
     }
 

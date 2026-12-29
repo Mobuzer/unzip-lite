@@ -247,9 +247,10 @@ pub fn verify(
             let n = match entry.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    return Err(corrupt(
-                        "ZIP 数据校验失败，压缩包可能已损坏（CRC 校验不一致或数据被截断）",
-                    ));
+                    return Err(corrupt(format!(
+                        "ZIP 数据校验失败，文件「{}」可能已损坏（CRC 校验不一致或数据被截断）",
+                        p.current_name
+                    )));
                 }
                 Err(e) => return Err(UnzipError::Io(e)),
             };

@@ -263,7 +263,16 @@ pub fn verify(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, 
         }
         let mut buf = [0u8; 64 * 1024];
         loop {
-            let n = entry.read(&mut buf).map_err(tar_err)?;
+            let n = entry.read(&mut buf).map_err(|e| {
+                let mapped = tar_err(e);
+                match mapped {
+                    UnzipError::Corrupt(d) => UnzipError::Corrupt(format!(
+                        "TAR 数据校验失败，文件「{}」可能已损坏：{d}",
+                        p.current_name
+                    )),
+                    other => other,
+                }
+            })?;
             if n == 0 {
                 break;
             }
@@ -304,7 +313,16 @@ pub fn verify_single(path: &Path, progress: ProgressCallback) -> Result<VerifySu
     };
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(tar_err)?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            let mapped = tar_err(e);
+            match mapped {
+                UnzipError::Corrupt(d) => UnzipError::Corrupt(format!(
+                    "压缩数据校验失败，文件「{}」可能已损坏：{d}",
+                    p.current_name
+                )),
+                other => other,
+            }
+        })?;
         if n == 0 {
             break;
         }

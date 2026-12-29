@@ -248,7 +248,10 @@ pub fn verify(
                             | std::io::ErrorKind::UnexpectedEof
                             | std::io::ErrorKind::Other
                     ) {
-                        corrupt("7Z 数据校验失败，压缩包可能已损坏")
+                        corrupt(format!(
+                            "7Z 数据校验失败，文件「{}」可能已损坏",
+                            entry.name
+                        ))
                     } else {
                         UnzipError::Io(e)
                     };
