@@ -74,16 +74,16 @@ def _rrect(draw, scale, x0, y0, x1, y1, radius, width):
 def _folder_path():
     """文件夹外轮廓：左侧圆角、顶部标签缺口、右侧圆弧转角（256 坐标系）。"""
     pts = []
-    pts += _arc(56, 203, 18, 90, 180, 14)
-    pts += [(38, 101)]
-    pts += _arc(54, 101, 16, 180, 270, 14)
+    pts += _arc(58, 201, 20, 90, 180, 14)
+    pts += [(38, 103)]
+    pts += _arc(56, 103, 18, 180, 270, 14)
     pts += [(103, 85)]
     pts += _bezier((103, 85), (111, 85), (115, 90), (120, 96), 10)
     pts += _bezier((120, 96), (124, 101), (129, 104), (137, 104), 10)
-    pts += [(186, 104)]
-    pts += _arc(186, 123, 19, 270, 360, 16)
-    pts += [(205, 203)]
-    pts += _arc(187, 203, 18, 0, 90, 14)
+    pts += [(184, 104)]
+    pts += _arc(184, 125, 21, 270, 360, 16)
+    pts += [(205, 201)]
+    pts += _arc(185, 201, 20, 0, 90, 14)
     return pts
 
 
@@ -179,14 +179,17 @@ def render_icon(size: int) -> Image.Image:
     _stroke(draw, scale, folder, width, closed=True)
 
     # 中间的拉链缝与拉链头
-    _stroke(draw, scale, [fit((122, 115)), fit((122, 168))], width)
-    a, b = fit((111, 168)), fit((133, 186))
+    _stroke(draw, scale, [fit((122, 100.5)), fit((122, 166))], width)
+    a, b = fit((111, 166)), fit((133, 184))
     _rrect(draw, scale, a[0], a[1], b[0], b[1], 6.5 * zoom, width)
-    a, b = fit((116.5, 186)), fit((127.5, 212))
-    _rrect(draw, scale, a[0], a[1], b[0], b[1], 5.5 * zoom, width)
+    a, b = fit((115.5, 184)), fit((128.5, 212))
+    _rrect(draw, scale, a[0], a[1], b[0], b[1], 6.2 * zoom, width)
 
-    if size >= 32:
-        _stroke(draw, scale, [fit((122, 196)), fit((122, 205.5))], max(width * 0.8, 1.05))
+    if size >= 64:
+        hole_w = max(width * 0.56, 1.0)
+        hr = 2.8
+        hole_box = tuple(v * scale for v in (122 - hr, 198.5 - hr, 122 + hr, 198.5 + hr))
+        draw.ellipse(hole_box, outline=BLACK, width=max(1, round(hole_w * scale)))
 
     return canvas.resize((size, size), Image.LANCZOS)
 
@@ -236,6 +239,11 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
 
 
 
