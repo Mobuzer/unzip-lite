@@ -6,9 +6,11 @@ use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_DROPFILES, WNDPROC,
+    CallWindowProcW, DefWindowProcW, LoadIconW, SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC,
+    ICON_BIG, ICON_SMALL, WM_DROPFILES, WM_SETICON, WNDPROC,
 };
 
 static CHANNEL: OnceLock<Sender<Vec<String>>> = OnceLock::new();
@@ -75,6 +77,23 @@ unsafe extern "system" fn hook(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// 给窗口设置标题栏/任务栏图标（资源 ID 1 来自嵌入的 icon.ico）。
+pub fn set_window_icon(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst.is_null() {
+            return;
+        }
+        let icon = LoadIconW(hinst, 1usize as *const u16);
+        if icon.is_null() {
+            return;
+        }
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
     }
 }
 

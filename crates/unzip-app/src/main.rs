@@ -1909,6 +1909,7 @@ fn main() -> Result<(), slint::PlatformError> {
             match win_drop::hwnd_of(&ui.window()) {
                 Some(hwnd) => {
                     win_drop::install(hwnd, install_tx);
+                    win_drop::set_window_icon(hwnd);
                     println!("[UnzipLite] 拖放钩子已安装");
                     // 自测：通过环境变量模拟一次资源管理器拖放
                     if let Ok(path) = std::env::var("UNZIPLITE_SELFTEST_DROP") {
