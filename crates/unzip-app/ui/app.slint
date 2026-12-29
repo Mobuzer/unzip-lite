@@ -449,7 +449,7 @@ export component AppWindow inherits Window {
     // 解压选项：默认解压到单独的文件夹，避免文件散落
     in-out property <bool> extract-subfolder: true;
     callback subfolder-toggled(bool);
-    // 当前展开的菜单："", "file", "view", "help"
+    // 当前展开的菜单："" 或 "help"
     in-out property <string> menu-open: "";
     // 密码弹窗打开期间持续把窗口输入法锁到英文直通状态，避免中文输入法吞掉回车
     Timer {
@@ -502,7 +502,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         spacing: 0px;
 
-        // ---------- 菜单栏（仿 7-Zip：文件 / 查看 / 帮助） ----------
+        // ---------- 菜单栏（只保留帮助，其余操作都在工具栏和右键菜单里） ----------
         Rectangle {
             height: 26px;
             background: #f3f3f3;
@@ -511,36 +511,6 @@ export component AppWindow inherits Window {
                 padding-right: 4px;
                 spacing: 0px;
                 alignment: start;
-                Rectangle {
-                    width: 58px;
-                    height: 26px;
-                    background: root.menu-open == "file" ? #e5e5e5 : (tfile.has-hover ? #eeeeee : transparent);
-                    Text {
-                        text: "文件(F)";
-                        font-size: 12px;
-                        color: #1a1a1a;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    tfile := TouchArea {
-                        clicked => { root.menu-open = root.menu-open == "file" ? "" : "file"; }
-                    }
-                }
-                Rectangle {
-                    width: 58px;
-                    height: 26px;
-                    background: root.menu-open == "view" ? #e5e5e5 : (tview.has-hover ? #eeeeee : transparent);
-                    Text {
-                        text: "查看(V)";
-                        font-size: 12px;
-                        color: #1a1a1a;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    tview := TouchArea {
-                        clicked => { root.menu-open = root.menu-open == "view" ? "" : "view"; }
-                    }
-                }
                 Rectangle {
                     width: 58px;
                     height: 26px;
@@ -1122,83 +1092,8 @@ export component AppWindow inherits Window {
         height: parent.height - 92px;
         clicked => { root.menu-open = ""; }
     }
-    if root.menu-open == "file" : Rectangle {
-        x: 6px;
-        y: 26px;
-        width: 170px;
-        height: 116px;
-        background: white;
-        border-radius: 2px;
-        border-width: 1px;
-        border-color: #b8b8b8;
-        drop-shadow-blur: 6px;
-        drop-shadow-offset-x: 2px;
-        drop-shadow-offset-y: 3px;
-        drop-shadow-color: #00000033;
-        VerticalLayout {
-            padding: 3px;
-            spacing: 1px;
-            MenuItem {
-                label: "打开压缩包…";
-                clicked => { root.menu-open = ""; root.open-requested(); }
-            }
-            MenuItem {
-                label: "全部解压…";
-                clicked => { root.menu-open = ""; root.extract-requested(root.extract-subfolder); }
-            }
-            MenuItem {
-                label: "解压到这里";
-                clicked => { root.menu-open = ""; root.extract-here-requested(); }
-            }
-            Rectangle { height: 1px; background: #e2e2e2; }
-            MenuItem {
-                label: "退出";
-                clicked => { root.menu-open = ""; root.quit-requested(); }
-            }
-        }
-    }
-    if root.menu-open == "view" : Rectangle {
-        x: 62px;
-        y: 26px;
-        width: 170px;
-        height: 170px;
-        background: white;
-        border-radius: 2px;
-        border-width: 1px;
-        border-color: #b8b8b8;
-        drop-shadow-blur: 6px;
-        drop-shadow-offset-x: 2px;
-        drop-shadow-offset-y: 3px;
-        drop-shadow-color: #00000033;
-        VerticalLayout {
-            padding: 3px;
-            spacing: 1px;
-            MenuItem {
-                label: "返回上一级";
-                clicked => { root.menu-open = ""; root.go-up(); }
-            }
-            MenuItem {
-                label: "刷新";
-                clicked => { root.menu-open = ""; root.refresh-requested(); }
-            }
-            Rectangle { height: 1px; background: #e2e2e2; }
-            MenuItem {
-                label: "打开位置";
-                clicked => { root.menu-open = ""; root.open-location-requested(); }
-            }
-            MenuItem {
-                label: "复制路径";
-                clicked => { root.menu-open = ""; root.copy-path-requested(); }
-            }
-            Rectangle { height: 1px; background: #e2e2e2; }
-            MenuItem {
-                label: "压缩包信息 / 所选信息";
-                clicked => { root.menu-open = ""; root.info-requested(); }
-            }
-        }
-    }
     if root.menu-open == "help" : Rectangle {
-        x: 118px;
+        x: 6px;
         y: 26px;
         width: 170px;
         height: 60px;
