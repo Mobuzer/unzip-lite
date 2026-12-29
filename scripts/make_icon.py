@@ -113,21 +113,21 @@ def _transform(points, degrees, tx, ty):
 
 def render_icon(size: int) -> Image.Image:
     supersample = 8
-    canvas = Image.new("RGBA", (size * supersample, size * supersample), (0, 0, 0, 0))
+    canvas = Image.new("RGBA", (size * supersample, size * supersample), (255, 255, 255, 255))
     draw = ImageDraw.Draw(canvas)
     scale = canvas.width / 256.0
 
-    # 线宽：256 时约 3.4 像素（细线）；小尺寸保留至少约 1 像素清晰可见。
+    # 线宽：256 时约 4 像素；白底上稍微加粗，小尺寸仍保持清晰。
     if size <= 16:
-        stroke_px = 0.95
+        stroke_px = 1.05
     elif size <= 20:
-        stroke_px = 1.02
-    elif size <= 24:
         stroke_px = 1.12
+    elif size <= 24:
+        stroke_px = 1.24
     elif size <= 64:
-        stroke_px = 1.28
+        stroke_px = 1.42
     else:
-        stroke_px = size * 0.0132
+        stroke_px = size * 0.0154
     width = stroke_px / (size / 256.0)
 
     # 小尺寸整体放大 7%，让文件夹和文件在窗口标题栏/任务栏里更醒目。
