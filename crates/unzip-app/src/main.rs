@@ -1527,6 +1527,8 @@ struct AppState {
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
     /// 最近打开过的压缩包（保存到本机设置文件）。
     recent_opened: Arc<Mutex<Vec<RecentArchive>>>,
+    /// 已打开的压缩包标签（按打开顺序，最多 MAX_OPEN_TABS 个）。
+    tabs: Arc<Mutex<Vec<PathBuf>>>,
     /// 打开压缩包的序号：连续快速打开多个压缩包时，忽略先前那个迟到的读取结果。
     open_seq: Arc<AtomicU64>,
 }
@@ -1739,6 +1741,7 @@ impl AppState {
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
             recent_opened: Arc::new(Mutex::new(recent_opened)),
+            tabs: Arc::new(Mutex::new(Vec::new())),
             open_seq: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -2616,6 +2619,17 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                         format!("已打开 {file_name}，共 {} 个条目", entries.len()).into(),
                     );
                     println!("{}", redact::log_line("已打开", Some(&path)));
+                    // 多标签页：新压缩包加入标签列表，重复打开同一个文件不新增标签。
+                    {
+                        let mut tabs = state2.tabs.lock().unwrap();
+                        if !tabs.iter().any(|p| same_tab_path(p, &path)) {
+                            tabs.push(path.clone());
+                            if tabs.len() > MAX_OPEN_TABS {
+                                tabs.remove(0);
+                            }
+                        }
+                    }
+                    refresh_tabs(&ui, &state2);
                     // 右键菜单启动：列表读好后自动解压到预设位置
                     let auto = state2.auto_dest.lock().unwrap().take();
                     if auto.is_none() {
@@ -2646,6 +2660,7 @@ fn restore_local_after_open_failure(ui: &AppWindow, state: &AppState) {
     ui.set_archive_name("".into());
     ui.set_archive_meta("".into());
     ui.set_zip_encoding_visible(false);
+    refresh_tabs(ui, state);
     refresh_local_view(ui, state);
 }
 
@@ -2994,10 +3009,43 @@ fn copy_selected_files_action(ui: &AppWindow, state: &AppState) {
 fn copy_selected_files_action(_ui: &AppWindow, _state: &AppState) {}
 
 /// 关闭当前压缩包，返回本机浏览（并保留打开压缩包前所在的文件夹）。
-fn close_archive_action(ui: &AppWindow, state: &AppState) {
-    if *state.local_mode.lock().unwrap() {
-        return;
+const MAX_OPEN_TABS: usize = 6;
+
+fn same_tab_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
     }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+/// 根据当前打开的压缩包，刷新顶部多标签栏。
+fn refresh_tabs(ui: &AppWindow, state: &AppState) {
+    let active = state.archive.lock().unwrap().clone();
+    let tabs = state.tabs.lock().unwrap().clone();
+    let rows: Vec<TabRow> = tabs
+        .iter()
+        .map(|p| {
+            let label = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            TabRow {
+                path: p.to_string_lossy().into_owned().into(),
+                label: label.into(),
+                active: active
+                    .as_ref()
+                    .map(|a| same_tab_path(a, p))
+                    .unwrap_or(false),
+            }
+        })
+        .collect();
+    ui.set_tabs(ModelRc::new(VecModel::from(rows)));
+}
+
+fn reset_local_after_all_tabs_closed(ui: &AppWindow, state: &AppState) {
     record_location(state);
     *state.archive.lock().unwrap() = None;
     *state.auto_dest.lock().unwrap() = None;
@@ -3013,8 +3061,76 @@ fn close_archive_action(ui: &AppWindow, state: &AppState) {
     ui.set_archive_name("".into());
     ui.set_archive_meta("".into());
     ui.set_zip_encoding_visible(false);
+    refresh_tabs(ui, state);
     refresh_local_view(ui, state);
     ui.set_status_text("已关闭压缩包，返回本机浏览".into());
+}
+
+/// 点击标签页：若同一个压缩包已经打开则直接切换读取；不重复新增标签。
+fn switch_to_open_tab(ui: &AppWindow, state: &AppState, path: PathBuf) {
+    if !path.is_file() {
+        let name = archive_label(&path);
+        let _ = state.tabs.lock().unwrap().retain(|p| !same_tab_path(p, &path));
+        refresh_tabs(ui, state);
+        ui.set_status_text(format!("压缩包已不存在：{name}").into());
+        return;
+    }
+    record_location(state);
+    *state.password.lock().unwrap() = None;
+    *state.auto_dest.lock().unwrap() = None;
+    *state.name_encoding.lock().unwrap() = None;
+    *state.archive.lock().unwrap() = Some(path.clone());
+    refresh_tabs(ui, state);
+    open_archive(ui, state, path);
+}
+
+/// 关闭指定标签（工具栏关闭按钮作用于当前标签）。
+fn close_tab_action(ui: &AppWindow, state: &AppState, target: &Path) {
+    let current = state.archive.lock().unwrap().clone();
+    let is_active = current
+        .as_ref()
+        .map(|c| same_tab_path(c, target))
+        .unwrap_or(false);
+    let next = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let removed_idx = tabs.iter().position(|p| same_tab_path(p, target));
+        if let Some(pos) = removed_idx {
+            tabs.remove(pos);
+            if is_active {
+                let idx = pos.min(tabs.len().saturating_sub(1));
+                tabs.get(idx).cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if is_active {
+        if let Some(next_path) = next {
+            // 先刷新一次列表，让关闭的标签立即消失；切换成功后刷新完整内容。
+            refresh_tabs(ui, state);
+            switch_to_open_tab(ui, state, next_path);
+        } else {
+            reset_local_after_all_tabs_closed(ui, state);
+        }
+    } else {
+        refresh_tabs(ui, state);
+        let name = archive_label(target);
+        ui.set_status_text(format!("已关闭标签：{name}").into());
+    }
+}
+
+fn close_archive_action(ui: &AppWindow, state: &AppState) {
+    if *state.local_mode.lock().unwrap() {
+        return;
+    }
+    let active = state.archive.lock().unwrap().clone();
+    if let Some(active) = active {
+        close_tab_action(ui, state, &active);
+    } else {
+        reset_local_after_all_tabs_closed(ui, state);
+    }
 }
 
 /// 把文本放进 Windows 剪贴板。
@@ -5736,6 +5852,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
     refresh_destination_menu(&ui, &state);
+    refresh_tabs(&ui, &state);
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
@@ -6752,6 +6869,40 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     // 工具栏「关闭压缩包」：回到本机浏览
+    // 多标签页：点击标签切换、点击 × 关闭
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_tab_clicked(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) || ui.get_busy() {
+                return;
+            }
+            let target = PathBuf::from(path.as_str());
+            let current = state.archive.lock().unwrap().clone();
+            if current
+                .as_ref()
+                .map(|c| same_tab_path(c, &target))
+                .unwrap_or(false)
+                && !*state.local_mode.lock().unwrap()
+            {
+                return;
+            }
+            switch_to_open_tab(&ui, &state, target);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_tab_close_requested(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            let target = PathBuf::from(path.as_str());
+            close_tab_action(&ui, &state, &target);
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();

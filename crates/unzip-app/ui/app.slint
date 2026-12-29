@@ -25,6 +25,12 @@ export struct CtxItem {
     sep: bool,
 }
 
+export struct TabRow {
+    path: string,
+    label: string,
+    active: bool,
+}
+
 export struct TreeRow {
     path: string,
     label: string,
@@ -494,6 +500,10 @@ export component AppWindow inherits Window {
     in property <string> extract-here-hint;
     callback dest-action-requested(string);
     callback here-action-requested(string);
+    // 多标签页：同时打开多个压缩包，点击切换、点 × 关闭
+    in property <[TabRow]> tabs;
+    callback tab-clicked(string);
+    callback tab-close-requested(string);
     // 列表排序状态：点击表头切换
     in property <string> sort-key;
     in property <bool> sort-desc;
@@ -896,6 +906,70 @@ export component AppWindow inherits Window {
                 }
         }
         Rectangle { height: 1px; background: #cfcfcf; }
+
+        // ---------- 多标签栏（有打开的压缩包时显示） ----------
+        if root.tabs.length > 0 : Rectangle {
+            height: 34px;
+            background: #e9e9e9;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                spacing: 3px;
+                for tab in root.tabs : Rectangle {
+                    width: 176px;
+                    height: 30px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: tab.active ? #b5b5b5 : #cfcfcf;
+                    background: tab.active ? #ffffff : #dedede;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 4px;
+                        spacing: 2px;
+                        alignment: center;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 28px;
+                            Text {
+                                text: tab.label;
+                                font-size: 12px;
+                                font-weight: tab.active ? 600 : 400;
+                                color: tab.active ? #111111 : #444444;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            tab-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.tab-clicked(tab.path); }
+                            }
+                        }
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: close-ta.has-hover ? #d2d2d2 : transparent;
+                            Path {
+                                x: 6px;
+                                y: 6px;
+                                width: 8px;
+                                height: 8px;
+                                viewbox-width: 10;
+                                viewbox-height: 10;
+                                commands: "M1 1 L9 9 M9 1 L1 9";
+                                stroke: #555555;
+                                stroke-width: 1.3px;
+                                stroke-line-cap: round;
+                            }
+                            close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.tab-close-requested(tab.path); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // ---------- 路径栏（路径 + 搜索框） ----------
         HorizontalLayout {
