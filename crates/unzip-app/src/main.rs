@@ -502,6 +502,96 @@ fn test_bytes_text(p: &formats::Progress) -> String {
     }
 }
 
+/// 压缩包在磁盘上占用的总大小（分卷 .z01 会把同组 .z02/.../.zip 一起算上）。
+fn archive_on_disk_size(path: &Path) -> u64 {
+    if let Some((total, _)) = z01_split_total_size(path) {
+        return total;
+    }
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 测试弹窗里的压缩率文本（压缩后 / 解压后），未知时不乱算。
+fn test_ratio_text(packed: u64, unpacked: u64) -> String {
+    if packed > 0 && unpacked > 0 {
+        format!("压缩率：{:.1}%", packed as f64 * 100.0 / unpacked as f64)
+    } else {
+        "压缩率：—".to_string()
+    }
+}
+
+/// 测试弹窗里的预计剩余时间文本；刚开始或总大小未知时显示“—”。
+fn test_eta_text(p: &formats::Progress, elapsed_secs: f64) -> String {
+    if elapsed_secs < 0.5 || p.bytes_done == 0 || p.bytes_total == 0 {
+        return "剩余：—".to_string();
+    }
+    if p.bytes_done >= p.bytes_total {
+        return "剩余：0 秒".to_string();
+    }
+    let speed = p.bytes_done as f64 / elapsed_secs;
+    if !speed.is_finite() || speed <= 0.0 {
+        return "剩余：—".to_string();
+    }
+    let eta = (p.bytes_total - p.bytes_done) as f64 / speed;
+    if !eta.is_finite() || eta < 0.0 {
+        "剩余：—".to_string()
+    } else {
+        format!("剩余：约 {}", format_duration(eta))
+    }
+}
+
+/// 批量测试的详情文本：只展示前几条，剩余数量用一行概括，避免弹窗被撑爆。
+fn batch_error_details(failed: &[String], skipped: &[String]) -> String {
+    const MAX_FAILED: usize = 5;
+    const MAX_SKIPPED: usize = 3;
+    let mut parts: Vec<String> = Vec::new();
+    if !failed.is_empty() {
+        parts.push(format!("未通过（{} 个）：", failed.len()));
+        for line in failed.iter().take(MAX_FAILED) {
+            parts.push(format!("· {line}"));
+        }
+        if failed.len() > MAX_FAILED {
+            parts.push(format!("… 还有 {} 个未通过", failed.len() - MAX_FAILED));
+        }
+    }
+    if !skipped.is_empty() {
+        if !parts.is_empty() {
+            parts.push(String::new());
+        }
+        parts.push(format!("跳过（{} 个）：", skipped.len()));
+        for line in skipped.iter().take(MAX_SKIPPED) {
+            parts.push(format!("· {line}"));
+        }
+        if skipped.len() > MAX_SKIPPED {
+            parts.push(format!("… 还有 {} 个跳过", skipped.len() - MAX_SKIPPED));
+        }
+    }
+    parts.join("\n")
+}
+
+/// 测试弹窗高度：批次测试时按错误详情实际折行数收紧，避免只列一两条时红框大段留白。
+fn test_dialog_height(error: &str, batch: bool) -> f32 {
+    if error.is_empty() {
+        return 332.0;
+    }
+    if !batch {
+        return 390.0;
+    }
+    let mut lines = 0usize;
+    for line in error.lines() {
+        if line.is_empty() {
+            lines += 1;
+            continue;
+        }
+        let units: usize = line
+            .chars()
+            .map(|c| if (c as u32) < 128 { 1 } else { 2 })
+            .sum();
+        // 弹窗红框一行约能放 72 个半角单位，按保守值估算折行。
+        lines += units.div_ceil(72).max(1);
+    }
+    (344 + 18 * lines.max(1)).clamp(380, 520) as f32
+}
+
 /// 解压速度与预计剩余时间；刚开始或总大小未知时返回空串，不显示不靠谱的估算。
 fn format_bytes_eta(bytes_done: u64, bytes_total: u64, elapsed_secs: f64) -> String {
     if elapsed_secs < 0.5 || bytes_done == 0 {
@@ -2762,6 +2852,19 @@ fn current_archive(state: &AppState) -> Option<PathBuf> {
     }
 }
 
+/// 本机列表里当前多选中的压缩包（按选择顺序，过滤掉文件夹和普通文件）。
+fn local_selected_archives(state: &AppState) -> Vec<PathBuf> {
+    let multi = state.multi_selected.lock().unwrap().clone();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for s in multi {
+        let p = PathBuf::from(s);
+        if p.is_file() && is_archive_file(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// 当前界面显示的列表条目（本机或压缩包，含搜索过滤）。
 fn ctx_row(label: &str, action: &str, enabled: bool) -> CtxItem {
     CtxItem {
@@ -3599,11 +3702,13 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| archive.display().to_string());
+    let packed_bytes = archive_on_disk_size(&archive);
     ui.set_busy(true);
     ui.set_progress(0.0);
     ui.set_status_text("正在测试压缩包…".into());
     ui.set_test_visible(true);
     ui.set_test_busy(true);
+    ui.set_test_dialog_height(332.0);
     ui.set_test_title("正在测试压缩包".into());
     ui.set_test_status(format!("正在测试「{archive_name}」…").into());
     ui.set_test_detail(format!("当前文件：{archive_name}").into());
@@ -3611,7 +3716,11 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
     ui.set_test_bytes_text("已处理：—".into());
     ui.set_test_speed_text("速度：—".into());
     ui.set_test_time_text("用时：0.0 秒".into());
+    ui.set_test_eta_text("剩余：—".into());
+    ui.set_test_ratio_text("压缩率：—".into());
+    ui.set_test_errors_text("错误数：0".into());
     ui.set_test_error("".into());
+    ui.set_test_error_title("错误详情".into());
     ui.set_test_progress(0.0);
 
     let weak = ui.as_weak();
@@ -3708,6 +3817,8 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                     let bytes_txt = test_bytes_text(p);
                     let speed_txt = format!("速度：{}", format_speed_text(p.bytes_done, elapsed));
                     let time_txt = format!("用时：{}", format_elapsed_short(elapsed));
+                    let eta_txt = test_eta_text(p, elapsed);
+                    let ratio_txt = test_ratio_text(packed_bytes, p.bytes_total);
                     let w = weak_progress.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = w.upgrade() {
@@ -3719,6 +3830,8 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                             ui.set_test_bytes_text(bytes_txt.into());
                             ui.set_test_speed_text(speed_txt.into());
                             ui.set_test_time_text(time_txt.into());
+                            ui.set_test_eta_text(eta_txt.into());
+                            ui.set_test_ratio_text(ratio_txt.into());
                         }
                     });
                 }
@@ -3786,7 +3899,7 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
             if matches!(&result, Err(UnzipError::WrongPassword)) {
                 *state2.password.lock().unwrap() = manual_pw.clone();
             }
-            handle_test_result(&ui, &state2, archive, result, last_p, total_elapsed);
+            handle_test_result(&ui, &state2, archive, result, last_p, total_elapsed, packed_bytes);
         });
     });
 }
@@ -3798,6 +3911,7 @@ fn handle_test_result(
     result: Result<formats::VerifySummary, UnzipError>,
     last_p: formats::Progress,
     elapsed_secs: f64,
+    packed_bytes: u64,
 ) {
     let name = path
         .file_name()
@@ -3805,6 +3919,7 @@ fn handle_test_result(
         .unwrap_or_else(|| path.display().to_string());
     let path_text = format!("压缩包：{}", path.display());
     let time_txt = format!("用时：{}", format_elapsed_short(elapsed_secs));
+    ui.set_test_error_title("错误详情".into());
     match result {
         Ok(s) => {
             let total_files = last_p.files_total.max(s.files_checked);
@@ -3835,7 +3950,11 @@ fn handle_test_result(
                 format!("速度：{}", format_speed_text(s.bytes_checked, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
+            ui.set_test_eta_text("剩余：0 秒".into());
+            ui.set_test_ratio_text(test_ratio_text(packed_bytes, total_bytes).into());
+            ui.set_test_errors_text("错误数：0".into());
             ui.set_test_error("".into());
+            ui.set_test_dialog_height(332.0);
             ui.set_test_progress(1.0);
             // 本机列表里测试的临时密码用完就清掉，避免带到下一个压缩包
             if *state.local_mode.lock().unwrap() {
@@ -3902,7 +4021,11 @@ fn handle_test_result(
                 format!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
+            ui.set_test_eta_text("剩余：—".into());
+            ui.set_test_ratio_text(test_ratio_text(packed_bytes, last_p.bytes_total).into());
+            ui.set_test_errors_text("错误数：0".into());
             ui.set_test_error("".into());
+            ui.set_test_dialog_height(332.0);
             ui.set_test_progress(test_progress_fraction(&last_p));
         }
         Err(other) => {
@@ -3919,10 +4042,329 @@ fn handle_test_result(
                 format!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
+            ui.set_test_eta_text("剩余：—".into());
+            ui.set_test_ratio_text(test_ratio_text(packed_bytes, last_p.bytes_total).into());
+            ui.set_test_errors_text("错误数：1".into());
             ui.set_test_error(other.to_string().into());
+            ui.set_test_dialog_height(390.0);
             ui.set_test_progress(test_progress_fraction(&last_p));
         }
     }
+}
+
+/// 批量测试多个本机压缩包：顺序执行，不逐包弹密码框，只尝试密码库里已有的密码。
+fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
+    if ui.get_busy() {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for p in archives {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return;
+    }
+    if paths.len() == 1 {
+        start_test_archive(ui, state, paths.remove(0));
+        return;
+    }
+    let total = paths.len();
+    ui.set_busy(true);
+    ui.set_progress(0.0);
+    ui.set_status_text(format!("正在批量测试 {total} 个压缩包…").into());
+    ui.set_test_visible(true);
+    ui.set_test_busy(true);
+    ui.set_test_dialog_height(332.0);
+    ui.set_test_title("正在批量测试压缩包".into());
+    ui.set_test_status(format!("准备测试 {total} 个压缩包…").into());
+    ui.set_test_detail("当前压缩包：准备中…".into());
+    ui.set_test_files_text("已检查：准备中…".into());
+    ui.set_test_bytes_text("已处理：—".into());
+    ui.set_test_speed_text("速度：—".into());
+    ui.set_test_time_text("用时：0.0 秒".into());
+    ui.set_test_eta_text("剩余：—".into());
+    ui.set_test_ratio_text("压缩率：—".into());
+    ui.set_test_errors_text("错误数：0".into());
+    ui.set_test_error("".into());
+    ui.set_test_error_title("错误详情".into());
+    ui.set_test_progress(0.0);
+
+    let weak = ui.as_weak();
+    let state2 = state.clone();
+    let cancel = state_cancel(state);
+    cancel.store(false, Ordering::Relaxed);
+    let candidates = vault_candidates(state);
+    let encoding = *state.name_encoding.lock().unwrap();
+    println!(
+        "{}",
+        redact::log_line(&format!("开始批量测试压缩包（{total} 个）"), None)
+    );
+
+    std::thread::spawn(move || {
+        let batch_started = Instant::now();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut skipped_password = 0usize;
+        let mut skipped_other = 0usize;
+        let mut failed_lines: Vec<String> = Vec::new();
+        let mut skipped_lines: Vec<String> = Vec::new();
+        let mut processed_bytes = 0u64;
+        let mut processed_files = 0usize;
+        let mut packed_passed = 0u64;
+        let mut cancelled = false;
+
+        for (i, archive) in paths.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let name = archive
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| archive.display().to_string());
+            let packed_size = archive_on_disk_size(archive);
+            let archive_started = Instant::now();
+            let mut last_p = formats::Progress {
+                files_done: 0,
+                files_total: 0,
+                current_name: String::new(),
+                bytes_done: 0,
+                bytes_total: 0,
+            };
+            // 通知界面切换到当前压缩包
+            {
+                let title = format!("正在批量测试（{} / {}）", i + 1, total);
+                let status = format!("正在测试「{name}」…");
+                let detail = format!("当前压缩包：{}", archive.display());
+                let time_txt =
+                    format!("用时：{}", format_elapsed_short(batch_started.elapsed().as_secs_f64()));
+                let errors_txt = format!("错误数：{failed}");
+                let overall = i as f32 / total as f32;
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_test_title(title.into());
+                        ui.set_test_status(status.into());
+                        ui.set_test_detail(detail.into());
+                        ui.set_test_files_text("已检查：准备中…".into());
+                        ui.set_test_bytes_text("已处理：—".into());
+                        ui.set_test_speed_text("速度：—".into());
+                        ui.set_test_time_text(time_txt.into());
+                        ui.set_test_eta_text("剩余：—".into());
+                        ui.set_test_ratio_text("压缩率：—".into());
+                        ui.set_test_errors_text(errors_txt.into());
+                        ui.set_test_progress(overall);
+                    }
+                });
+            }
+
+            let mut pw_options: Vec<Option<String>> = vec![None];
+            for cand in &candidates {
+                if !cand.is_empty() {
+                    pw_options.push(Some(cand.clone()));
+                }
+            }
+            let mut archive_result: Result<formats::VerifySummary, UnzipError> =
+                Err(UnzipError::PasswordRequired);
+            let mut used_pw: Option<String> = None;
+
+            for pw in &pw_options {
+                if cancel.load(Ordering::Relaxed) {
+                    archive_result = Err(UnzipError::Cancelled);
+                    break;
+                }
+                let mut last_update = Instant::now() - Duration::from_secs(1);
+                let weak_progress = weak.clone();
+                let cancel_cb = cancel.clone();
+                let mut cb = |p: &formats::Progress| -> bool {
+                    last_p = p.clone();
+                    if cancel_cb.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if last_update.elapsed() >= Duration::from_millis(100) {
+                        last_update = Instant::now();
+                        let elapsed = archive_started.elapsed().as_secs_f64();
+                        let total_elapsed = batch_started.elapsed().as_secs_f64();
+                        let frac = test_progress_fraction(p);
+                        let overall = ((i as f32 + frac) / total as f32).clamp(0.0, 1.0);
+                        let detail_txt = if p.current_name.is_empty() {
+                            format!("当前压缩包：{}", archive.display())
+                        } else {
+                            format!("当前文件：{}", p.current_name)
+                        };
+                        let files_txt = test_files_text(p);
+                        let bytes_txt = test_bytes_text(p);
+                        let speed_txt =
+                            format!("速度：{}", format_speed_text(p.bytes_done, elapsed));
+                        let time_txt =
+                            format!("用时：{}", format_elapsed_short(total_elapsed));
+                        let eta_txt = test_eta_text(p, elapsed);
+                        let ratio_txt = test_ratio_text(packed_size, p.bytes_total);
+                        let errors_txt = format!("错误数：{failed}");
+                        let batch_status = format!("正在批量测试：{name}");
+                        let w = weak_progress.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = w.upgrade() {
+                                ui.set_progress(overall);
+                                ui.set_status_text(batch_status.into());
+                                ui.set_test_progress(overall);
+                                ui.set_test_detail(detail_txt.into());
+                                ui.set_test_files_text(files_txt.into());
+                                ui.set_test_bytes_text(bytes_txt.into());
+                                ui.set_test_speed_text(speed_txt.into());
+                                ui.set_test_time_text(time_txt.into());
+                                ui.set_test_eta_text(eta_txt.into());
+                                ui.set_test_ratio_text(ratio_txt.into());
+                                ui.set_test_errors_text(errors_txt.into());
+                            }
+                        });
+                    }
+                    true
+                };
+                match formats::verify(archive, pw.as_deref(), encoding, Some(&mut cb)) {
+                    Ok(s) => {
+                        archive_result = Ok(s);
+                        used_pw = pw.clone();
+                        break;
+                    }
+                    Err(e @ UnzipError::PasswordRequired)
+                    | Err(e @ UnzipError::WrongPassword) => {
+                        archive_result = Err(e);
+                    }
+                    Err(e) => {
+                        archive_result = Err(e);
+                        break;
+                    }
+                }
+            }
+            match archive_result {
+                Ok(s) => {
+                    passed += 1;
+                    processed_bytes = processed_bytes.saturating_add(s.bytes_checked);
+                    processed_files += s.files_checked;
+                    packed_passed = packed_passed.saturating_add(packed_size);
+                    if let Some(ref pw) = used_pw {
+                        if !pw.is_empty() {
+                            record_used_password(&state2, archive, pw);
+                        }
+                    }
+                }
+                Err(UnzipError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(UnzipError::PasswordRequired | UnzipError::WrongPassword) => {
+                    skipped_password += 1;
+                    skipped_lines.push(format!("{name}（需要密码）"));
+                }
+                Err(UnzipError::RarEncrypted) => {
+                    skipped_other += 1;
+                    skipped_lines.push(format!("{name}（加密 RAR，暂不支持测试）"));
+                }
+                Err(e) => {
+                    failed += 1;
+                    failed_lines.push(format!("{name}：{e}"));
+                }
+            }
+        }
+
+        let elapsed = batch_started.elapsed().as_secs_f64();
+        let skipped = skipped_password + skipped_other;
+        let completed = passed + failed + skipped;
+        if *state2.local_mode.lock().unwrap() {
+            *state2.password.lock().unwrap() = None;
+        }
+        let title = if cancelled {
+            format!("已取消批量测试（{completed} / {total}）")
+        } else if failed > 0 {
+            "批量测试未通过".to_string()
+        } else if skipped > 0 {
+            "批量测试完成".to_string()
+        } else {
+            "批量测试通过".to_string()
+        };
+        let status = if cancelled {
+            format!(
+                "已取消：已完成 {completed} / {total} 个（通过 {passed}，未通过 {failed}，跳过 {skipped}）"
+            )
+        } else {
+            format!("共 {total} 个压缩包：通过 {passed}，未通过 {failed}，跳过 {skipped}")
+        };
+        let detail = if cancelled {
+            format!("已停止，还有 {} 个压缩包未测试", total.saturating_sub(completed))
+        } else {
+            format!("已测试 {completed} / {total} 个压缩包")
+        };
+        let files_txt = format!("通过：{passed} / {total} 个压缩包");
+        let bytes_txt = format!(
+            "已处理：{}（{processed_files} 个文件）",
+            format_size(processed_bytes)
+        );
+        let speed_txt = format!("速度：{}", format_speed_text(processed_bytes, elapsed));
+        let time_txt = format!("用时：{}", format_elapsed_short(elapsed));
+        let eta_txt = if cancelled || failed > 0 || skipped > 0 {
+            "剩余：—".to_string()
+        } else {
+            "剩余：0 秒".to_string()
+        };
+        let ratio_txt = test_ratio_text(packed_passed, processed_bytes);
+        let errors_txt = format!("错误数：{failed}");
+        let detail_error = batch_error_details(&failed_lines, &skipped_lines);
+        let error_title = if skipped > 0 && failed > 0 {
+            "未通过 / 跳过详情"
+        } else if skipped > 0 {
+            "跳过详情"
+        } else {
+            "错误详情"
+        };
+        let progress = if cancelled {
+            (completed as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let status_bar = if cancelled {
+            "已取消批量测试".to_string()
+        } else if failed > 0 {
+            format!(
+                "批量测试未通过：通过 {passed} 个，未通过 {failed} 个，跳过 {skipped} 个"
+            )
+        } else if skipped > 0 {
+            format!("批量测试完成：通过 {passed} 个，跳过 {skipped} 个")
+        } else {
+            format!("批量测试通过：{passed} 个压缩包均完整")
+        };
+        println!(
+            "{}",
+            redact::log_line(
+                &format!("批量测试结束：通过 {passed}，未通过 {failed}，跳过 {skipped}"),
+                None
+            )
+        );
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_busy(false);
+            ui.set_progress(progress);
+            ui.set_status_text(status_bar.into());
+            ui.set_test_visible(true);
+            ui.set_test_busy(false);
+            ui.set_test_title(title.into());
+            ui.set_test_status(status.into());
+            ui.set_test_detail(detail.into());
+            ui.set_test_files_text(files_txt.into());
+            ui.set_test_bytes_text(bytes_txt.into());
+            ui.set_test_speed_text(speed_txt.into());
+            ui.set_test_time_text(time_txt.into());
+            ui.set_test_eta_text(eta_txt.into());
+            ui.set_test_ratio_text(ratio_txt.into());
+            ui.set_test_errors_text(errors_txt.into());
+            ui.set_test_error_title(error_title.into());
+            ui.set_test_dialog_height(test_dialog_height(&detail_error, true));
+            ui.set_test_error(detail_error.into());
+            ui.set_test_progress(progress);
+        });
+    });
 }
 
 fn handle_extract_result(
@@ -5136,6 +5578,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 items.push(ctx_sep());
                 if local_archives_selected >= 2 {
                     items.push(ctx_row("批量解压所选…", "batch-extract", true));
+                    items.push(ctx_row("批量测试所选", "batch-test", true));
                 }
                 if !local {
                     items.push(ctx_row(
@@ -5230,6 +5673,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 "extract-here" => ui.invoke_extract_here_requested(),
                 "batch-extract" => choose_and_batch_extract(&ui, &state),
+                "batch-test" => {
+                    let archives = local_selected_archives(&state);
+                    start_test_batch(&ui, &state, archives);
+                }
                 "extract-selected" => {
                     let sub = ui.get_extract_subfolder();
                     choose_and_extract_selected(&ui, &state, sub);
@@ -5423,6 +5870,17 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_test_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if *state.local_mode.lock().unwrap() {
+                let archives = local_selected_archives(&state);
+                if archives.len() >= 2 {
+                    start_test_batch(&ui, &state, archives);
+                    return;
+                }
+                if archives.len() == 1 && current_archive(&state).is_none() {
+                    start_test_archive(&ui, &state, archives[0].clone());
+                    return;
+                }
+            }
             let Some(path) = current_archive(&state) else {
                 return;
             };
@@ -5621,7 +6079,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。本机列表里的文件或文件夹可按 Delete（或右键「删除到回收站」）移到回收站。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
                  13. 今日压缩包：工具栏点「今日压缩包」可查看今天新进入电脑的压缩包（桌面、下载、文档及下一层子文件夹），支持打开、所在位置和刷新。\n\
-                 14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消。",
+                 14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消；结果会显示剩余时间、压缩率和错误数。本机多选 2 个及以上压缩包时，可右键「批量测试所选」或直接点工具栏「测试压缩包」一次检查多个。",
             );
             ui.set_info_tall(true);
         });
@@ -6027,6 +6485,44 @@ mod tests {
             e.index = i;
         }
         list
+    }
+
+    #[test]
+    fn test_helpers_report_progress_metrics() {
+        let p = formats::Progress {
+            files_done: 1,
+            files_total: 2,
+            current_name: "a.bin".into(),
+            bytes_done: 50 * 1024 * 1024,
+            bytes_total: 100 * 1024 * 1024,
+        };
+        assert_eq!(test_ratio_text(25 * 1024 * 1024, 100 * 1024 * 1024), "压缩率：25.0%");
+        assert_eq!(test_ratio_text(0, 100), "压缩率：—");
+        assert_eq!(test_eta_text(&p, 0.1), "剩余：—");
+        assert!(test_eta_text(&p, 1.0).starts_with("剩余：约 "));
+        let done = formats::Progress {
+            files_done: 2,
+            files_total: 2,
+            current_name: String::new(),
+            bytes_done: 10,
+            bytes_total: 10,
+        };
+        assert_eq!(test_eta_text(&done, 1.0), "剩余：0 秒");
+    }
+
+    #[test]
+    fn batch_error_details_limits_lines() {
+        let failed: Vec<String> = (0..7).map(|i| format!("bad{i}.zip：CRC 校验失败")).collect();
+        let skipped = vec!["locked.7z（需要密码）".to_string()];
+        let text = batch_error_details(&failed, &skipped);
+        assert!(text.contains("未通过（7 个）"));
+        assert!(text.contains("还有 2 个未通过"));
+        assert!(text.contains("跳过（1 个）"));
+        assert!(text.contains("locked.7z"));
+        assert_eq!(test_dialog_height("", true), 332.0);
+        assert_eq!(test_dialog_height("坏了", false), 390.0);
+        assert!(test_dialog_height(&text, true) <= 520.0);
+        assert!(test_dialog_height("未通过（1 个）：\n· bad.zip", true) < 420.0);
     }
 
     #[test]

@@ -467,7 +467,12 @@ export component AppWindow inherits Window {
     in property <string> test-bytes-text;
     in property <string> test-speed-text;
     in property <string> test-time-text;
+    in property <string> test-eta-text;
+    in property <string> test-ratio-text;
+    in property <string> test-errors-text;
     in property <string> test-error;
+    in property <string> test-error-title;
+    in property <length> test-dialog-height: 332px;
     in property <float> test-progress;
     callback test-dismiss-requested();
     // 删除到回收站确认弹窗
@@ -1560,7 +1565,7 @@ export component AppWindow inherits Window {
 
         if root.info-visible : Rectangle {
             width: 420px;
-            height: root.info-tall ? 710px : 230px;
+            height: root.info-tall ? 780px : 230px;
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -1600,7 +1605,7 @@ export component AppWindow inherits Window {
 
         if root.test-visible : Rectangle {
             width: 500px;
-            height: root.test-error != "" ? 360px : 300px;
+            height: root.test-dialog-height;
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -1639,8 +1644,8 @@ export component AppWindow inherits Window {
                     border-width: 1px;
                     border-color: #e4e4e4;
                     VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
+                        padding: 10px;
+                        spacing: 6px;
                         HorizontalLayout {
                             spacing: 14px;
                             Text { text: root.test-files-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
@@ -1650,6 +1655,12 @@ export component AppWindow inherits Window {
                             spacing: 14px;
                             Text { text: root.test-speed-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
                             Text { text: root.test-time-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                        }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Text { text: root.test-eta-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: root.test-ratio-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: root.test-errors-text; font-size: 12px; color: #333333; horizontal-stretch: 1; overflow: elide; }
                         }
                     }
                 }
@@ -1662,7 +1673,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         padding: 10px;
                         spacing: 4px;
-                        Text { text: "错误详情"; font-size: 12px; font-weight: 600; color: #b71c1c; }
+                        Text { text: root.test-error-title; font-size: 12px; font-weight: 600; color: #b71c1c; }
                         Text {
                             text: root.test-error;
                             font-size: 12px;
