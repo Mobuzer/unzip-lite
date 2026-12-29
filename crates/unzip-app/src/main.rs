@@ -556,6 +556,8 @@ struct AppState {
     forward_stack: Arc<Mutex<Vec<Location>>>,
     /// 从历史恢复压缩包位置时，等压缩包加载完要进入的内部文件夹。
     pending_archive_dir: Arc<Mutex<Option<String>>>,
+    /// 右键菜单当前针对的目标：(路径, 是否文件夹, 是否来自左侧目录树)。
+    ctx_target: Arc<Mutex<Option<(String, bool, bool)>>>,
 }
 
 impl AppState {
@@ -576,6 +578,7 @@ impl AppState {
             back_stack: Arc::new(Mutex::new(Vec::new())),
             forward_stack: Arc::new(Mutex::new(Vec::new())),
             pending_archive_dir: Arc::new(Mutex::new(None)),
+            ctx_target: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1526,6 +1529,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let local = *state.local_mode.lock().unwrap();
             let mut items: Vec<CtxItem> = Vec::new();
             if raw.is_empty() {
+                *state.ctx_target.lock().unwrap() = None;
                 items.push(ctx_row("刷新", "refresh", true));
                 let can_up = if local {
                     state.local_dir.lock().unwrap().is_some()
@@ -1540,6 +1544,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 items.push(ctx_sep());
                 items.push(ctx_row("信息", "info", true));
             } else {
+                *state.ctx_target.lock().unwrap() = Some((raw.clone(), is_dir, false));
                 let p = PathBuf::from(&raw);
                 let archive_here = local && p.is_file() && is_archive_file(&p);
                 let can_extract = current_archive(&state).is_some();
@@ -1565,18 +1570,54 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_ctx_open(true);
         });
     }
+    // 左侧目录树右键菜单：本机文件夹给“打开/打开位置/复制路径/刷新”，压缩包内文件夹给“打开/解压/刷新”
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_ctx_tree_menu_requested(move |path, x, y| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = path.to_string();
+            let local = *state.local_mode.lock().unwrap();
+            *state.ctx_target.lock().unwrap() = Some((raw.clone(), true, true));
+            let mut items: Vec<CtxItem> = Vec::new();
+            items.push(ctx_row("打开", "open", true));
+            if !local {
+                items.push(ctx_sep());
+                items.push(ctx_row("解压到这里", "extract-here", true));
+                items.push(ctx_row("全部解压…", "extract-all", true));
+            }
+            items.push(ctx_sep());
+            if local {
+                items.push(ctx_row("打开位置", "open-location", true));
+                items.push(ctx_row("复制路径", "copy-path", true));
+            }
+            items.push(ctx_row("刷新", "refresh", true));
+            let n = items.len() as f32;
+            ui.set_ctx_items(ModelRc::new(VecModel::from(items)));
+            let h = 8.0 + n * 26.0;
+            let ws = ui.window().size();
+            let nx = x.max(0.0).min((ws.width as f32 - 196.0).max(0.0));
+            let ny = y.max(0.0).min((ws.height as f32 - h).max(0.0));
+            ui.set_ctx_x(nx);
+            ui.set_ctx_y(ny);
+            ui.set_ctx_open(true);
+        });
+    }
     // 右键菜单动作：复用现有工具栏/菜单回调
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_ctx_action(move |action| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let tgt = state.ctx_target.lock().unwrap().clone();
             match action.as_str() {
                 "open" => {
-                    let rows = visible_rows(&state);
-                    let cur = state.selected.lock().unwrap().clone();
-                    if let Some(row) = cur.and_then(|s| rows.into_iter().find(|r| r.path == s)) {
-                        open_entry(&ui, &state, row.path.as_str(), row.is_dir);
+                    if let Some((p, is_dir, is_tree)) = tgt {
+                        if is_tree {
+                            open_entry(&ui, &state, &p, true);
+                        } else {
+                            open_entry(&ui, &state, &p, is_dir);
+                        }
                     }
                 }
                 "extract-here" => ui.invoke_extract_here_requested(),
@@ -1584,8 +1625,24 @@ fn main() -> Result<(), slint::PlatformError> {
                     let sub = ui.get_extract_subfolder();
                     ui.invoke_extract_requested(sub);
                 }
-                "copy-path" => ui.invoke_copy_path_requested(),
-                "open-location" => ui.invoke_open_location_requested(),
+                "copy-path" => {
+                    if let Some((p, _, true)) = tgt {
+                        if copy_to_clipboard(&p) {
+                            ui.set_status_text(format!("已复制路径：{p}").into());
+                        } else {
+                            ui.set_status_text("复制路径失败".into());
+                        }
+                    } else {
+                        ui.invoke_copy_path_requested();
+                    }
+                }
+                "open-location" => {
+                    if let Some((p, _, true)) = tgt {
+                        let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                    } else {
+                        ui.invoke_open_location_requested();
+                    }
+                }
                 "info" => ui.invoke_info_requested(),
                 "refresh" => ui.invoke_refresh_requested(),
                 "go-up" => ui.invoke_go_up(),

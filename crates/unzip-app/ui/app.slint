@@ -180,6 +180,7 @@ export component AppWindow inherits Window {
     in-out property <length> ctx-x: 0px;
     in-out property <length> ctx-y: 0px;
     callback ctx-menu-requested(string, bool, length, length);
+    callback ctx-tree-menu-requested(string, length, length);
     callback ctx-action(string);
 
     callback open-requested();
@@ -303,14 +304,6 @@ export component AppWindow inherits Window {
                         fill: #ffd23f;
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 1px;
-                        height: 28px;
-                        background: #cfcfcf;
-                    }
-                }
                 ToolButton {
                     label: "全部解压";
                     active: root.can-extract && !root.busy;
@@ -386,159 +379,7 @@ export component AppWindow inherits Window {
                         stroke-line-cap: round;
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 1px;
-                        height: 28px;
-                        background: #cfcfcf;
-                    }
                 }
-                ToolButton {
-                    label: "上一级";
-                    active: root.can-go-up && !root.busy;
-                    clicked => { root.go-up(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M16 27 V6 M8 14 L16 6 L24 14";
-                        stroke: #2563eb;
-                        stroke-width: 3.6px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 1px;
-                        height: 28px;
-                        background: #cfcfcf;
-                    }
-                }
-                ToolButton {
-                    label: "刷新";
-                    active: !root.busy;
-                    clicked => { root.refresh-requested(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M25 16 A9 9 0 1 1 20 7.6";
-                        stroke: #2563eb;
-                        stroke-width: 3.2px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M15 3 L23 7.5 L15 12 Z";
-                        fill: #2563eb;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 1px;
-                        height: 28px;
-                        background: #cfcfcf;
-                    }
-                }
-                ToolButton {
-                    label: "打开位置";
-                    active: !root.busy;
-                    clicked => { root.open-location-requested(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M3 8 H12 L15 11 H29 V26 H3 Z";
-                        fill: #e0a100;
-                    }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M3 14 H29 V26 H3 Z";
-                        fill: #ffd23f;
-                    }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M13 21 H24 M20 17 L24 21 L20 25";
-                        stroke: #1d4ed8;
-                        stroke-width: 3px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
-                }
-                ToolButton {
-                    label: "复制路径";
-                    active: !root.busy;
-                    clicked => { root.copy-path-requested(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M10 10 H26 V26 H10 Z";
-                        fill: white;
-                        stroke: #2563eb;
-                        stroke-width: 2.8px;
-                        stroke-line-join: round;
-                    }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M6 21 V6 H21";
-                        stroke: #2563eb;
-                        stroke-width: 2.8px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
-                }
-                ToolButton {
-                    label: "信息";
-                    active: !root.busy;
-                    clicked => { root.info-requested(); }
-                    Path {
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 32;
-                        viewbox-height: 32;
-                        commands: "M16 3 A13 13 0 1 0 16 29 A13 13 0 1 0 16 3 Z";
-                        fill: #2563eb;
-                    }
-                    Rectangle {
-                        x: 10.4px;
-                        y: 6px;
-                        width: 3px;
-                        height: 3px;
-                        border-radius: 1.5px;
-                        background: white;
-                    }
-                    Rectangle {
-                        x: 10.4px;
-                        y: 10.5px;
-                        width: 3px;
-                        height: 7.5px;
-                        border-radius: 1.5px;
-                        background: white;
-                    }
-                }
-            }
         }
         Rectangle { height: 1px; background: #cfcfcf; }
 
@@ -713,13 +554,19 @@ export component AppWindow inherits Window {
                                 mouse-cursor: pointer;
                                 clicked => { keys.focus(); root.toggle-tree(tr.path); }
                             }
-                            TouchArea {
+                            tree-ta := TouchArea {
                                 x: 24px;
                                 y: 0;
                                 width: parent.width - 24px;
                                 height: parent.height;
                                 mouse-cursor: pointer;
-                                clicked => { keys.focus(); root.enter-folder(tr.path); }
+                                clicked => { keys.focus(); root.ctx-open = false; root.enter-folder(tr.path); }
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                        keys.focus();
+                                        root.ctx-tree-menu-requested(tr.path, tree-ta.absolute-position.x + tree-ta.mouse-x, tree-ta.absolute-position.y + tree-ta.mouse-y);
+                                    }
+                                }
                             }
                         }
                     }
@@ -878,7 +725,7 @@ export component AppWindow inherits Window {
         x: 6px;
         y: 26px;
         width: 170px;
-        height: 90px;
+        height: 116px;
         background: white;
         border-radius: 2px;
         border-width: 1px;
@@ -895,6 +742,10 @@ export component AppWindow inherits Window {
                 clicked => { root.menu-open = ""; root.open-requested(); }
             }
             MenuItem {
+                label: "全部解压…";
+                clicked => { root.menu-open = ""; root.extract-requested(root.extract-subfolder); }
+            }
+            MenuItem {
                 label: "解压到这里";
                 clicked => { root.menu-open = ""; root.extract-here-requested(); }
             }
@@ -909,7 +760,7 @@ export component AppWindow inherits Window {
         x: 62px;
         y: 26px;
         width: 170px;
-        height: 60px;
+        height: 170px;
         background: white;
         border-radius: 2px;
         border-width: 1px;
@@ -922,11 +773,25 @@ export component AppWindow inherits Window {
             padding: 3px;
             spacing: 1px;
             MenuItem {
+                label: "返回上一级";
+                clicked => { root.menu-open = ""; root.go-up(); }
+            }
+            MenuItem {
                 label: "刷新";
                 clicked => { root.menu-open = ""; root.refresh-requested(); }
             }
+            Rectangle { height: 1px; background: #e5e7eb; }
             MenuItem {
-                label: "压缩包信息";
+                label: "打开位置";
+                clicked => { root.menu-open = ""; root.open-location-requested(); }
+            }
+            MenuItem {
+                label: "复制路径";
+                clicked => { root.menu-open = ""; root.copy-path-requested(); }
+            }
+            Rectangle { height: 1px; background: #e5e7eb; }
+            MenuItem {
+                label: "压缩包信息 / 所选信息";
                 clicked => { root.menu-open = ""; root.info-requested(); }
             }
         }
