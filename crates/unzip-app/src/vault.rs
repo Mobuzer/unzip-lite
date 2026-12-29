@@ -217,7 +217,14 @@ pub fn save(entries: &[VaultEntry]) -> Result<(), String> {
     }
     let plain = encode(entries);
     let cipher = protect(&plain)?;
-    std::fs::write(&path, cipher).map_err(|e| format!("无法写入密码库：{e}"))
+    // 先写同目录临时文件再改名，避免写入中途出错时把密码库文件截断成损坏文件。
+    let tmp = path.with_extension("dat.tmp");
+    std::fs::write(&tmp, &cipher).map_err(|e| format!("无法写入密码库：{e}"))?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&path, cipher).map_err(|e| format!("无法写入密码库：{e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

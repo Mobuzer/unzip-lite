@@ -267,3 +267,83 @@ fn cancel_rolls_back_new_files_and_dirs_but_keeps_existing() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn make_two_file_zip(path: &std::path::Path) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("a.txt", opts).unwrap();
+    zip.write_all(b"new-a").unwrap();
+    zip.start_file("b.txt", opts).unwrap();
+    zip.write_all(b"new-b").unwrap();
+    zip.finish().unwrap();
+}
+
+#[test]
+fn cancel_restores_overwritten_files_and_leaves_no_temp_files() {
+    let dir = temp_dir("cancel_overwrite_existing");
+    let zip_path = dir.join("two.zip");
+    make_two_file_zip(&zip_path);
+
+    let dest = dir.join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("a.txt"), b"old-a").unwrap();
+    std::fs::write(dest.join("b.txt"), b"old-b").unwrap();
+
+    let mut opts = ExtractOptions::new(&dest);
+    opts.overwrite = OverwritePolicy::Overwrite;
+    // a.txt 已覆盖写完、b.txt 还没开始时取消：a.txt 必须恢复成原内容
+    let result = extract(
+        &zip_path,
+        &opts,
+        Some(&mut |p| !(p.files_done == 1 && p.current_name == "a.txt")),
+    );
+    assert!(matches!(result, Err(UnzipError::Cancelled)), "应取消：{result:?}");
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old-a");
+    assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"old-b");
+
+    let mut names: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            std::ffi::OsString::from("a.txt"),
+            std::ffi::OsString::from("b.txt")
+        ],
+        "回滚后不应残留临时文件或备份文件"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn successful_overwrite_replaces_files_and_cleans_backups() {
+    let dir = temp_dir("success_overwrite_existing");
+    let zip_path = dir.join("two.zip");
+    make_two_file_zip(&zip_path);
+
+    let dest = dir.join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("a.txt"), b"old-a").unwrap();
+    std::fs::write(dest.join("b.txt"), b"old-b").unwrap();
+
+    let mut opts = ExtractOptions::new(&dest);
+    opts.overwrite = OverwritePolicy::Overwrite;
+    let summary = extract(&zip_path, &opts, None).unwrap();
+    assert_eq!(summary.files_written, 2);
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new-a");
+    assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"new-b");
+
+    let names: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "成功后应删除备份和临时文件，实际：{names:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

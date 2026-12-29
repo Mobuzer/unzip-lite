@@ -45,13 +45,18 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
     let archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
     let mut out = Vec::with_capacity(archive.entries().len());
     for (i, e) in archive.entries().iter().enumerate() {
-        let mut note = None;
+        let mut notes: Vec<&str> = Vec::new();
         if e.is_link() {
-            note = Some("链接条目（首版不创建链接）".to_string());
+            notes.push("链接条目（解压时跳过）");
         }
         if e.solid {
-            note = Some("固实压缩".to_string());
+            notes.push("固实压缩");
         }
+        let note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(" · "))
+        };
         out.push(EntryInfo {
             index: i,
             name: e.name.replace('\\', "/"),
@@ -79,7 +84,7 @@ impl Write for ProgressWriter<'_> {
         self.p.bytes_done += buf.len() as u64;
         if !(self.progress)(self.p) {
             self.cancelled = true;
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "cancelled"));
+            return Err(std::io::Error::other("cancelled"));
         }
         Ok(buf.len())
     }
@@ -110,13 +115,13 @@ pub fn extract(
         .entries()
         .iter()
         .enumerate()
-        .filter(|(i, e)| e.is_file() && opts.selected.map_or(true, |sel| sel.contains(i)))
+        .filter(|(i, e)| e.is_file() && opts.selected.is_none_or(|sel| sel.contains(i)))
         .count();
     let bytes_total: u64 = archive
         .entries()
         .iter()
         .enumerate()
-        .filter(|(i, e)| e.is_file() && opts.selected.map_or(true, |sel| sel.contains(i)))
+        .filter(|(i, e)| e.is_file() && opts.selected.is_none_or(|sel| sel.contains(i)))
         .map(|(_, e)| e.size)
         .sum();
 
@@ -164,7 +169,6 @@ pub fn extract(
         };
         let res = archive.extract(i, &mut writer);
         let cancelled = writer.cancelled;
-        drop(writer);
         if cancelled {
             drop(out);
             return Err(UnzipError::Cancelled);

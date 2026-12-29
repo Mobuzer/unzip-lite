@@ -5,7 +5,7 @@ slint::include_modules!();
 use std::collections::{hash_map::DefaultHasher, BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -352,7 +352,7 @@ fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
             selected: false,
         });
     }
-    files.sort_by(|a, b| normalize_entry_name(&a.name).cmp(&normalize_entry_name(&b.name)));
+    files.sort_by_cached_key(|e| normalize_entry_name(&e.name));
     for e in files {
         let n = normalize_entry_name(&e.name);
         let display = n.strip_prefix(&prefix).unwrap_or(&n).to_string();
@@ -524,8 +524,8 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             files.push((name, path));
         }
     }
-    dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    dirs.sort_by_cached_key(|a| a.0.to_lowercase());
+    files.sort_by_cached_key(|a| a.0.to_lowercase());
     let mut out: Vec<EntryRow> = Vec::new();
     for (name, path) in dirs {
         out.push(EntryRow {
@@ -590,7 +590,7 @@ fn walk_local_tree(
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .filter(|(name, path)| !is_hidden_entry(path, name))
         .collect();
-    subs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    subs.sort_by_cached_key(|a| a.0.to_lowercase());
     for (name, path) in subs {
         let has = dir_has_subdir(&path);
         let is_exp = expanded.contains(&path);
@@ -806,6 +806,8 @@ struct AppState {
     last_open_dir: Arc<Mutex<Option<PathBuf>>>,
     /// 上次关闭时的窗口位置和大小，下次启动恢复。
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+    /// 打开压缩包的序号：连续快速打开多个压缩包时，忽略先前那个迟到的读取结果。
+    open_seq: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -905,7 +907,16 @@ fn save_settings_file(state: &AppState) {
             g.x, g.y, g.w, g.h
         ));
     }
-    let _ = std::fs::write(path, text);
+    // 先写同目录临时文件再改名，避免写入过程中崩溃/断电时把设置文件截断成空文件。
+    let tmp = path.with_extension("ini.tmp");
+    if std::fs::write(&tmp, &text).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&path, text);
+        }
+    } else {
+        let _ = std::fs::write(&path, text);
+    }
 }
 
 impl AppState {
@@ -948,6 +959,7 @@ impl AppState {
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
+            open_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1389,7 +1401,7 @@ fn set_window_ime(ui: &AppWindow, enabled: bool) {
     extern "system" {
         fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, flags: u32) -> i32;
     }
-    if let Some(hwnd) = win_drop::hwnd_of(&ui.window()) {
+    if let Some(hwnd) = win_drop::hwnd_of(ui.window()) {
         // IACE_CHILDREN=1：只保留子窗口的输入法，主窗口停用输入法（密码框直接收键）
         // IACE_DEFAULT=0x10：恢复默认输入法关联
         let flags = if enabled { 0x0010 } else { 0x0001 };
@@ -1467,6 +1479,8 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
 
 /// 打开一个压缩包：后台线程读列表，完成后回主线程刷新界面；需要密码时弹窗并重试。
 fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
+    // 每次打开分配一个递增序号；后台读取完成时如果已有更新的打开请求，就丢弃旧结果。
+    let seq = state.open_seq.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let parent = parent.to_path_buf();
@@ -1499,7 +1513,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_breadcrumb("正在读取…".into());
     ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
     ui.set_empty_text("正在读取压缩包…".into());
-    clear_selected(&state);
+    clear_selected(state);
     ui.set_selected_path("".into());
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
@@ -1572,6 +1586,9 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if state2.open_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
             ui.set_busy(false);
             match result {
                 Ok(entries) => {
@@ -1617,21 +1634,30 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     });
 }
 
-fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipError) {
-    ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
-    ui.set_can_extract(false);
-    ui.set_breadcrumb("未打开压缩包".into());
-    ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
-    ui.set_can_go_up(false);
+/// 打开压缩包失败或取消输入密码时，回到本机浏览界面，避免停在没有压缩包、
+/// 也没有目录列表的空白页。保留密码/编码/自动解压目标，便于密码重试或右键自动解压。
+fn restore_local_after_open_failure(ui: &AppWindow, state: &AppState) {
+    *state.local_mode.lock().unwrap() = true;
+    state.entries_all.lock().unwrap().clear();
+    *state.current_dir.lock().unwrap() = String::new();
+    *state.search.lock().unwrap() = String::new();
+    clear_selected(state);
+    ui.set_search_text("".into());
+    ui.set_has_archive(false);
+    ui.set_archive_name("".into());
+    ui.set_archive_meta("".into());
     ui.set_zip_encoding_visible(false);
+    refresh_local_view(ui, state);
+}
+
+fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipError) {
+    restore_local_after_open_failure(ui, state);
     match e {
         UnzipError::PasswordRequired => {
-            ui.set_has_archive(false);
             ui.set_status_text("这个压缩包需要密码".into());
             show_password_dialog(ui, state, Pending::Open { path }, "这个压缩包需要密码", "");
         }
         UnzipError::WrongPassword => {
-            ui.set_has_archive(false);
             ui.set_status_text("密码不对，请重新输入".into());
             show_password_dialog(
                 ui,
@@ -1642,12 +1668,18 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
             );
         }
         UnzipError::RarEncrypted => {
-            ui.set_has_archive(false);
+            *state.archive.lock().unwrap() = None;
+            *state.password.lock().unwrap() = None;
+            *state.name_encoding.lock().unwrap() = None;
+            *state.auto_dest.lock().unwrap() = None;
             ui.set_status_text("无法打开：这个 RAR 有密码".into());
             show_unrar_needed(ui, "无法打开加密的 RAR");
         }
         other => {
-            ui.set_has_archive(false);
+            *state.archive.lock().unwrap() = None;
+            *state.password.lock().unwrap() = None;
+            *state.name_encoding.lock().unwrap() = None;
+            *state.auto_dest.lock().unwrap() = None;
             ui.set_status_text(format!("打开失败：{other}").into());
             show_info(ui, "打开失败", &format!("{other}"));
         }
@@ -1656,6 +1688,7 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
 
 /// 把选中的压缩包条目解到临时目录，供拖出/复制到资源管理器使用。
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn extract_archive_entries_for_shell(
     ui: &AppWindow,
     state: &AppState,
@@ -2271,7 +2304,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             *state.local_dir.lock().unwrap() = Some(p.clone());
             expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
             *state.search.lock().unwrap() = String::new();
-            clear_selected(&state);
+            clear_selected(state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         } else if !is_dir && is_archive_file(&p) {
@@ -2311,7 +2344,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     record_location(state);
     *state.current_dir.lock().unwrap() = raw.to_string();
     *state.search.lock().unwrap() = String::new();
-    clear_selected(&state);
+    clear_selected(state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
 }
@@ -2466,7 +2499,7 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
             let parent = d.parent().map(|p| p.to_path_buf());
             *state.local_dir.lock().unwrap() = parent;
             *state.search.lock().unwrap() = String::new();
-            clear_selected(&state);
+            clear_selected(state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         }
@@ -2483,7 +2516,7 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
     };
     *state.current_dir.lock().unwrap() = parent;
     *state.search.lock().unwrap() = String::new();
-    clear_selected(&state);
+    clear_selected(state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
 }
@@ -2531,7 +2564,7 @@ fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
             *state.local_dir.lock().unwrap() = dir;
             *state.archive.lock().unwrap() = None;
             *state.search.lock().unwrap() = String::new();
-            clear_selected(&state);
+            clear_selected(state);
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         }
@@ -2541,7 +2574,7 @@ fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
             if same {
                 *state.current_dir.lock().unwrap() = dir;
                 *state.search.lock().unwrap() = String::new();
-                clear_selected(&state);
+                clear_selected(state);
                 ui.set_search_text("".into());
                 refresh_view(ui, state);
             } else {
@@ -3523,7 +3556,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             *state.password.lock().unwrap() = None;
-            *state.pending.lock().unwrap() = None;
+            let pending = state.pending.lock().unwrap().take();
+            if matches!(pending, Some(Pending::Open { .. })) {
+                *state.archive.lock().unwrap() = None;
+                *state.name_encoding.lock().unwrap() = None;
+                *state.auto_dest.lock().unwrap() = None;
+                restore_local_after_open_failure(&ui, &state);
+            }
             ui.set_status_text("已取消输入密码".into());
         });
     }
@@ -4412,7 +4451,7 @@ fn main() -> Result<(), slint::PlatformError> {
         win_drop::set_nav_channel(nav_tx);
         slint::Timer::single_shot(Duration::from_millis(150), move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            match win_drop::hwnd_of(&ui.window()) {
+            match win_drop::hwnd_of(ui.window()) {
                 Some(hwnd) => {
                     win_drop::install(hwnd, install_tx);
                     win_drop::set_window_icon(hwnd);

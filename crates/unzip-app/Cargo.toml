@@ -16,7 +16,6 @@ path = "src/main.rs"
 unzip-core = { path = "../unzip-core" }
 slint = { version = "1.19", features = ["unstable-winit-030"] }
 rfd = "0.18"
-log = "0.4"
 encoding_rs = "0.8"
 
 [build-dependencies]
@@ -44,4 +43,5 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ] }
+# win_drag 的 #[implement(IDropSource)] 宏展开需要直接引用 windows_core，不能删除。
 windows-core = "0.62"

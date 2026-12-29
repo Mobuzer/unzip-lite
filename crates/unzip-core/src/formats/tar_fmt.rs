@@ -59,7 +59,7 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
             is_dir,
             encrypted: false,
             note: if is_link {
-                Some("链接条目（首版不创建链接）".to_string())
+                Some("链接条目（解压时跳过）".to_string())
             } else {
                 None
             },

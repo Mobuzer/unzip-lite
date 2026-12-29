@@ -183,13 +183,6 @@ fn find_file_recursive(dir: &Path, lower_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 记录文件路径的中文文件标签（供错误显示用）。
-fn label(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "压缩包".to_string())
-}
-
 /// 把 `.rar.001/.002...` 连续分卷临时拼成一个完整 RAR，结束后自动删除。
 struct SplitGuard {
     path: PathBuf,
@@ -448,26 +441,15 @@ fn parse_lt(text: &str) -> Vec<EntryInfo> {
     out
 }
 
+/// 与内置引擎共用同一套路径安全规则：拒绝绝对路径、`..`、盘符/数据流、
+/// Windows 保留设备名（含 CONIN$/CONOUT$）以及以点或空格结尾的路径段。
 fn safe_rel_path(name: &str) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for comp in name.replace('\\', "/").split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." || comp.contains(':') {
-            return None;
-        }
-        out.push(comp);
-    }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    unzip_core::safety::sanitize_entry_path(name).ok()
 }
 
 /// 用 UnRAR 解压。`entries` 是当前列表（索引与 `selected` 对应）。
 /// 冲突处理：按条目预先询问界面，再用 UnRAR 的 -o+/-or 分批处理，跳过的条目不解。
+#[allow(clippy::too_many_arguments)]
 pub fn extract_archive(
     exe: &Path,
     archive: &Path,
@@ -484,20 +466,23 @@ pub fn extract_archive(
 
     let wanted: Vec<&EntryInfo> = entries
         .iter()
-        .filter(|e| !e.is_dir && selected.map_or(true, |sel| sel.contains(&e.index)))
+        .filter(|e| !e.is_dir && selected.is_none_or(|sel| sel.contains(&e.index)))
         .collect();
     let files_total = wanted.len();
     let bytes_total: u64 = wanted.iter().map(|e| e.size).sum();
+    // 链接条目在列表里标了“解压时跳过”；只要存在链接条目，就不能让 UnRAR 整包解压，
+    // 必须逐个指定普通文件，避免把链接条目一并创建出来。
+    let has_link_entries = entries
+        .iter()
+        .any(|e| !e.is_dir && e.note.as_deref().is_some_and(|n| n.contains("链接条目")));
 
     let mut go_overwrite: Vec<&EntryInfo> = Vec::new();
     let mut go_rename: Vec<&EntryInfo> = Vec::new();
     let mut skipped = 0usize;
-    let mut skipped_bytes = 0u64;
 
     for e in &wanted {
         let Some(rel) = safe_rel_path(&e.name) else {
             skipped += 1;
-            skipped_bytes += e.size;
             continue;
         };
         let target = dest.join(&rel);
@@ -510,7 +495,6 @@ pub fn extract_archive(
                             formats::ConflictChoice::Overwrite => go_overwrite.push(e),
                             formats::ConflictChoice::Skip => {
                                 skipped += 1;
-                                skipped_bytes += e.size;
                             }
                             formats::ConflictChoice::Rename => go_rename.push(e),
                             formats::ConflictChoice::Cancel => return Err(UnzipError::Cancelled),
@@ -525,7 +509,6 @@ pub fn extract_archive(
             OverwritePolicy::Skip => {
                 if exists {
                     skipped += 1;
-                    skipped_bytes += e.size;
                 } else {
                     go_overwrite.push(e);
                 }
@@ -567,7 +550,8 @@ pub fn extract_archive(
                 return Err(UnzipError::Cancelled);
             }
         }
-        let extract_all = selected.is_none() && skipped == 0 && list.len() == wanted.len();
+        let extract_all =
+            selected.is_none() && skipped == 0 && list.len() == wanted.len() && !has_link_entries;
         let mut args = vec![
             "x".to_string(),
             "-y".to_string(),
@@ -601,11 +585,9 @@ pub fn extract_archive(
         p.bytes_done = summary.bytes_written.min(bytes_total);
     }
 
-    if let Some(cb) = progress.as_deref_mut() {
+    if let Some(cb) = progress {
         let _ = cb(&p);
     }
-    let _ = skipped_bytes;
-    let _ = label(archive);
     Ok(summary)
 }
 

@@ -5,16 +5,17 @@
 //! - 绝对路径（`/`、`\` 开头）；
 //! - `..` 上级目录穿越；
 //! - 盘符（`C:`）、NTFS 数据流（`:`）；
-//! - Windows 保留设备名（CON、PRN、AUX、NUL、COM1-9、LPT1-9，含带扩展名的形式）；
+//! - Windows 保留设备名（CON、PRN、AUX、NUL、COM1-9、LPT1-9、CONIN$、CONOUT$，含带扩展名的形式）；
 //! - 以点或空格结尾的路径段（Windows 会自动去掉，可能绕过同名检查）。
 
 use std::path::{Path, PathBuf};
 
 use crate::error::UnzipError;
 
-const RESERVED_NAMES: [&str; 22] = [
+const RESERVED_NAMES: [&str; 24] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$",
+    "CONOUT$",
 ];
 
 /// 把压缩包里的原始文件名转成安全的相对路径。
@@ -108,7 +109,16 @@ mod tests {
 
     #[test]
     fn rejects_windows_reserved_and_trailing_dot() {
-        for raw in ["CON", "con.txt", "sub/NUL", "COM1.log", "a./b", "a /b"] {
+        for raw in [
+            "CON",
+            "con.txt",
+            "sub/NUL",
+            "COM1.log",
+            "CONIN$",
+            "sub/conout$.txt",
+            "a./b",
+            "a /b",
+        ] {
             assert!(sanitize_entry_path(raw).is_err(), "应拦截: {raw}");
         }
     }

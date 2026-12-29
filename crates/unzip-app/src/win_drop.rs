@@ -88,7 +88,7 @@ pub fn set_window_icon(hwnd: isize) {
         if hinst.is_null() {
             return;
         }
-        let icon = LoadIconW(hinst, 1usize as *const u16);
+        let icon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
         if icon.is_null() {
             return;
         }
@@ -121,7 +121,7 @@ pub fn hwnd_of(window: &slint::Window) -> Option<isize> {
     window
         .with_winit_window(|w| {
             w.window_handle().ok().and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
                 _ => None,
             })
         })

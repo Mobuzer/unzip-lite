@@ -478,7 +478,7 @@ impl Format {
     }
 }
 
-/// 根据文件名后缀识别格式（M0 阶段先按后缀，M1 加文件头嗅探）。
+/// 根据文件名后缀识别格式（只按后缀判断，不解码文件头）。
 pub fn detect_format(path: &Path) -> Result<Format, UnzipError> {
     let name = path
         .file_name()
@@ -655,6 +655,9 @@ pub(crate) struct ExtractSink<'a> {
     pending_new: bool,
     /// 本次解压新建的文件/目录（按创建顺序），解压失败或取消时倒序删除。
     created: Vec<PathBuf>,
+    /// 被覆盖的原有文件先改名备份（备份路径, 原目标路径）。全部成功后才删除备份；
+    /// 中途取消或失败时按相反顺序恢复原文件，避免覆盖操作把原文件也一起破坏。
+    backups: Vec<(PathBuf, PathBuf)>,
     committed: bool,
 }
 
@@ -664,13 +667,32 @@ impl<'a> Drop for ExtractSink<'a> {
         if let Some(temp) = self.pending_temp.take() {
             let _ = std::fs::remove_file(temp);
         }
-        if !self.committed {
-            for p in self.created.drain(..).rev() {
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir(&p);
+        if self.committed {
+            for (backup, _) in self.backups.drain(..) {
+                let _ = std::fs::remove_file(backup);
+            }
+            return;
+        }
+        // 先恢复被覆盖的原有文件（倒序，支持同名条目多次覆盖），再清掉本次新建的条目。
+        for (backup, target) in self.backups.drain(..).rev() {
+            let _ = std::fs::remove_file(&target);
+            if std::fs::rename(&backup, &target).is_err() {
+                // 改名失败时退回复制，尽量恢复原文件；仍失败则保留备份文件不删，避免丢数据。
+                if std::fs::copy(&backup, &target).is_ok() {
+                    let _ = std::fs::remove_file(&backup);
                 } else {
-                    let _ = std::fs::remove_file(&p);
+                    eprintln!(
+                        "[UnzipLite] 无法恢复被覆盖的文件，原文件备份保留在：{}",
+                        backup.display()
+                    );
                 }
+            }
+        }
+        for p in self.created.drain(..).rev() {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }
@@ -691,6 +713,7 @@ impl<'a> ExtractSink<'a> {
             pending_temp: None,
             pending_new: false,
             created: Vec::new(),
+            backups: Vec::new(),
             committed: false,
         }
     }
@@ -769,6 +792,16 @@ impl<'a> ExtractSink<'a> {
         let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".unziplite-part-{}-{seq}.tmp", std::process::id()));
         let file = std::fs::File::create(&temp)?;
+        // 覆盖已有文件前，先把原文件改名为同目录备份；全部解压成功后再删备份，
+        // 失败或取消则由 Drop 还原，保证“覆盖了也还能恢复原文件”。
+        if !is_new && target.is_file() {
+            let backup = parent.join(format!(".unziplite-bak-{}-{seq}.tmp", std::process::id()));
+            if let Err(e) = std::fs::rename(&target, &backup) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e.into());
+            }
+            self.backups.push((backup, target.clone()));
+        }
         self.pending_target = Some(target);
         self.pending_temp = Some(temp);
         self.pending_new = is_new;

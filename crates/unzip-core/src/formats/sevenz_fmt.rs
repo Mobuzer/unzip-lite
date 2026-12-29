@@ -71,7 +71,7 @@ pub fn extract(
         for (i, f) in archive.files.iter().enumerate() {
             let encrypted = archive.is_file_encrypted(i);
             any_encrypted |= encrypted;
-            let chosen = opts.selected.map_or(true, |sel| sel.contains(&i));
+            let chosen = opts.selected.is_none_or(|sel| sel.contains(&i));
             if chosen {
                 if let Some(set) = selected_names.as_mut() {
                     set.insert(f.name.clone());

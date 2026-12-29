@@ -5029,7 +5029,6 @@ dependencies = [
  "bzip2",
  "encoding_rs",
  "flate2",
- "log",
  "rar-reader",
  "sevenz-rust2",
  "tar",
@@ -5045,7 +5044,6 @@ name = "unzip-lite"
 version = "0.5.19"
 dependencies = [
  "encoding_rs",
- "log",
  "raw-window-handle",
  "rfd",
  "slint",

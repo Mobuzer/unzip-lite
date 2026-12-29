@@ -95,10 +95,7 @@ unsafe fn start_drag_inner(paths: &[PathBuf]) -> Result<(), String> {
         }
     };
 
-    let folder_pidl = match parse_pidl(&parent_dir) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
+    let folder_pidl = parse_pidl(&parent_dir)?;
     parsed.push(folder_pidl);
 
     let mut children: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
@@ -182,7 +179,7 @@ mod tests {
             };
             let mut medium: STGMEDIUM = data.GetData(&fmt as *const _).unwrap();
             let hdrop = medium.u.hGlobal;
-            let hdrop = HDROP(hdrop.0 as *mut core::ffi::c_void);
+            let hdrop = HDROP(hdrop.0);
             let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
             assert_eq!(count, 1);
             let mut buf = vec![0u16; 260];

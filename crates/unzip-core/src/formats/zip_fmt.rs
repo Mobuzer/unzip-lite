@@ -95,15 +95,11 @@ fn zip_mtime<R: std::io::Read>(
     let mut ntfs_ft: Option<u64> = None;
     for field in entry.extra_data_fields() {
         match field {
-            ExtraField::ExtendedTimestamp(ts) => {
-                if ext_secs.is_none() {
-                    ext_secs = ts.mod_time();
-                }
+            ExtraField::ExtendedTimestamp(ts) if ext_secs.is_none() => {
+                ext_secs = ts.mod_time();
             }
-            ExtraField::Ntfs(ntfs) => {
-                if ntfs_ft.is_none() {
-                    ntfs_ft = Some(ntfs.mtime());
-                }
+            ExtraField::Ntfs(ntfs) if ntfs_ft.is_none() => {
+                ntfs_ft = Some(ntfs.mtime());
             }
             _ => {}
         }
