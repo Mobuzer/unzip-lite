@@ -798,6 +798,56 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     }
 }
 
+/// 把文本放进 Windows 剪贴板。
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        GlobalUnlock(h);
+        // 13 = CF_UNICODETEXT
+        let ok = !SetClipboardData(13, h).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_to_clipboard(_text: &str) -> bool {
+    false
+}
+
+/// 当前操作的路径：已打开的压缩包、选中的条目，或本地当前文件夹。
+fn current_target_path(state: &AppState) -> Option<PathBuf> {
+    if !*state.local_mode.lock().unwrap() {
+        return state.archive.lock().unwrap().clone();
+    }
+    if let Some(sel) = state.selected.lock().unwrap().clone() {
+        return Some(PathBuf::from(sel));
+    }
+    state.local_dir.lock().unwrap().clone()
+}
+
 /// 当前要操作的压缩包：已打开的压缩包，或本机列表中选中的压缩包文件。
 fn current_archive(state: &AppState) -> Option<PathBuf> {
     if !*state.local_mode.lock().unwrap() {
@@ -1310,6 +1360,43 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             start_extract(&ui, &state, path, parent);
+        });
+    }
+    // 工具栏“复制路径”：把当前压缩包/选中项/当前文件夹路径复制到剪贴板
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_copy_path_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Some(p) = current_target_path(&state) {
+                let s = p.to_string_lossy().into_owned();
+                if copy_to_clipboard(&s) {
+                    ui.set_status_text(format!("已复制路径：{s}").into());
+                } else {
+                    ui.set_status_text("复制路径失败".into());
+                }
+            } else {
+                ui.set_status_text("没有可复制的路径".into());
+            }
+        });
+    }
+    // 工具栏“打开位置”：在资源管理器里打开所在文件夹并选中该文件
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_location_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Some(p) = current_target_path(&state) {
+                if p.is_dir() {
+                    let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,\"{}\"", p.display()))
+                        .spawn();
+                }
+            } else {
+                ui.set_status_text("没有可打开的位置".into());
+            }
         });
     }
     // 工具栏“信息”：显示压缩包或选中项的信息

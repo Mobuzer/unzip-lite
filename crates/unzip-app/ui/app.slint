@@ -32,7 +32,7 @@ component ToolButton inherits Rectangle {
     in property <bool> active: true;
     callback clicked();
 
-    width: 68px;
+    width: 80px;
     height: 40px;
     border-radius: 4px;
     background: ta.pressed && root.active ? #bcdcf5 : (ta.has-hover && root.active ? #dcebfa : transparent);
@@ -48,7 +48,7 @@ component ToolButton inherits Rectangle {
         }
         Text {
             text: root.label;
-            font-size: 10px;
+            font-size: 11px;
             color: #1f2937;
             horizontal-alignment: center;
         }
@@ -142,6 +142,8 @@ export component AppWindow inherits Window {
     callback about-requested();
     callback extract-here-requested();
     callback info-requested();
+    callback copy-path-requested();
+    callback open-location-requested();
 
     VerticalLayout {
         spacing: 0px;
@@ -215,7 +217,7 @@ export component AppWindow inherits Window {
                 alignment: start;
 
                 ToolButton {
-                    label: "打开压缩包";
+                    label: "打开";
                     active: !root.busy;
                     clicked => { root.open-requested(); }
                     Path {
@@ -271,8 +273,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 ToolButton {
-                    label: "解压到当前文件夹";
-                    width: 108px;
+                    label: "解压到这里";
                     active: root.can-extract && !root.busy;
                     clicked => { root.extract-here-requested(); }
                     Path {
@@ -373,6 +374,73 @@ export component AppWindow inherits Window {
                         viewbox-height: 32;
                         commands: "M15 3 L23 7.5 L15 12 Z";
                         fill: #2563eb;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 28px;
+                        background: #cfcfcf;
+                    }
+                }
+                ToolButton {
+                    label: "打开位置";
+                    active: !root.busy;
+                    clicked => { root.open-location-requested(); }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M3 8 H12 L15 11 H29 V26 H3 Z";
+                        fill: #e0a100;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M3 14 H29 V26 H3 Z";
+                        fill: #ffd23f;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M13 21 H24 M20 17 L24 21 L20 25";
+                        stroke: #1d4ed8;
+                        stroke-width: 3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+                ToolButton {
+                    label: "复制路径";
+                    active: !root.busy;
+                    clicked => { root.copy-path-requested(); }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M10 10 H26 V26 H10 Z";
+                        fill: white;
+                        stroke: #2563eb;
+                        stroke-width: 2.8px;
+                        stroke-line-join: round;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M6 21 V6 H21";
+                        stroke: #2563eb;
+                        stroke-width: 2.8px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
                     }
                 }
                 ToolButton {
@@ -720,7 +788,7 @@ export component AppWindow inherits Window {
                 clicked => { root.menu-open = ""; root.open-requested(); }
             }
             MenuItem {
-                label: "解压到当前文件夹";
+                label: "解压到这里";
                 clicked => { root.menu-open = ""; root.extract-here-requested(); }
             }
             Rectangle { height: 1px; background: #e5e7eb; }
