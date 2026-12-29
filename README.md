@@ -68,6 +68,8 @@ cargo build --release -p unzip-lite
 # 产物：target\release\unzip-lite.exe
 ```
 
+Release 构建通过 `.cargo/config.toml` 静态链接 MSVC 运行库（`+crt-static`），生成的 exe 不依赖 VC++ Redistributable，仅依赖 Windows 自带系统 DLL，可直接拷贝到没有 Rust 环境和开发工具的 Windows 11 x64 电脑运行。
+
 开发调试：
 
 ```powershell
