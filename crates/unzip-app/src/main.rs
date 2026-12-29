@@ -149,20 +149,24 @@ fn format_duration(seconds: f64) -> String {
 }
 
 /// 解压速度与预计剩余时间；刚开始或总大小未知时返回空串，不显示不靠谱的估算。
-fn format_progress_eta(p: &formats::Progress, elapsed_secs: f64) -> String {
-    if elapsed_secs < 0.5 || p.bytes_done == 0 {
+fn format_bytes_eta(bytes_done: u64, bytes_total: u64, elapsed_secs: f64) -> String {
+    if elapsed_secs < 0.5 || bytes_done == 0 {
         return String::new();
     }
-    let speed = p.bytes_done as f64 / elapsed_secs;
+    let speed = bytes_done as f64 / elapsed_secs;
     if !speed.is_finite() || speed <= 0.0 {
         return String::new();
     }
     let mut out = format!("{} /s", format_size(speed as u64));
-    if p.bytes_total > p.bytes_done {
-        let eta = (p.bytes_total - p.bytes_done) as f64 / speed;
+    if bytes_total > bytes_done {
+        let eta = (bytes_total - bytes_done) as f64 / speed;
         out.push_str(&format!("，约剩 {}", format_duration(eta)));
     }
     out
+}
+
+fn format_progress_eta(p: &formats::Progress, elapsed_secs: f64) -> String {
+    format_bytes_eta(p.bytes_done, p.bytes_total, elapsed_secs)
 }
 
 fn format_size(bytes: u64) -> String {
@@ -3116,6 +3120,24 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
         let mut ok_items: Vec<(String, usize)> = Vec::new();
         let mut fail_items: Vec<(String, String)> = Vec::new();
         let mut cancelled = false;
+        // 批量整体进度按各包解压后大小加权；读不出来的加密/异常包用压缩包本身大小估个权重
+        let weights: Vec<u64> = items
+            .iter()
+            .map(|item| {
+                list_archive_auto(&item.archive, None, encoding)
+                    .ok()
+                    .and_then(|entries| {
+                        let sum: u64 = entries.iter().map(|e| e.size).sum();
+                        (sum > 0).then_some(sum)
+                    })
+                    .or_else(|| std::fs::metadata(&item.archive).ok().map(|m| m.len()))
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .collect();
+        let total_weight = weights.iter().sum::<u64>().max(1);
+        let mut completed_weight: u64 = 0;
+        let mut completed_secs: f64 = 0.0;
 
         for (idx, item) in items.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -3124,6 +3146,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
             }
             // 沿用用户勾选过的“后面都这样处理”，跨压缩包保持；没有记住时正常逐项询问
             *state2.conflict_reply.lock().unwrap() = None;
+            let item_weight = weights[idx].max(1);
             let name = item
                 .archive
                 .file_name()
@@ -3161,6 +3184,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 opts.password = password.as_deref();
                 opts.name_encoding = encoding;
                 let mut last_update = Instant::now() - Duration::from_secs(1);
+                let attempt_started = Instant::now();
                 let weak_progress = weak.clone();
                 let cancel_cb = cancel.clone();
                 let mut cb = |p: &formats::Progress| -> bool {
@@ -3170,28 +3194,40 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     if last_update.elapsed() >= Duration::from_millis(100) {
                         last_update = Instant::now();
                         let frac = if p.bytes_total > 0 {
-                            (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+                            (p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0)
                         } else if p.files_total > 0 {
-                            (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
+                            (p.files_done as f64 / p.files_total as f64).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
-                        let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
+                        let done_weight = completed_weight
+                            .saturating_add((item_weight as f64 * frac).round() as u64)
+                            .min(total_weight);
+                        let overall = (done_weight as f32 / total_weight as f32).clamp(0.0, 1.0);
                         let pct = (overall * 100.0).round() as u32;
+                        let elapsed = completed_secs + attempt_started.elapsed().as_secs_f64();
+                        let eta = format_bytes_eta(done_weight, total_weight, elapsed);
                         let cur = p.current_name.clone();
                         let w = weak_progress.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = w.upgrade() {
                                 ui.set_progress(overall);
-                                ui.set_status_text(
+                                let text = if eta.is_empty() {
                                     format!(
                                         "正在批量解压 ({}/{})：{}（{pct}%）",
                                         idx + 1,
                                         total,
                                         cur
                                     )
-                                    .into(),
-                                );
+                                } else {
+                                    format!(
+                                        "正在批量解压 ({}/{})：{}（{pct}% · {eta}）",
+                                        idx + 1,
+                                        total,
+                                        cur
+                                    )
+                                };
+                                ui.set_status_text(text.into());
                             }
                         });
                     }
@@ -3213,6 +3249,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword)
                 );
                 if !need_password {
+                    completed_secs += attempt_started.elapsed().as_secs_f64();
                     break result;
                 }
                 let wrong = matches!(&result, Err(UnzipError::WrongPassword));
@@ -3274,6 +3311,8 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     }
                 }
             };
+
+            completed_weight = completed_weight.saturating_add(item_weight).min(total_weight);
 
             match outcome {
                 Ok(s) => {
