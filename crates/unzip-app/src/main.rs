@@ -1613,7 +1613,7 @@ fn show_unrar_needed(ui: &AppWindow, title: &str) {
     show_info(
         ui,
         title,
-        "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开「帮助 → 关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。",
+        "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开右上角「帮助」里的「关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。",
     );
     ui.set_info_extra_label("去下载 UnRAR".into());
     ui.set_info_extra_visible(true);
@@ -3598,7 +3598,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             "密码不正确，已跳过".to_string()
                         }
                         UnzipError::RarEncrypted => {
-                            "加密的 RAR 需要先在「帮助 → 关于 UnzipLite」里下载 UnRAR 模块"
+                            "加密的 RAR 需要先在右上角「帮助」→「关于 UnzipLite」里下载 UnRAR 模块"
                                 .to_string()
                         }
                         UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
@@ -4781,7 +4781,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  6. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。解压完成弹窗可点「打开文件夹」。\n\
                  7. ZIP 文件名如果是中文乱码，可点击压缩包信息栏里的「文件名编码」按钮切换自动 / GBK / UTF-8 / 原始。\n\
                  8. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。\n\
-                 9. 加密 RAR：点顶部「帮助 → 关于 UnzipLite」→「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
+                 9. 加密 RAR：点右上角「帮助」→「关于 UnzipLite」→「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
                  10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
                  11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\

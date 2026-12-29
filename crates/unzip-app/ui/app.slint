@@ -49,12 +49,13 @@ export struct TodayRow {
 component ToolButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: true;
+    in property <bool> selected: false;
     callback clicked();
 
     width: 80px;
     height: 40px;
     border-radius: 4px;
-    background: ta.pressed && root.active ? #d6d6d6 : (ta.has-hover && root.active ? #e8e8e8 : transparent);
+    background: root.selected && root.active ? #e5e5e5 : (ta.pressed && root.active ? #d6d6d6 : (ta.has-hover && root.active ? #e8e8e8 : transparent));
     opacity: root.active ? 1 : 0.38;
 
     VerticalLayout {
@@ -502,35 +503,7 @@ export component AppWindow inherits Window {
     VerticalLayout {
         spacing: 0px;
 
-        // ---------- 菜单栏（只保留帮助，其余操作都在工具栏和右键菜单里） ----------
-        Rectangle {
-            height: 26px;
-            background: #f3f3f3;
-            HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
-                spacing: 0px;
-                alignment: start;
-                Rectangle {
-                    width: 58px;
-                    height: 26px;
-                    background: root.menu-open == "help" ? #e5e5e5 : (thelp.has-hover ? #eeeeee : transparent);
-                    Text {
-                        text: "帮助(H)";
-                        font-size: 12px;
-                        color: #1a1a1a;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    thelp := TouchArea {
-                        clicked => { root.menu-open = root.menu-open == "help" ? "" : "help"; }
-                    }
-                }
-            }
-        }
-        Rectangle { height: 1px; background: #e3e3e3; }
-
-        // ---------- 顶部工具栏（仿 7-Zip：图标 + 下方文字） ----------
+        // ---------- 顶部工具栏（仿 7-Zip：图标 + 下方文字，帮助在最右侧） ----------
         Rectangle {
             height: 44px;
             background: @linear-gradient(180deg, #fcfcfc 0%, #ececec 100%);
@@ -538,12 +511,11 @@ export component AppWindow inherits Window {
                 padding-left: 6px;
                 padding-right: 6px;
                 spacing: 2px;
-                alignment: start;
 
                 ToolButton {
                     label: "打开";
                     active: !root.busy;
-                    clicked => { root.open-requested(); }
+                    clicked => { root.menu-open = ""; root.open-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -559,7 +531,7 @@ export component AppWindow inherits Window {
                 ToolButton {
                     label: "今日压缩包";
                     active: !root.busy;
-                    clicked => { root.today-requested(); }
+                    clicked => { root.menu-open = ""; root.today-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -575,7 +547,7 @@ export component AppWindow inherits Window {
                 ToolButton {
                     label: "全部解压";
                     active: root.can-extract && !root.busy;
-                    clicked => { root.extract-requested(root.extract-subfolder); }
+                    clicked => { root.menu-open = ""; root.extract-requested(root.extract-subfolder); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -602,7 +574,7 @@ export component AppWindow inherits Window {
                 ToolButton {
                     label: "解压到这里";
                     active: root.can-extract && !root.busy;
-                    clicked => { root.extract-here-requested(); }
+                    clicked => { root.menu-open = ""; root.extract-here-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -629,7 +601,7 @@ export component AppWindow inherits Window {
                 ToolButton {
                     label: "密码库";
                     active: !root.busy;
-                    clicked => { root.vault-requested(); }
+                    clicked => { root.menu-open = ""; root.vault-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -657,7 +629,7 @@ export component AppWindow inherits Window {
                     label: "关闭压缩包";
                     active: root.has-archive && !root.busy;
                     visible: root.has-archive;
-                    clicked => { root.close-archive-requested(); }
+                    clicked => { root.menu-open = ""; root.close-archive-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -674,7 +646,7 @@ export component AppWindow inherits Window {
                     label: "取消";
                     active: root.busy;
                     visible: root.busy;
-                    clicked => { root.cancel-requested(); }
+                    clicked => { root.menu-open = ""; root.cancel-requested(); }
                     Path {
                         width: 24px;
                         height: 24px;
@@ -683,6 +655,47 @@ export component AppWindow inherits Window {
                         commands: "M9 9 L23 23 M23 9 L9 23";
                         stroke: #111111;
                         stroke-width: 2.4px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                ToolButton {
+                    label: "帮助";
+                    selected: root.menu-open == "help";
+                    clicked => { root.menu-open = root.menu-open == "help" ? "" : "help"; }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M16 6 C21.5 6 26 10.5 26 16 C26 21.5 21.5 26 16 26 C10.5 26 6 21.5 6 16 C6 10.5 10.5 6 16 6 Z";
+                        stroke: #111111;
+                        stroke-width: 2.2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M12.4 12.6 C12.6 10.6 14.1 9.4 16.1 9.4 C18.2 9.4 19.6 10.7 19.6 12.5 C19.6 14.2 18.4 15.1 17.1 15.9 C16.2 16.5 16 17.2 16 18.3";
+                        stroke: #111111;
+                        stroke-width: 2.2px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M16 21.8 V22.1";
+                        stroke: #111111;
+                        stroke-width: 2.6px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
                     }
@@ -1087,14 +1100,14 @@ export component AppWindow inherits Window {
 
     // ---------- 菜单下拉与点击空白关闭 ----------
     if root.menu-open != "" : TouchArea {
-        y: 92px;
+        y: 44px;
         width: 100%;
-        height: parent.height - 92px;
+        height: parent.height - 44px;
         clicked => { root.menu-open = ""; }
     }
     if root.menu-open == "help" : Rectangle {
-        x: 6px;
-        y: 26px;
+        x: root.width - 176px;
+        y: 44px;
         width: 170px;
         height: 60px;
         background: white;
