@@ -142,7 +142,7 @@ def render_icon(size: int) -> Image.Image:
     front = [fit(p) for p in _transform(outline, 18, 160, 36)]
     front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
     # 后面一张纸稍微错开并倾一点角度，被前页遮挡后只露出顶边和左边的一小条。
-    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 145.5, 44.5)]
+    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 142.5, 44.5)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
     folder_polygon = [(x * scale, y * scale) for x, y in folder]
@@ -231,6 +231,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
