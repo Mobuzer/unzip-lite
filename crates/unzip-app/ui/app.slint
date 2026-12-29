@@ -33,6 +33,12 @@ export struct Crumb {
     sep: bool,
 }
 
+export struct VaultRow {
+    id: int,
+    password: string,
+    source: string,
+}
+
 // 工具栏按钮：上方图标（由使用处通过子元素传入）+ 下方文字
 component ToolButton inherits Rectangle {
     in property <string> label;
@@ -93,6 +99,31 @@ component MonoButton inherits Rectangle {
         vertical-alignment: center;
     }
     mta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 小巧的黑白按钮（密码库列表行内使用）
+component MiniButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+
+    width: 46px;
+    height: 24px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: #b5b5b5;
+    background: mbta.pressed ? #d6d6d6 : (mbta.has-hover ? #ededed : #ffffff);
+
+    Text {
+        text: root.text;
+        font-size: 11px;
+        color: #111111;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    mbta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -283,6 +314,16 @@ export component AppWindow inherits Window {
     in property <string> password-title;
     in property <string> password-error;
     in-out property <string> password-input;
+    in-out property <bool> password-remember: false;
+
+    in property <bool> vault-visible;
+    in property <[VaultRow]> vault-used;
+    in property <[VaultRow]> vault-saved;
+    callback vault-requested();
+    callback vault-closed();
+    callback vault-delete-saved(int);
+    callback vault-copy-password(string);
+    callback vault-clear-used();
     // 同名文件冲突弹窗
     in property <bool> conflict-visible;
     in property <string> conflict-name;
@@ -479,6 +520,22 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M16 15 V24 M11 20 L16 25 L21 20";
+                        stroke: #111111;
+                        stroke-width: 3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+                ToolButton {
+                    label: "密码库";
+                    active: !root.busy;
+                    clicked => { root.vault-requested(); }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M7 12 L12 7 L19 7 L24 12 L24 19 L19 24 L12 24 L7 19 Z M24 16 H30 M26 16 V21 M29 16 V20";
                         stroke: #111111;
                         stroke-width: 3px;
                         stroke-line-cap: round;
@@ -942,15 +999,15 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---------- 遮罩：密码弹窗 / 同名冲突弹窗 / 提示弹窗 ----------
-    if root.password-visible || root.info-visible || root.conflict-visible : Rectangle {
+    // ---------- 遮罩：密码弹窗 / 同名冲突弹窗 / 提示弹窗 / 密码库 ----------
+    if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible : Rectangle {
         background: #00000077;
         width: 100%;
         height: 100%;
 
         if root.password-visible : Rectangle {
             width: 400px;
-            height: 230px;
+            height: 274px;
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -971,6 +1028,11 @@ export component AppWindow inherits Window {
                     placeholder: "请输入密码";
                     text <=> root.password-input;
                     accepted(t) => { root.password-confirmed(t); }
+                }
+                MonoCheckBox {
+                    width: 220px;
+                    text: "保存到密码库";
+                    checked <=> root.password-remember;
                 }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
@@ -1071,6 +1133,162 @@ export component AppWindow inherits Window {
                         text: "知道了";
                         primary: true;
                         clicked => { root.info-closed(); }
+                    }
+                }
+            }
+        }
+
+        if root.vault-visible : Rectangle {
+            width: 580px;
+            height: 480px;
+            background: white;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #e2e2e2;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Text { text: "密码库"; font-size: 17px; font-weight: 600; color: #111111; }
+                Text { text: "用过的密码（仅本次运行，关闭程序后清空）"; font-size: 12px; color: #555555; }
+                Rectangle {
+                    height: 104px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e2e2e2;
+                    background: #fafafa;
+                    clip: true;
+                    if root.vault-used.length == 0 : Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "还没有用过的密码";
+                        font-size: 12px;
+                        color: #999999;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        for it in root.vault-used : Rectangle {
+                            height: 36px;
+                            background: #ffffff;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                Text {
+                                    text: it.password;
+                                    font-size: 13px;
+                                    color: #111111;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: it.source;
+                                    font-size: 11px;
+                                    color: #888888;
+                                    vertical-alignment: center;
+                                    width: 120px;
+                                    overflow: elide;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    MiniButton {
+                                        text: "复制";
+                                        clicked => { root.vault-copy-password(it.password); }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: 100%;
+                                background: #eeeeee;
+                            }
+                        }
+                    }
+                }
+                Text { text: "已保存的密码（加密保存在本机）"; font-size: 12px; color: #555555; }
+                Rectangle {
+                    height: 178px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e2e2e2;
+                    background: #fafafa;
+                    clip: true;
+                    if root.vault-saved.length == 0 : Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "还没有保存的密码。\n在密码框里勾选「保存到密码库」后，正确的密码会自动存在这里。";
+                        font-size: 12px;
+                        color: #999999;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        for it in root.vault-saved : Rectangle {
+                            height: 42px;
+                            background: #ffffff;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 1px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: it.password;
+                                        font-size: 13px;
+                                        color: #111111;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: it.source;
+                                        font-size: 11px;
+                                        color: #888888;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    MiniButton {
+                                        text: "复制";
+                                        clicked => { root.vault-copy-password(it.password); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    MiniButton {
+                                        text: "删除";
+                                        clicked => { root.vault-delete-saved(it.id); }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: 100%;
+                                background: #eeeeee;
+                            }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    if root.vault-used.length > 0 : MonoButton {
+                        text: "清空用过的密码";
+                        width: 120px;
+                        clicked => { root.vault-clear-used(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    MonoButton {
+                        text: "关闭";
+                        primary: true;
+                        clicked => { root.vault-closed(); }
                     }
                 }
             }

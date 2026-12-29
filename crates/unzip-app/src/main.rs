@@ -15,6 +15,7 @@ use unzip_core::formats::{self, ConflictChoice, ExtractOptions, OverwritePolicy}
 use unzip_core::redact;
 use unzip_core::UnzipError;
 
+mod vault;
 #[cfg(windows)]
 mod win_drop;
 
@@ -534,12 +535,25 @@ enum Pending {
     },
 }
 
+/// 批量解压时密码弹窗回传的内容：密码 + 是否勾选了“保存到密码库”。
+#[derive(Clone)]
+struct PasswordReply {
+    password: String,
+    remember: bool,
+}
+
 #[derive(Clone)]
 struct AppState {
     archive: Arc<Mutex<Option<PathBuf>>>,
     pending: Arc<Mutex<Option<Pending>>>,
     /// 密码只保存在内存里，打开新压缩包时清空；不写日志、不落盘。
     password: Arc<Mutex<Option<String>>>,
+    /// 用户在密码框里是否勾选了“保存到密码库”；密码验证成功后才会真正保存。
+    password_remember: Arc<Mutex<bool>>,
+    /// 本次运行中用过的正确密码（只在内存里，关闭程序清空）。
+    used_passwords: Arc<Mutex<Vec<vault::VaultEntry>>>,
+    /// 用户明确勾选保存的密码（DPAPI 加密存放在本机）。
+    saved_passwords: Arc<Mutex<Vec<vault::VaultEntry>>>,
     cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// 右键菜单启动时预设的解压目标；列表读取成功后自动开始解压并清空。
     auto_dest: Arc<Mutex<Option<PathBuf>>>,
@@ -573,7 +587,7 @@ struct AppState {
     /// 本次解压中用户勾选“后面都这样处理”后记住的策略；每次解压开始时清空。
     conflict_remember: Arc<Mutex<Option<ConflictChoice>>>,
     /// 批量解压时密码弹窗的回传通道（后台线程阻塞等待用户输入或取消）。
-    batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<String>>>>>,
+    batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
 }
 
 impl AppState {
@@ -582,6 +596,9 @@ impl AppState {
             archive: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
             password: Arc::new(Mutex::new(None)),
+            password_remember: Arc::new(Mutex::new(false)),
+            used_passwords: Arc::new(Mutex::new(Vec::new())),
+            saved_passwords: Arc::new(Mutex::new(vault::load())),
             cancel: Arc::new(Mutex::new(None)),
             auto_dest: Arc::new(Mutex::new(None)),
             entries_all: Arc::new(Mutex::new(Vec::new())),
@@ -602,6 +619,91 @@ impl AppState {
             batch_password_reply: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+/// 压缩包显示名（用于密码库里的来源说明）。
+fn archive_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "压缩包".to_string())
+}
+
+/// 记录一个已经验证正确的密码到“本次用过的密码”（只在内存里，自动去重）。
+fn record_used_password(state: &AppState, archive: &Path, pw: &str) {
+    if pw.is_empty() {
+        return;
+    }
+    let source = format!("来自 {}", archive_label(archive));
+    let mut list = state.used_passwords.lock().unwrap();
+    list.retain(|e| e.password != pw);
+    list.insert(
+        0,
+        vault::VaultEntry {
+            password: pw.to_string(),
+            source,
+        },
+    );
+    list.truncate(20);
+}
+
+/// 保存一个密码到密码库（用户明确勾选“保存到密码库”且验证成功后调用）。
+fn save_password(state: &AppState, archive: &Path, pw: &str) {
+    if pw.is_empty() {
+        return;
+    }
+    let source = format!("来自 {}", archive_label(archive));
+    let snapshot = {
+        let mut list = state.saved_passwords.lock().unwrap();
+        if let Some(existing) = list.iter_mut().find(|e| e.password == pw) {
+            existing.source = source;
+        } else {
+            list.insert(
+                0,
+                vault::VaultEntry {
+                    password: pw.to_string(),
+                    source,
+                },
+            );
+        }
+        list.truncate(200);
+        list.clone()
+    };
+    if let Err(e) = vault::save(&snapshot) {
+        println!(
+            "{}",
+            redact::log_line(&format!("密码库保存失败：{e}"), None)
+        );
+    }
+}
+
+/// 把当前内存/磁盘里的密码数据刷新到密码库弹窗的列表模型。
+fn refresh_vault_ui(ui: &AppWindow, state: &AppState) {
+    let used: Vec<VaultRow> = state
+        .used_passwords
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| VaultRow {
+            id: i as i32,
+            password: e.password.clone().into(),
+            source: e.source.clone().into(),
+        })
+        .collect();
+    let saved: Vec<VaultRow> = state
+        .saved_passwords
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| VaultRow {
+            id: i as i32,
+            password: e.password.clone().into(),
+            source: e.source.clone().into(),
+        })
+        .collect();
+    ui.set_vault_used(ModelRc::new(VecModel::from(used)));
+    ui.set_vault_saved(ModelRc::new(VecModel::from(saved)));
 }
 
 /// 清空所有选中状态（主选中项、多选集合、连选起点）。
@@ -754,6 +856,7 @@ fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_message(message.into());
     ui.set_info_visible(true);
     ui.set_password_visible(false);
+    ui.set_vault_visible(false);
 }
 
 fn show_password_dialog(
@@ -767,30 +870,36 @@ fn show_password_dialog(
     ui.set_password_title(title.into());
     ui.set_password_error(error.into());
     ui.set_password_input("".into());
+    ui.set_password_remember(false);
     ui.set_password_visible(true);
     ui.set_info_visible(false);
+    ui.set_vault_visible(false);
 
     // 自动化自测：环境变量提供密码时直接代填，等价于用户输入后点“确定”。
     if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
         if !pw.is_empty() {
-            confirm_password(ui, state, &pw);
+            confirm_password(ui, state, &pw, false);
         }
     }
 }
 
-fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str) {
+fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) {
     if pw.is_empty() {
         ui.set_password_error("请输入密码".into());
         return;
     }
-    // 批量解压的密码请求：把密码交回后台线程重试，不走单文件解压流程
+    // 批量解压的密码请求：把密码（以及是否保存）交回后台线程重试，不走单文件解压流程
     if let Some(tx) = state.batch_password_reply.lock().unwrap().take() {
         ui.set_password_visible(false);
-        let _ = tx.send(Some(pw.to_string()));
+        let _ = tx.send(Some(PasswordReply {
+            password: pw.to_string(),
+            remember,
+        }));
         return;
     }
     ui.set_password_visible(false);
     *state.password.lock().unwrap() = Some(pw.to_string());
+    *state.password_remember.lock().unwrap() = remember;
     let Some(pending) = state.pending.lock().unwrap().clone() else {
         return;
     };
@@ -836,6 +945,8 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     let weak = ui.as_weak();
     let state2 = state.clone();
     let pw = state.password.lock().unwrap().clone();
+    let remember = *state.password_remember.lock().unwrap();
+    *state.password_remember.lock().unwrap() = false;
     println!("{}", redact::log_line("正在读取", Some(&path)));
     std::thread::spawn(move || {
         let result = formats::list(&path, pw.as_deref());
@@ -844,6 +955,15 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
             ui.set_busy(false);
             match result {
                 Ok(entries) => {
+                    // 用密码成功打开后，记入“本次用过的密码”；勾选保存的写进密码库
+                    if let Some(ref pw_used) = pw {
+                        if !pw_used.is_empty() {
+                            record_used_password(&state2, &path, pw_used);
+                            if remember {
+                                save_password(&state2, &path, pw_used);
+                            }
+                        }
+                    }
                     let encrypted = entries.iter().filter(|e| e.encrypted).count();
                     let dirs = entries.iter().filter(|e| e.is_dir).count();
                     let meta = format!(
@@ -1402,6 +1522,8 @@ fn start_extract(
     *state.batch_password_reply.lock().unwrap() = None;
     ui.set_conflict_visible(false);
     let pw = state.password.lock().unwrap().clone();
+    let remember_pw = *state.password_remember.lock().unwrap();
+    *state.password_remember.lock().unwrap() = false;
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
@@ -1446,10 +1568,21 @@ fn start_extract(
         };
         let result = formats::extract(&archive, &opts, Some(&mut cb));
         match &result {
-            Ok(s) => println!(
-                "{}",
-                redact::log_line(&format!("解压完成，写入 {} 个文件", s.files_written), None)
-            ),
+            Ok(s) => {
+                // 解压成功说明密码正确：记入用过的密码，勾选了就保存到密码库
+                if let Some(ref pw_used) = pw {
+                    if !pw_used.is_empty() {
+                        record_used_password(&state2, &archive, pw_used);
+                        if remember_pw {
+                            save_password(&state2, &archive, pw_used);
+                        }
+                    }
+                }
+                println!(
+                    "{}",
+                    redact::log_line(&format!("解压完成，写入 {} 个文件", s.files_written), None)
+                );
+            }
             Err(e) => println!(
                 "{}",
                 redact::log_line(&format!("解压失败：{e}"), Some(&archive))
@@ -1550,17 +1683,20 @@ fn handle_extract_result(
 /// 返回 `None` 表示用户点了取消（跳过当前压缩包）。
 fn ask_batch_password(
     weak: slint::Weak<AppWindow>,
-    reply_slot: Arc<Mutex<Option<mpsc::Sender<Option<String>>>>>,
+    reply_slot: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
     label: &str,
     error: &str,
-) -> Option<String> {
+) -> Option<PasswordReply> {
     // 自动化自测：环境变量提供密码时直接使用，不弹窗
     if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
         if !pw.is_empty() {
-            return Some(pw);
+            return Some(PasswordReply {
+                password: pw,
+                remember: false,
+            });
         }
     }
-    let (tx, rx) = mpsc::channel::<Option<String>>();
+    let (tx, rx) = mpsc::channel::<Option<PasswordReply>>();
     let w = weak;
     let slot = reply_slot;
     let label = label.to_string();
@@ -1642,6 +1778,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
             let dest_existed = item.dest.exists();
             let mut password: Option<String> = None;
+            let mut batch_remember = false;
             let mut password_skipped = false;
             let mut attempts = 0u32;
             let outcome: Result<formats::ExtractSummary, UnzipError> = loop {
@@ -1706,8 +1843,9 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     &name,
                     &password_error,
                 ) {
-                    Some(pw) => {
-                        password = Some(pw);
+                    Some(reply) => {
+                        password = Some(reply.password);
+                        batch_remember = reply.remember;
                     }
                     None => {
                         password_skipped = true;
@@ -1718,6 +1856,14 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
             match outcome {
                 Ok(s) => {
+                    if let Some(ref pw_used) = password {
+                        if !pw_used.is_empty() {
+                            record_used_password(&state2, &item.archive, pw_used);
+                            if batch_remember {
+                                save_password(&state2, &item.archive, pw_used);
+                            }
+                        }
+                    }
                     println!(
                         "{}",
                         redact::log_line(
@@ -2027,7 +2173,8 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_password_confirmed(move |pw| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let pw = pw.to_string();
-            confirm_password(&ui, &state, &pw);
+            let remember = ui.get_password_remember();
+            confirm_password(&ui, &state, &pw, remember);
         });
     }
     {
@@ -2073,6 +2220,70 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(tx) = state.conflict_reply.lock().unwrap().take() {
                 let _ = tx.send(choice);
+            }
+        });
+    }
+    // 密码库：打开弹窗、关闭、删除已保存的密码、复制密码、清空本次用过的密码
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_vault_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            refresh_vault_ui(&ui, &state);
+            ui.set_info_visible(false);
+            ui.set_password_visible(false);
+            ui.set_conflict_visible(false);
+            ui.set_vault_visible(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_vault_closed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_vault_visible(false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_vault_delete_saved(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if idx >= 0 {
+                let snapshot = {
+                    let mut list = state.saved_passwords.lock().unwrap();
+                    if (idx as usize) < list.len() {
+                        list.remove(idx as usize);
+                    }
+                    list.clone()
+                };
+                if let Err(e) = vault::save(&snapshot) {
+                    println!(
+                        "{}",
+                        redact::log_line(&format!("密码库保存失败：{e}"), None)
+                    );
+                }
+            }
+            refresh_vault_ui(&ui, &state);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_vault_clear_used(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            state.used_passwords.lock().unwrap().clear();
+            refresh_vault_ui(&ui, &state);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_vault_copy_password(move |pw| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if copy_to_clipboard(pw.as_str()) {
+                ui.set_status_text("已复制密码".into());
+            } else {
+                ui.set_status_text("复制密码失败".into());
             }
         });
     }
@@ -2580,7 +2791,8 @@ fn main() -> Result<(), slint::PlatformError> {
                  4. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
                  5. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
                  6. 也支持在资源管理器里右键压缩包直接解压。\n\
-                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。批量解压遇到加密包会弹密码框，点取消只跳过当前包。",
+                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。批量解压遇到加密包会弹密码框，点取消只跳过当前包。\n\
+                 8. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；在密码框里勾选「保存到密码库」，密码验证正确后会加密保存在本机，可在密码库里复制或删除。",
             );
         });
     }
