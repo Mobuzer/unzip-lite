@@ -96,6 +96,15 @@ def _sheet_paths(width=64, height=92, radius=7, fold=14):
     return outline, flap
 
 
+def _plain_sheet(width=60, height=92, radius=7):
+    """后面那张纸的轮廓：四角圆角，不重复画折角，和前面带折角的文件区分开。"""
+    pts = [(width - radius, 0)]
+    pts += _arc(width - radius, radius, radius, 270, 360, 10)
+    pts += [(width, height), (0, height), (0, radius)]
+    pts += _arc(radius, radius, radius, 180, 270, 10)
+    return pts
+
+
 def _transform(points, degrees, tx, ty):
     rad = math.radians(degrees)
     c, s = math.cos(rad), math.sin(rad)
@@ -133,7 +142,7 @@ def render_icon(size: int) -> Image.Image:
     front = [fit(p) for p in _transform(outline, 18, 160, 36)]
     front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
     # 后面一张纸稍微错开并倾一点角度，被前页遮挡后只露出顶边和左边的一小条。
-    back = [fit(p) for p in _transform(outline, 21, 155, 32)]
+    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 10, 150, 32)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
     folder_polygon = [(x * scale, y * scale) for x, y in folder]
@@ -222,3 +231,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
