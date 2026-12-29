@@ -12,9 +12,42 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static CHANNEL: OnceLock<Sender<Vec<String>>> = OnceLock::new();
+static NAV_CHANNEL: OnceLock<Sender<String>> = OnceLock::new();
 static PREV_PROC: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn hook(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 鼠标侧键（后退/前进）：WM_XBUTTONUP 或部分鼠标发的 WM_APPCOMMAND
+    const WM_XBUTTONUP: u32 = 0x020C;
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    const WM_APPCOMMAND: u32 = 0x0319;
+    if msg == WM_XBUTTONUP || msg == WM_XBUTTONDOWN {
+        let btn = ((wparam >> 16) & 0xFFFF) as u16;
+        if btn == 1 || btn == 2 {
+            if msg == WM_XBUTTONUP {
+                if let Some(tx) = NAV_CHANNEL.get() {
+                    let _ = tx.send(if btn == 1 {
+                        "back".to_string()
+                    } else {
+                        "forward".to_string()
+                    });
+                }
+            }
+            return 1;
+        }
+    }
+    if msg == WM_APPCOMMAND {
+        let cmd = ((lparam as usize >> 16) & 0x3FFF) as u32;
+        if cmd == 1 || cmd == 2 {
+            if let Some(tx) = NAV_CHANNEL.get() {
+                let _ = tx.send(if cmd == 1 {
+                    "back".to_string()
+                } else {
+                    "forward".to_string()
+                });
+            }
+            return 1;
+        }
+    }
     if msg == WM_DROPFILES {
         let hdrop = wparam as HDROP;
         let mut paths: Vec<String> = Vec::new();
@@ -43,6 +76,11 @@ unsafe extern "system" fn hook(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
+}
+
+/// 设置鼠标侧键（后退/前进）事件的接收通道。
+pub fn set_nav_channel(tx: Sender<String>) {
+    let _ = NAV_CHANNEL.set(tx);
 }
 
 /// 给窗口安装拖放钩子（hwnd 为整数值）。

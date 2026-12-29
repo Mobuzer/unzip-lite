@@ -514,6 +514,13 @@ fn archive_crumbs(dir: &str) -> Vec<Crumb> {
     out
 }
 
+/// 浏览位置（用于鼠标后退/前进历史）。
+#[derive(Clone, PartialEq, Eq)]
+enum Location {
+    Local(Option<PathBuf>),
+    Archive(PathBuf, String),
+}
+
 /// 正在等待用户输入密码之后要做的事。
 #[derive(Clone)]
 enum Pending {
@@ -544,6 +551,11 @@ struct AppState {
     local_tree_expanded: Arc<Mutex<HashSet<PathBuf>>>,
     /// 当前在右侧列表中选中的条目路径。
     selected: Arc<Mutex<Option<String>>>,
+    /// 后退/前进历史栈（鼠标侧键）。
+    back_stack: Arc<Mutex<Vec<Location>>>,
+    forward_stack: Arc<Mutex<Vec<Location>>>,
+    /// 从历史恢复压缩包位置时，等压缩包加载完要进入的内部文件夹。
+    pending_archive_dir: Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
@@ -561,6 +573,9 @@ impl AppState {
             local_dir: Arc::new(Mutex::new(None)),
             local_tree_expanded: Arc::new(Mutex::new(HashSet::new())),
             selected: Arc::new(Mutex::new(None)),
+            back_stack: Arc::new(Mutex::new(Vec::new())),
+            forward_stack: Arc::new(Mutex::new(Vec::new())),
+            pending_archive_dir: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -719,6 +734,12 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
     state.entries_all.lock().unwrap().clear();
+    let restore_dir = state
+        .pending_archive_dir
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_default();
     *state.current_dir.lock().unwrap() = String::new();
     *state.search.lock().unwrap() = String::new();
 
@@ -744,7 +765,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                     );
                     ui.set_archive_meta(meta.into());
                     *state2.entries_all.lock().unwrap() = entries.clone();
-                    *state2.current_dir.lock().unwrap() = String::new();
+                    *state2.current_dir.lock().unwrap() = restore_dir;
                     *state2.search.lock().unwrap() = String::new();
                     ui.set_search_text("".into());
                     refresh_view(&ui, &state2);
@@ -929,6 +950,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     if *state.local_mode.lock().unwrap() {
         let p = PathBuf::from(raw);
         if is_dir && p.is_dir() {
+            record_location(state);
             *state.local_dir.lock().unwrap() = Some(p.clone());
             expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
             *state.search.lock().unwrap() = String::new();
@@ -936,6 +958,7 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             ui.set_search_text("".into());
             refresh_local_view(ui, state);
         } else if !is_dir && is_archive_file(&p) {
+            record_location(state);
             *state.password.lock().unwrap() = None;
             *state.auto_dest.lock().unwrap() = None;
             *state.archive.lock().unwrap() = Some(p.clone());
@@ -947,6 +970,10 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     if !is_dir {
         return;
     }
+    if *state.current_dir.lock().unwrap() == raw {
+        return;
+    }
+    record_location(state);
     *state.current_dir.lock().unwrap() = raw.to_string();
     *state.search.lock().unwrap() = String::new();
     *state.selected.lock().unwrap() = None;
@@ -959,6 +986,7 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
     if *state.local_mode.lock().unwrap() {
         let cur = state.local_dir.lock().unwrap().clone();
         if let Some(d) = cur {
+            record_location(state);
             let parent = d.parent().map(|p| p.to_path_buf());
             *state.local_dir.lock().unwrap() = parent;
             *state.search.lock().unwrap() = String::new();
@@ -969,6 +997,10 @@ fn go_up_action(ui: &AppWindow, state: &AppState) {
         return;
     }
     let cur = state.current_dir.lock().unwrap().clone();
+    if cur.is_empty() {
+        return;
+    }
+    record_location(state);
     let parent = match cur.rfind('/') {
         Some(p) => cur[..p].to_string(),
         None => String::new(),
@@ -987,6 +1019,94 @@ fn refresh_action(ui: &AppWindow, state: &AppState) {
     } else {
         refresh_view(ui, state);
     }
+}
+/// 当前浏览位置（供后退/前进历史使用）。
+fn current_location(state: &AppState) -> Location {
+    if *state.local_mode.lock().unwrap() {
+        Location::Local(state.local_dir.lock().unwrap().clone())
+    } else if let Some(a) = state.archive.lock().unwrap().clone() {
+        Location::Archive(a, state.current_dir.lock().unwrap().clone())
+    } else {
+        Location::Local(None)
+    }
+}
+
+/// 记录当前所在位置，准备前往新位置（清空前进栈）。
+fn record_location(state: &AppState) {
+    let loc = current_location(state);
+    *state.forward_stack.lock().unwrap() = Vec::new();
+    let mut back = state.back_stack.lock().unwrap();
+    if back.last() != Some(&loc) {
+        back.push(loc);
+        if back.len() > 100 {
+            back.remove(0);
+        }
+    }
+}
+
+/// 跳到历史里的某个位置（不记录新历史）。
+fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
+    match loc {
+        Location::Local(dir) => {
+            if let Some(d) = &dir {
+                expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), d);
+            }
+            *state.local_mode.lock().unwrap() = true;
+            *state.local_dir.lock().unwrap() = dir;
+            *state.archive.lock().unwrap() = None;
+            *state.search.lock().unwrap() = String::new();
+            *state.selected.lock().unwrap() = None;
+            ui.set_search_text("".into());
+            refresh_local_view(ui, state);
+        }
+        Location::Archive(arc, dir) => {
+            let same = !*state.local_mode.lock().unwrap()
+                && state.archive.lock().unwrap().as_ref() == Some(&arc);
+            if same {
+                *state.current_dir.lock().unwrap() = dir;
+                *state.search.lock().unwrap() = String::new();
+                *state.selected.lock().unwrap() = None;
+                ui.set_search_text("".into());
+                refresh_view(ui, state);
+            } else {
+                *state.local_mode.lock().unwrap() = false;
+                *state.password.lock().unwrap() = None;
+                *state.auto_dest.lock().unwrap() = None;
+                *state.pending_archive_dir.lock().unwrap() = Some(dir);
+                *state.archive.lock().unwrap() = Some(arc.clone());
+                open_archive(ui, state, arc);
+            }
+        }
+    }
+}
+
+/// 后退（鼠标侧键 / Alt+←）。
+fn go_back_action(ui: &AppWindow, state: &AppState) {
+    let prev = state.back_stack.lock().unwrap().pop();
+    let Some(prev) = prev else {
+        ui.set_status_text("没有可后退的位置".into());
+        return;
+    };
+    let cur = current_location(state);
+    state.forward_stack.lock().unwrap().push(cur);
+    apply_location(ui, state, prev);
+}
+
+/// 前进（鼠标侧键 / Alt+→）。
+fn go_forward_action(ui: &AppWindow, state: &AppState) {
+    let next = state.forward_stack.lock().unwrap().pop();
+    let Some(next) = next else {
+        ui.set_status_text("没有可前进的位置".into());
+        return;
+    };
+    let cur = current_location(state);
+    let mut back = state.back_stack.lock().unwrap();
+    back.push(cur);
+    if back.len() > 100 {
+        back.remove(0);
+    }
+    drop(back);
+    apply_location(ui, state, next);
 }
 /// 点“全部解压”：选位置（默认放进与压缩包同名的单独文件夹），然后开始解压。
 fn choose_and_extract(ui: &AppWindow, state: &AppState, subfolder: bool) {
@@ -1225,6 +1345,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 )
                 .pick_file()
             {
+                record_location(&state);
                 *state.password.lock().unwrap() = None;
                 *state.auto_dest.lock().unwrap() = None;
                 *state.archive.lock().unwrap() = Some(path.clone());
@@ -1282,41 +1403,28 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        // 进入文件夹 / 打开本机压缩包（左侧目录树、右侧双击、路径段）
         ui.on_enter_folder(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let raw = path.to_string();
             if *state.local_mode.lock().unwrap() {
                 let p = PathBuf::from(&raw);
                 if p.is_dir() {
-                    *state.local_dir.lock().unwrap() = Some(p.clone());
-                    expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
-                    *state.search.lock().unwrap() = String::new();
-                    *state.selected.lock().unwrap() = None;
-                    ui.set_search_text("".into());
-                    refresh_local_view(&ui, &state);
+                    open_entry(&ui, &state, &raw, true);
                 } else if is_archive_file(&p) {
-                    *state.password.lock().unwrap() = None;
-                    *state.auto_dest.lock().unwrap() = None;
-                    *state.archive.lock().unwrap() = Some(p.clone());
-                    open_archive(&ui, &state, p);
+                    open_entry(&ui, &state, &raw, false);
                 }
                 return;
             }
-            *state.current_dir.lock().unwrap() = raw;
-            *state.search.lock().unwrap() = String::new();
-            *state.selected.lock().unwrap() = None;
-            ui.set_search_text("".into());
-            refresh_view(&ui, &state);
+            open_entry(&ui, &state, &raw, true);
         });
-    }
-    // 点击路径栏中的某一段，直接跳到那一级
+    } // 点击路径栏中的某一段，直接跳到那一级
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_crumb_clicked(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let raw = path.to_string();
+            record_location(&state);
             *state.search.lock().unwrap() = String::new();
             *state.selected.lock().unwrap() = None;
             ui.set_search_text("".into());
@@ -1477,6 +1585,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         go_up_action(&ui, &state);
                     }
                 }
+                "back" | "alt-left" => go_back_action(&ui, &state),
+                "forward" | "alt-right" => go_forward_action(&ui, &state),
                 "refresh" => refresh_action(&ui, &state),
                 "escape" => {
                     if !state.search.lock().unwrap().trim().is_empty() {
@@ -1636,10 +1746,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // ---------- 系统文件拖放（Win32 WM_DROPFILES） ----------
     // Slint 1.19 的 winit 后端不处理资源管理器的文件拖放，这里对 HWND 安装 WM_DROPFILES 钩子。
     let (drop_tx, drop_rx): (mpsc::Sender<Vec<String>>, Receiver<Vec<String>>) = mpsc::channel();
+    let (nav_tx, nav_rx): (mpsc::Sender<String>, Receiver<String>) = mpsc::channel();
     #[cfg(windows)]
     {
         let ui_weak = ui.as_weak();
         let install_tx = drop_tx.clone();
+        win_drop::set_nav_channel(nav_tx);
         slint::Timer::single_shot(Duration::from_millis(150), move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             match win_drop::hwnd_of(&ui.window()) {
@@ -1670,10 +1782,20 @@ fn main() -> Result<(), slint::PlatformError> {
                         let path = PathBuf::from(first);
                         println!("{}", redact::log_line("收到拖放文件", Some(&path)));
                         if let Some(ui) = ui_weak.upgrade() {
+                            record_location(&state);
                             *state.password.lock().unwrap() = None;
                             *state.auto_dest.lock().unwrap() = None;
                             *state.archive.lock().unwrap() = Some(path.clone());
                             open_archive(&ui, &state, path);
+                        }
+                    }
+                }
+                while let Ok(dir) = nav_rx.try_recv() {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        match dir.as_str() {
+                            "back" => go_back_action(&ui, &state),
+                            "forward" => go_forward_action(&ui, &state),
+                            _ => {}
                         }
                     }
                 }

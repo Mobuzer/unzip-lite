@@ -972,6 +972,12 @@ export component AppWindow inherits Window {
             } else if (event.text == Key.DownArrow) {
                 root.nav-key("down");
                 return accept;
+            } else if (event.text == Key.LeftArrow && event.modifiers.alt) {
+                root.nav-key("alt-left");
+                return accept;
+            } else if (event.text == Key.RightArrow && event.modifiers.alt) {
+                root.nav-key("alt-right");
+                return accept;
             } else if (event.text == Key.RightArrow) {
                 root.nav-key("right");
                 return accept;
