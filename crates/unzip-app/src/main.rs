@@ -1511,6 +1511,14 @@ struct AppState {
     extract_subfolder: Arc<Mutex<bool>>,
     /// 列表是否使用详细信息视图（保存在本机设置文件）。
     detail_view: Arc<Mutex<bool>>,
+    /// 默认同名文件处理策略："ask"（每次询问）/ "rename"（自动保留两份）/ "skip"（自动跳过）。
+    conflict_default: Arc<Mutex<String>>,
+    /// 解压完成后是否自动打开目标文件夹。
+    auto_open_folder: Arc<Mutex<bool>>,
+    /// 压缩包内文件预览的请求序号：快速切换选中项时丢弃迟到的预览结果。
+    preview_seq: Arc<AtomicU64>,
+    /// 当前预览解出的临时文件，切换预览或关闭时及时清理。
+    preview_temp_file: Arc<Mutex<Option<PathBuf>>>,
     /// 上一次选择解压位置的父目录，下次打开文件夹选择框时从这里开始。
     last_extract_dir: Arc<Mutex<Option<PathBuf>>>,
     /// 上一次打开压缩包所在目录，下次「打开」对话框从这里开始。
@@ -1534,6 +1542,8 @@ struct WindowGeometry {
 struct LoadedSettings {
     subfolder: bool,
     detail_view: bool,
+    conflict_default: String,
+    auto_open_folder: bool,
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
@@ -1551,6 +1561,8 @@ fn load_settings_file() -> LoadedSettings {
     let mut out = LoadedSettings {
         subfolder: true,
         detail_view: false,
+        conflict_default: "ask".to_string(),
+        auto_open_folder: false,
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
@@ -1570,6 +1582,13 @@ fn load_settings_file() -> LoadedSettings {
                     out.subfolder = v.trim() != "0";
                 } else if let Some(v) = line.strip_prefix("detail_view=") {
                     out.detail_view = v.trim() == "1";
+                } else if let Some(v) = line.strip_prefix("conflict_policy=") {
+                    let v = v.trim();
+                    if v == "rename" || v == "skip" || v == "ask" {
+                        out.conflict_default = v.to_string();
+                    }
+                } else if let Some(v) = line.strip_prefix("auto_open_folder=") {
+                    out.auto_open_folder = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -1630,13 +1649,17 @@ fn save_settings_file(state: &AppState) {
     }
     let sub = *state.extract_subfolder.lock().unwrap();
     let detail = *state.detail_view.lock().unwrap();
+    let conflict_default = state.conflict_default.lock().unwrap().clone();
+    let auto_open = *state.auto_open_folder.lock().unwrap();
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
+        conflict_default,
+        if auto_open { 1 } else { 0 },
         last,
         last_open
     );
@@ -1670,6 +1693,8 @@ impl AppState {
         let loaded = load_settings_file();
         let subfolder = loaded.subfolder;
         let detail_view = loaded.detail_view;
+        let conflict_default = loaded.conflict_default;
+        let auto_open_folder = loaded.auto_open_folder;
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
@@ -1706,6 +1731,10 @@ impl AppState {
             sort_desc: Arc::new(Mutex::new(false)),
             extract_subfolder: Arc::new(Mutex::new(subfolder)),
             detail_view: Arc::new(Mutex::new(detail_view)),
+            conflict_default: Arc::new(Mutex::new(conflict_default)),
+            auto_open_folder: Arc::new(Mutex::new(auto_open_folder)),
+            preview_seq: Arc::new(AtomicU64::new(0)),
+            preview_temp_file: Arc::new(Mutex::new(None)),
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
@@ -2036,6 +2065,8 @@ fn entry_indices_for_selection(entries: &[formats::EntryInfo], selected: &[Strin
 
 /// 本机磁盘浏览模式下的界面刷新：左侧盘符列表 + 右侧当前目录内容。
 fn refresh_local_view(ui: &AppWindow, state: &AppState) {
+    hide_preview(ui, state);
+    refresh_destination_menu(ui, state);
     let dir = state.local_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
     let expanded = state.local_tree_expanded.lock().unwrap().clone();
@@ -2083,6 +2114,8 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
 
 /// 按当前文件夹/搜索词刷新目录树、面包屑和文件列表。
 fn refresh_view(ui: &AppWindow, state: &AppState) {
+    hide_preview(ui, state);
+    refresh_destination_menu(ui, state);
     let entries = state.entries_all.lock().unwrap().clone();
     let dir = state.current_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
@@ -2382,8 +2415,22 @@ fn archive_kind_label(path: &Path) -> String {
 /// 生成压缩包信息条：格式 · 文件数 · 文件夹数 · 加密数 · 解压后 · 压缩后 · 压缩率。
 fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
     let files: Vec<&formats::EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
-    let dirs = entries.iter().filter(|e| e.is_dir).count();
+    // 有些格式（例如系统压缩生成的 ZIP）不单独记录文件夹条目，按路径前缀补算，避免信息条显示“0 个文件夹”。
+    let mut dir_set: HashSet<String> = HashSet::new();
+    for e in entries {
+        let n = normalize_entry_name(&e.name);
+        if n.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = n.split('/').filter(|s| !s.is_empty()).collect();
+        let limit = if e.is_dir { parts.len() } else { parts.len().saturating_sub(1) };
+        for i in 1..=limit {
+            dir_set.insert(parts[..i].join("/"));
+        }
+    }
+    let dirs = dir_set.len();
     let encrypted = files.iter().filter(|e| e.encrypted).count();
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let unpacked: u64 = files
         .iter()
         .filter(|e| e.size_known)
@@ -2393,21 +2440,27 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
     let unpacked_text = if files.is_empty() {
         "0 B".to_string()
     } else if any_unknown && unpacked == 0 {
-        "未知".to_string()
+        if file_len > 0 {
+            format!("未知（压缩包 {}）", format_size(file_len))
+        } else {
+            "未知".to_string()
+        }
     } else if any_unknown {
         format!("≥ {}", format_size(unpacked))
     } else {
         format_size(unpacked)
     };
 
-    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let packed = packed_bytes_from_entries(path, entries);
     let packed_text = if packed > 0 {
         format_size(packed)
+    } else if file_len > 0 {
+        // 单文件流（如 .gz）可能拿不到条目级压缩后大小，用压缩包实际字节数兜底，避免显示成 0 B。
+        format_size(file_len)
     } else if files.is_empty() && file_len == 0 {
         "—".to_string()
     } else {
-        "0 B".to_string()
+        "未知".to_string()
     };
     let ratio_text = if !files.is_empty() && !any_unknown && unpacked > 0 && packed > 0 {
         format!("{:.1}%", packed as f64 * 100.0 / unpacked as f64)
@@ -2463,6 +2516,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_breadcrumb("正在读取…".into());
     ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
     ui.set_empty_text("正在读取压缩包…".into());
+    hide_preview(ui, state);
     clear_selected(state);
     ui.set_selected_path("".into());
     ui.set_can_go_up(false);
@@ -3246,17 +3300,23 @@ fn selection_click(ui: &AppWindow, state: &AppState, path: &str, ctrl: bool, shi
     let is_arc = local && p.is_file() && is_archive_file(p);
     ui.set_can_extract((local && is_arc) || !local);
     sync_selection_visual(ui, state);
+    let primary_is_dir = rows
+        .iter()
+        .find(|r| r.path == primary_path)
+        .map(|r| r.is_dir)
+        .unwrap_or(is_dir);
     if multi.is_empty() {
         ui.set_status_text("已取消选中".into());
     } else {
-        let primary_is_dir = rows
-            .iter()
-            .find(|r| r.path == primary_path)
-            .map(|r| r.is_dir)
-            .unwrap_or(is_dir);
         ui.set_status_text(
             selection_status_text(state, primary_path, primary_is_dir, is_arc, multi.len()).into(),
         );
+    }
+    refresh_destination_menu(ui, state);
+    if local || multi.len() != 1 || primary_is_dir {
+        hide_preview(ui, state);
+    } else if let Some(p) = primary.as_deref() {
+        request_preview(ui, state, p);
     }
 }
 
@@ -3312,6 +3372,248 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     clear_selected(state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewKind {
+    Image,
+    Text,
+}
+
+fn preview_kind_for(name: &str) -> Option<PreviewKind> {
+    let lower = name.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let Some((_, ext)) = file.rsplit_once('.') else {
+        return if file == "readme" {
+            Some(PreviewKind::Text)
+        } else {
+            None
+        };
+    };
+    match ext {
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" => Some(PreviewKind::Image),
+        "txt" | "log" | "md" | "json" | "xml" | "csv" | "ini" | "cfg" | "yaml" | "yml"
+        | "toml" | "nfo" => Some(PreviewKind::Text),
+        _ => None,
+    }
+}
+
+/// 关闭预览并清理上一次解出的临时文件。
+fn hide_preview(ui: &AppWindow, state: &AppState) {
+    state.preview_seq.fetch_add(1, Ordering::SeqCst);
+    if let Some(p) = state.preview_temp_file.lock().unwrap().take() {
+        if p.starts_with(preview_root()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    ui.set_preview_visible(false);
+    ui.set_preview_is_image(false);
+    ui.set_preview_text("".into());
+    ui.set_preview_title("".into());
+}
+
+fn show_preview_message(ui: &AppWindow, state: &AppState, title: &str, message: &str) {
+    hide_preview(ui, state);
+    ui.set_preview_title(title.into());
+    ui.set_preview_text(message.into());
+    ui.set_preview_is_image(false);
+    ui.set_preview_visible(true);
+}
+
+/// 选中压缩包里的图片/文本文件时，只解出这一个条目到临时目录做轻预览。
+fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
+    if *state.local_mode.lock().unwrap() {
+        hide_preview(ui, state);
+        return;
+    }
+    let Some(archive) = state.archive.lock().unwrap().clone() else {
+        hide_preview(ui, state);
+        return;
+    };
+    let wanted = normalize_entry_name(raw);
+    let entry = state
+        .entries_all
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| normalize_entry_name(&e.name) == wanted)
+        .cloned();
+    let Some(entry) = entry else {
+        hide_preview(ui, state);
+        return;
+    };
+    if entry.is_dir {
+        hide_preview(ui, state);
+        return;
+    }
+    let name = normalize_entry_name(&entry.name);
+    let Some(kind) = preview_kind_for(&name) else {
+        hide_preview(ui, state);
+        return;
+    };
+    let short_name = name.rsplit('/').next().unwrap_or(&name).to_string();
+    let title = if entry.size_known {
+        format!("预览：{}（{}）", short_name, format_size(entry.size))
+    } else {
+        format!("预览：{}", short_name)
+    };
+    if entry.encrypted {
+        show_preview_message(
+            ui,
+            state,
+            &title,
+            "加密文件不自动预览。\n\n双击这个文件，输入密码后可以用系统默认程序打开。",
+        );
+        return;
+    }
+    if !entry.size_known {
+        show_preview_message(
+            ui,
+            state,
+            &title,
+            "这个文件大小未知，不自动预览。\n\n双击这个文件可用系统默认程序打开。",
+        );
+        return;
+    }
+    if entry.size > 10 * 1024 * 1024 {
+        show_preview_message(
+            ui,
+            state,
+            &title,
+            "文件大于 10 MB，不自动预览。\n\n双击这个文件可用系统默认程序打开。",
+        );
+        return;
+    }
+
+    hide_preview(ui, state);
+    let seq = state.preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    ui.set_preview_title(title.into());
+    ui.set_preview_text("正在准备预览…".into());
+    ui.set_preview_is_image(false);
+    ui.set_preview_visible(true);
+
+    let weak = ui.as_weak();
+    let state2 = state.clone();
+    let manual_pw = state.password.lock().unwrap().clone();
+    let encoding = *state.name_encoding.lock().unwrap();
+    let entries_snapshot = state.entries_all.lock().unwrap().clone();
+    let index = entry.index;
+    std::thread::spawn(move || {
+        let dest = preview_dir_for(&archive);
+        let _ = std::fs::create_dir_all(&dest);
+        let picked = [index];
+        let mut opts = ExtractOptions::new(&dest);
+        opts.overwrite = OverwritePolicy::Overwrite;
+        opts.password = manual_pw.as_deref();
+        opts.selected = Some(&picked);
+        opts.name_encoding = encoding;
+        let result = extract_archive_auto(&archive, &opts, &entries_snapshot, None);
+        let target = dest.join(&name);
+        let mut text = String::new();
+        let mut image: Option<PathBuf> = None;
+        match result {
+            Ok(_) => match kind {
+                PreviewKind::Image => {
+                    if target.is_file() {
+                        image = Some(target.clone());
+                    } else {
+                        text = "找不到预览文件，双击可用系统默认程序打开。".to_string();
+                    }
+                }
+                PreviewKind::Text => {
+                    let raw_bytes = std::fs::read(&target).unwrap_or_default();
+                    let _ = std::fs::remove_file(&target);
+                    let slice = if raw_bytes.len() > 64 * 1024 {
+                        &raw_bytes[..64 * 1024]
+                    } else {
+                        &raw_bytes[..]
+                    };
+                    let content = match std::str::from_utf8(slice) {
+                        Ok(s) => s.trim_start_matches('\u{FEFF}').to_string(),
+                        Err(e) if e.error_len().is_none() => {
+                            String::from_utf8_lossy(slice)
+                                .trim_start_matches('\u{FEFF}')
+                                .to_string()
+                        }
+                        Err(_) => encoding_rs::GBK
+                            .decode(slice)
+                            .0
+                            .trim_start_matches('\u{FEFF}')
+                            .to_string(),
+                    };
+                    if content.contains('\0') {
+                        text = "这个文件看起来不是纯文本，双击可打开查看。".to_string();
+                    } else {
+                        let preview = content
+                            .lines()
+                            .take(20)
+                            .map(|line| {
+                                let line = line.trim_end_matches('\r');
+                                let mut out = String::new();
+                                for (i, ch) in line.chars().enumerate() {
+                                    if i >= 200 {
+                                        out.push('…');
+                                        break;
+                                    }
+                                    out.push(ch);
+                                }
+                                out
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        text = if preview.trim().is_empty() {
+                            "（空文件）".to_string()
+                        } else {
+                            preview
+                        };
+                    }
+                }
+            },
+            Err(e) => {
+                text = format!("无法预览：{e}\n\n双击这个文件可用系统默认程序打开。");
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                if let Some(p) = image {
+                    if p.starts_with(preview_root()) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                return;
+            };
+            if state2.preview_seq.load(Ordering::SeqCst) != seq {
+                if let Some(p) = image {
+                    if p.starts_with(preview_root()) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                return;
+            }
+            if let Some(p) = image {
+                match slint::Image::load_from_path(&p) {
+                    Ok(img) => {
+                        *state2.preview_temp_file.lock().unwrap() = Some(p);
+                        ui.set_preview_image(img);
+                        ui.set_preview_is_image(true);
+                        ui.set_preview_text("".into());
+                    }
+                    Err(_) => {
+                        if p.starts_with(preview_root()) {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        ui.set_preview_is_image(false);
+                        ui.set_preview_text(
+                            "这个图片格式暂时不能预览，双击可用系统默认程序打开。".into(),
+                        );
+                    }
+                }
+            } else {
+                ui.set_preview_is_image(false);
+                ui.set_preview_text(text.into());
+            }
+        });
+    });
 }
 
 /// 双击压缩包里的普通文件：解压该条目到临时目录，再用系统默认程序打开。
@@ -3612,19 +3914,228 @@ fn pick_extract_dest(state: &AppState, path: &Path, subfolder: bool) -> Option<P
     })
 }
 
+/// 压缩包所在目录；没有父目录时退回当前目录。
+fn archive_parent_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// “解压到这里”的目标目录：勾选“单独的文件夹”时放在压缩包旁边的同名文件夹，
 /// 未勾选时才直接放到压缩包所在目录。
 fn extract_here_dest(path: &Path, subfolder: bool) -> PathBuf {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let parent = archive_parent_dir(path);
     if subfolder {
         parent.join(archive_stem(path))
     } else {
         parent
     }
+}
+
+/// 给定目标父目录，按“解压到单独的文件夹”勾选状态得到最终解压目录。
+fn dest_with_subfolder(base: &Path, archive: &Path, subfolder: bool) -> PathBuf {
+    if subfolder {
+        base.join(archive_stem(archive))
+    } else {
+        base.to_path_buf()
+    }
+}
+
+/// 常见文件夹（桌面/下载/文档）的路径。
+fn shell_folder_path(label: &str, fallback_name: &str) -> Option<PathBuf> {
+    if let Some((p, _)) = today_scan_roots()
+        .into_iter()
+        .find(|(_, l)| *l == label)
+    {
+        return Some(p);
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|base| base.join(fallback_name))
+        .filter(|p| p.is_dir())
+}
+
+/// 解析「全部解压」菜单里的常用目标文件夹；不可用时返回 None。
+fn resolve_dest_base(action: &str, state: &AppState, archive: &Path) -> Option<PathBuf> {
+    match action {
+        "desktop" => shell_folder_path("桌面", "Desktop"),
+        "downloads" => shell_folder_path("下载", "Downloads"),
+        "documents" => shell_folder_path("文档", "Documents"),
+        "last" => state
+            .last_extract_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|p| p.is_dir()),
+        "archive" => {
+            let parent = archive_parent_dir(archive);
+            if parent.is_dir() {
+                Some(parent)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 智能解压到此处：只有一个顶层文件夹时直接解到当前目录，避免多套一层；
+/// 多个顶层文件/文件夹或单文件时，自动建同名文件夹。
+fn smart_extract_here_dest(path: &Path, entries: &[formats::EntryInfo]) -> PathBuf {
+    let parent = archive_parent_dir(path);
+    let mut roots: HashSet<String> = HashSet::new();
+    let mut root_file = false;
+    let mut has_nested = false;
+    for e in entries {
+        let n = normalize_entry_name(&e.name);
+        if n.is_empty() {
+            continue;
+        }
+        let mut parts = n.split('/').filter(|s| !s.is_empty());
+        let Some(first) = parts.next() else { continue };
+        roots.insert(first.to_string());
+        if parts.next().is_some() {
+            has_nested = true;
+        } else if !e.is_dir {
+            root_file = true;
+        }
+    }
+    if roots.len() == 1 && !root_file {
+        let only = roots.into_iter().next().unwrap_or_default();
+        let explicit_dir = entries.iter().any(|e| {
+            e.is_dir && normalize_entry_name(&e.name).as_str() == only.as_str()
+        });
+        if explicit_dir || has_nested {
+            return parent;
+        }
+    }
+    parent.join(archive_stem(path))
+}
+
+/// 从设置里读取同名文件默认处理策略。
+fn conflict_policy_from_state(state: &AppState) -> OverwritePolicy {
+    match state.conflict_default.lock().unwrap().as_str() {
+        "rename" => OverwritePolicy::Rename,
+        "skip" => OverwritePolicy::Skip,
+        _ => OverwritePolicy::Ask,
+    }
+}
+
+/// 刷新工具栏「全部解压」「解压到这里」的下拉菜单和复选框旁的结果提示。
+fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
+    let archive = current_archive(state);
+    let subfolder = *state.extract_subfolder.lock().unwrap();
+    let mut items: Vec<ActionItem> = Vec::new();
+    if let Some(ref archive) = archive {
+        let destinations: [(&str, &str); 5] = [
+            ("desktop", "桌面"),
+            ("downloads", "下载"),
+            ("documents", "文档"),
+            ("last", "上次解压位置"),
+            ("archive", "压缩包所在文件夹"),
+        ];
+        for (action, label) in destinations {
+            if let Some(base) = resolve_dest_base(action, state, archive) {
+                let target = dest_with_subfolder(&base, archive, subfolder);
+                items.push(ActionItem {
+                    label: label.into(),
+                    detail: format!("→ {}", target.display()).into(),
+                    action: action.into(),
+                    checked: false,
+                    sep: false,
+                });
+            }
+        }
+        items.push(ActionItem {
+            label: "选择其他位置…".into(),
+            detail: "打开文件夹选择窗口，自己选位置".into(),
+            action: "pick".into(),
+            checked: false,
+            sep: false,
+        });
+        items.push(ActionItem {
+            label: "".into(),
+            detail: "".into(),
+            action: "".into(),
+            checked: false,
+            sep: true,
+        });
+        let policy = state.conflict_default.lock().unwrap().clone();
+        for (action, label, key) in [
+            ("policy-ask", "同名文件：每次询问（推荐）", "ask"),
+            ("policy-rename", "同名文件：自动保留两份", "rename"),
+            ("policy-skip", "同名文件：自动跳过", "skip"),
+        ] {
+            items.push(ActionItem {
+                label: label.into(),
+                detail: "".into(),
+                action: action.into(),
+                checked: policy == key,
+                sep: false,
+            });
+        }
+        items.push(ActionItem {
+            label: "".into(),
+            detail: "".into(),
+            action: "".into(),
+            checked: false,
+            sep: true,
+        });
+        let auto_open = *state.auto_open_folder.lock().unwrap();
+        items.push(ActionItem {
+            label: "解压完成后打开文件夹".into(),
+            detail: "".into(),
+            action: "toggle-autoopen".into(),
+            checked: auto_open,
+            sep: false,
+        });
+
+        let here_dest = extract_here_dest(archive, subfolder);
+        let here_hint = if subfolder {
+            format!(
+                "「解压到这里」→ 当前文件夹\\{}\\",
+                archive_stem(archive)
+            )
+        } else {
+            "「解压到这里」→ 直接放在当前文件夹".to_string()
+        };
+        ui.set_extract_here_hint(here_hint.into());
+        ui.set_here_items(ModelRc::new(VecModel::from(vec![
+            ActionItem {
+                label: "按当前设置解压到这里".into(),
+                detail: format!("→ {}", here_dest.display()).into(),
+                action: "here-normal".into(),
+                checked: false,
+                sep: false,
+            },
+            ActionItem {
+                label: "智能解压到此处".into(),
+                detail: "只有一个顶层文件夹时直接展开，多文件自动建同名文件夹".into(),
+                action: "here-smart".into(),
+                checked: false,
+                sep: false,
+            },
+        ])));
+    } else {
+        ui.set_extract_here_hint("".into());
+        ui.set_here_items(ModelRc::new(VecModel::from(Vec::<ActionItem>::new())));
+    }
+    let height: f32 = items
+        .iter()
+        .map(|it| {
+            if it.sep {
+                9.0
+            } else if !it.detail.is_empty() {
+                42.0
+            } else {
+                28.0
+            }
+        })
+        .sum::<f32>()
+        + 6.0;
+    ui.set_dest_menu_height(height.max(12.0));
+    ui.set_dest_items(ModelRc::new(VecModel::from(items)));
 }
 
 /// 点“全部解压”：选位置（默认放进与压缩包同名的单独文件夹），然后开始解压。
@@ -3722,6 +4233,7 @@ fn start_extract(
     let candidates = vault_candidates(state);
     let encoding = *state.name_encoding.lock().unwrap();
     let entries_snapshot = state.entries_all.lock().unwrap().clone();
+    let default_policy = conflict_policy_from_state(state);
     let dest_existed = dest.exists();
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
@@ -3758,9 +4270,13 @@ fn start_extract(
                 });
             }
             let mut opts = ExtractOptions::new(&dest);
-            opts.overwrite = OverwritePolicy::Ask;
+            opts.overwrite = default_policy;
             opts.password = cand.as_deref();
-            opts.conflict_resolver = Some(&conflict_resolver);
+            opts.conflict_resolver = if default_policy == OverwritePolicy::Ask {
+                Some(&conflict_resolver)
+            } else {
+                None
+            };
             opts.name_encoding = encoding;
             if let Some(sel) = selected.as_deref() {
                 opts.selected = Some(sel);
@@ -4582,7 +5098,12 @@ fn handle_extract_result(
             if s.files_skipped > 0 {
                 msg.push_str(&format!("\n\n另有 {} 个条目被跳过。", s.files_skipped));
             }
-            show_info_with_folder(ui, state, "解压完成", &msg, &dest);
+            refresh_destination_menu(ui, state);
+            if *state.auto_open_folder.lock().unwrap() {
+                open_folder_in_explorer(&dest);
+            } else {
+                show_info_with_folder(ui, state, "解压完成", &msg, &dest);
+            }
         }
         Err(UnzipError::PasswordRequired) => {
             *state.password.lock().unwrap() = None;
@@ -4772,13 +5293,18 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
             let mut auto_idx = 0usize;
             let mut auto_notified = false;
             let mut user_attempts = 0u32;
+            let batch_policy = conflict_policy_from_state(&state2);
             let outcome: Result<formats::ExtractSummary, UnzipError> = loop {
                 if cancel.load(Ordering::Relaxed) {
                     break Err(UnzipError::Cancelled);
                 }
                 let mut opts = ExtractOptions::new(&item.dest);
-                opts.overwrite = OverwritePolicy::Ask;
-                opts.conflict_resolver = Some(&conflict_resolver);
+                opts.overwrite = batch_policy;
+                opts.conflict_resolver = if batch_policy == OverwritePolicy::Ask {
+                    Some(&conflict_resolver)
+                } else {
+                    None
+                };
                 opts.password = password.as_deref();
                 opts.name_encoding = encoding;
                 let mut last_update = Instant::now() - Duration::from_secs(1);
@@ -5209,11 +5735,109 @@ fn main() -> Result<(), slint::PlatformError> {
     let start_mode = parse_args();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
+    refresh_destination_menu(&ui, &state);
     {
+        let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_subfolder_toggled(move |v| {
             *state.extract_subfolder.lock().unwrap() = v;
             save_settings_file(&state);
+            if let Some(ui) = ui_weak.upgrade() {
+                refresh_destination_menu(&ui, &state);
+            }
+        });
+    }
+    // 「全部解压」下拉菜单：常用位置、同名文件默认处理、完成后打开文件夹
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_dest_action_requested(move |action| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let action = action.to_string();
+            match action.as_str() {
+                "policy-ask" | "policy-rename" | "policy-skip" => {
+                    let key = action.trim_start_matches("policy-");
+                    *state.conflict_default.lock().unwrap() = key.to_string();
+                    save_settings_file(&state);
+                    refresh_destination_menu(&ui, &state);
+                    let label = match key {
+                        "rename" => "自动保留两份",
+                        "skip" => "自动跳过同名文件",
+                        _ => "每次询问",
+                    };
+                    ui.set_status_text(format!("同名文件默认处理：{label}").into());
+                }
+                "toggle-autoopen" => {
+                    let next = {
+                        let mut guard = state.auto_open_folder.lock().unwrap();
+                        *guard = !*guard;
+                        *guard
+                    };
+                    save_settings_file(&state);
+                    refresh_destination_menu(&ui, &state);
+                    ui.set_status_text(
+                        if next {
+                            "解压完成后会自动打开文件夹"
+                        } else {
+                            "解压完成后不再自动打开文件夹"
+                        }
+                        .into(),
+                    );
+                }
+                "pick" => {
+                    let sub = *state.extract_subfolder.lock().unwrap();
+                    choose_and_extract(&ui, &state, sub);
+                }
+                "desktop" | "downloads" | "documents" | "last" | "archive" => {
+                    let Some(archive) = current_archive(&state) else {
+                        return;
+                    };
+                    let Some(base) = resolve_dest_base(action.as_str(), &state, &archive) else {
+                        ui.set_status_text("这个位置现在不可用，请选择其他位置".into());
+                        refresh_destination_menu(&ui, &state);
+                        return;
+                    };
+                    *state.last_extract_dir.lock().unwrap() = Some(base.clone());
+                    save_settings_file(&state);
+                    let sub = *state.extract_subfolder.lock().unwrap();
+                    let dest = dest_with_subfolder(&base, &archive, sub);
+                    start_extract(&ui, &state, archive, dest, None);
+                }
+                _ => {}
+            }
+        });
+    }
+    // 「解压到这里」下拉菜单：按当前设置 / 智能解压
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_here_action_requested(move |action| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(path) = current_archive(&state) else {
+                return;
+            };
+            match action.as_str() {
+                "here-normal" => {
+                    let dest = extract_here_dest(&path, ui.get_extract_subfolder());
+                    start_extract(&ui, &state, path, dest, None);
+                }
+                "here-smart" => {
+                    let entries = state.entries_all.lock().unwrap().clone();
+                    let dest = smart_extract_here_dest(&path, &entries);
+                    start_extract(&ui, &state, path, dest, None);
+                }
+                _ => {}
+            }
+        });
+    }
+    // 关闭压缩包内图片/文本轻预览
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_preview_close_requested(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                hide_preview(&ui, &state);
+            }
         });
     }
     {
@@ -6650,7 +7274,13 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
 
-    ui.run()
+    let result = ui.run();
+    if let Some(p) = state.preview_temp_file.lock().unwrap().take() {
+        if p.starts_with(preview_root()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -6795,6 +7425,53 @@ mod tests {
             extract_here_dest(Path::new("C:/下载/备份.tar.gz"), true),
             PathBuf::from("C:/下载/备份")
         );
+    }
+
+    #[test]
+    fn smart_extract_avoids_double_folder_for_single_top_dir() {
+        let archive = Path::new("C:/下载/demo.zip");
+        let entries = vec![
+            entry("report/", true, 0),
+            entry("report/notes.txt", false, 37),
+        ];
+        assert_eq!(
+            smart_extract_here_dest(archive, &entries),
+            PathBuf::from("C:/下载")
+        );
+        // 没有显式目录条目、只有嵌套文件时，也识别为单个顶层文件夹
+        let implicit = vec![entry("report/notes.txt", false, 37)];
+        assert_eq!(
+            smart_extract_here_dest(archive, &implicit),
+            PathBuf::from("C:/下载")
+        );
+        // 多个顶层文件时自动建同名文件夹，避免散落
+        let multiple = vec![entry("a.txt", false, 3), entry("b.txt", false, 3)];
+        assert_eq!(
+            smart_extract_here_dest(archive, &multiple),
+            PathBuf::from("C:/下载/demo")
+        );
+    }
+
+    #[test]
+    fn summary_never_shows_zero_packed_for_nonempty_gz_and_counts_implicit_dirs() {
+        let dir = std::env::temp_dir().join(format!("unziplite_summary_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gz = dir.join("single_hello.txt.gz");
+        std::fs::write(&gz, vec![0u8; 67]).unwrap();
+        let mut f = entry("single_hello.txt", false, 34);
+        f.size_known = false;
+        f.size = 0;
+        let meta = archive_summary_meta(&gz, &[f]);
+        assert!(meta.contains("压缩后 67 B"), "{meta}");
+        assert!(!meta.contains("压缩后 0 B"), "{meta}");
+        assert!(meta.contains("未知（压缩包 67 B）"), "{meta}");
+
+        let zip = dir.join("implicit.zip");
+        std::fs::write(&zip, vec![0u8; 100]).unwrap();
+        let meta = archive_summary_meta(&zip, &[entry("report/notes.txt", false, 37)]);
+        assert!(meta.contains("1 个文件夹"), "{meta}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
