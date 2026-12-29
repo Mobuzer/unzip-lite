@@ -4,7 +4,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum UnzipError {
     #[error("读写文件失败：{0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     #[error("不支持的压缩格式")]
     UnsupportedFormat,
@@ -32,4 +32,39 @@ pub enum UnzipError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl From<std::io::Error> for UnzipError {
+    fn from(e: std::io::Error) -> Self {
+        let raw = e.raw_os_error().unwrap_or(0);
+        // Windows: 112=磁盘空间不足，39=磁盘已满，5=拒绝访问；Linux: 28=设备无剩余空间
+        if raw == 112 || raw == 39 || raw == 28 {
+            return UnzipError::Other("磁盘空间不足，请清理目标磁盘后重试".to_string());
+        }
+        if raw == 5 {
+            return UnzipError::Other(
+                "没有权限访问文件或目标位置，请检查权限或换一个保存位置".to_string(),
+            );
+        }
+        UnzipError::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_disk_full_maps_to_chinese() {
+        for code in [112, 39, 28] {
+            let e: UnzipError = std::io::Error::from_raw_os_error(code).into();
+            assert!(e.to_string().contains("磁盘空间不足"), "code {code}: {e}");
+        }
+    }
+
+    #[test]
+    fn io_permission_denied_maps_to_chinese() {
+        let e: UnzipError = std::io::Error::from_raw_os_error(5).into();
+        assert!(e.to_string().contains("没有权限"), "{e}");
+    }
 }

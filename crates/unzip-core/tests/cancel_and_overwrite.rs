@@ -67,6 +67,12 @@ fn cancel_stops_within_one_second() {
         "取消后应在 1 秒内停止，实际 {:?}",
         elapsed_after_cancel
     );
+    // 取消后不能留下半截目标文件或临时文件
+    assert!(!dest.join("big.bin").exists(), "取消后不应留下半截 big.bin");
+    if let Ok(rd) = std::fs::read_dir(&dest) {
+        let leftovers: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
+        assert!(leftovers.is_empty(), "取消后目录应为空，实际还有：{leftovers:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -8,6 +8,9 @@ pub mod zip_fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PART_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use crate::encoding::NameEncoding;
 use crate::error::UnzipError;
@@ -133,6 +136,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
 
     let res: Result<Option<PathBuf>, UnzipError> = (|| {
         // 1) 依次拼出虚拟连续流；去掉首卷开头的 4 字节跨卷标记 PK\x07\x08。
+        let numbered_parts = numbered.len();
         let mut disks: Vec<PathBuf> = numbered.into_iter().map(|(_, p)| p).collect();
         disks.push(final_zip.to_path_buf());
         let mut base: Vec<u64> = Vec::with_capacity(disks.len());
@@ -225,6 +229,15 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
             return Err(UnzipError::Other(
                 "暂不支持中央目录跨多个分卷的 .z01 分卷".into(),
             ));
+        }
+        // 目录里只放了前几个分卷、后面的 .z02/.z03 缺失时，按卷号直接指出缺的是哪一个。
+        let disks_in_archive = disk_no.max(cd_disk) as usize + 1;
+        // 除 .z01/.z02/… 外，最后的 .zip 本身也是最后一卷。
+        if disks_in_archive > numbered_parts + 1 {
+            return Err(UnzipError::Other(format!(
+                "找不到分卷文件：缺少 {stem}.z{:02}",
+                numbered_parts + 1
+            )));
         }
         if 22 + comment_len > e.len() {
             return Err(corrupt("分卷 ZIP 的目录结尾不完整"));
@@ -637,6 +650,17 @@ pub(crate) struct ExtractSink<'a> {
     policy: OverwritePolicy,
     resolver: Option<&'a dyn Fn(&str) -> ConflictChoice>,
     pub summary: ExtractSummary,
+    pending_target: Option<PathBuf>,
+    pending_temp: Option<PathBuf>,
+}
+
+impl<'a> Drop for ExtractSink<'a> {
+    fn drop(&mut self) {
+        // 解压中途取消或失败时，不留下写到一半的文件；写一半的临时文件直接删掉。
+        if let Some(temp) = self.pending_temp.take() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
 }
 
 impl<'a> ExtractSink<'a> {
@@ -650,6 +674,8 @@ impl<'a> ExtractSink<'a> {
             policy,
             resolver,
             summary: ExtractSummary::default(),
+            pending_target: None,
+            pending_temp: None,
         }
     }
 
@@ -694,12 +720,42 @@ impl<'a> ExtractSink<'a> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(Some(std::fs::File::create(&target)?))
+        // 先写到同目录临时文件，完整写完后再改名成目标文件；
+        // 中途取消或出错时只会留下临时文件，由 Drop 删除，不会留下半截目标文件。
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".unziplite-part-{}-{seq}.tmp", std::process::id()));
+        let file = std::fs::File::create(&temp)?;
+        self.pending_target = Some(target);
+        self.pending_temp = Some(temp);
+        Ok(Some(file))
     }
 
-    pub fn finish_file(&mut self, bytes: u64) {
+    pub fn into_summary(mut self) -> ExtractSummary {
+        std::mem::take(&mut self.summary)
+    }
+
+    pub fn finish_file(&mut self, bytes: u64) -> Result<(), UnzipError> {
+        let (Some(target), Some(temp)) = (self.pending_target.take(), self.pending_temp.take())
+        else {
+            self.summary.files_written += 1;
+            self.summary.bytes_written += bytes;
+            return Ok(());
+        };
+        if let Err(e) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.into());
+        }
         self.summary.files_written += 1;
         self.summary.bytes_written += bytes;
+        Ok(())
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending_target = None;
+        if let Some(temp) = self.pending_temp.take() {
+            let _ = std::fs::remove_file(temp);
+        }
     }
 
     /// 把 reader 的内容写到该条目对应的文件里（带取消检查的分块复制）。
@@ -715,11 +771,13 @@ impl<'a> ExtractSink<'a> {
         };
         match copy_with_progress(reader, &mut out, progress, p) {
             Ok(n) => {
-                self.finish_file(n);
+                drop(out);
+                self.finish_file(n)?;
                 Ok(n)
             }
             Err(e) => {
                 drop(out);
+                self.discard_pending();
                 Err(e)
             }
         }

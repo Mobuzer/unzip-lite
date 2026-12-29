@@ -155,6 +155,37 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+/// `.z01/.z02/.../.zip` 分卷 ZIP 的总大小与分卷数；不是分卷或分卷不全时返回 None。
+fn z01_split_total_size(path: &Path) -> Option<(u64, usize)> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if !name.ends_with(".z01") {
+        return None;
+    }
+    let stem = &name[..name.len() - 4];
+    let parent = path.parent()?;
+    let mut total = 0u64;
+    let mut parts = 0usize;
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let lname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_zpart = lname.len() == stem.len() + 4
+            && lname.starts_with(stem)
+            && lname.as_bytes().get(stem.len()) == Some(&b'.')
+            && lname.as_bytes().get(stem.len() + 1) == Some(&b'z')
+            && lname.as_bytes()[stem.len() + 2..].iter().all(u8::is_ascii_digit);
+        if (is_zpart || lname == format!("{stem}.zip")) && entry.path().is_file() {
+            if let Ok(md) = entry.metadata() {
+                total = total.saturating_add(md.len());
+                parts += 1;
+            }
+        }
+    }
+    if parts > 1 {
+        Some((total, parts))
+    } else {
+        None
+    }
+}
+
 /// 从压缩包文件名得到“单独文件夹”的名字（去掉常见压缩后缀）。
 fn archive_stem(path: &Path) -> String {
     let name = path
@@ -768,10 +799,61 @@ struct AppState {
     /// 当前列表排序字段（"name" / "size"）与是否降序。
     sort_key: Arc<Mutex<String>>,
     sort_desc: Arc<Mutex<bool>>,
+    /// 是否记住「解压到单独的文件夹」勾选状态（保存在本机设置文件）。
+    extract_subfolder: Arc<Mutex<bool>>,
+    /// 上一次选择解压位置的父目录，下次打开文件夹选择框时从这里开始。
+    last_extract_dir: Arc<Mutex<Option<PathBuf>>>,
+}
+
+/// 本机简易设置：%APPDATA%\UnzipLite\settings.ini
+fn settings_file_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("UnzipLite").join("settings.ini"))
+}
+
+fn load_settings_file() -> (bool, Option<PathBuf>) {
+    let mut subfolder = true;
+    let mut last_dir = None;
+    if let Some(path) = settings_file_path() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("extract_subfolder=") {
+                    subfolder = v.trim() != "0";
+                } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        last_dir = Some(PathBuf::from(v));
+                    }
+                }
+            }
+        }
+    }
+    (subfolder, last_dir)
+}
+
+fn save_settings_file(state: &AppState) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let sub = *state.extract_subfolder.lock().unwrap();
+    let last = state
+        .last_extract_dir
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| p.to_string_lossy().replace(['\r', '\n'], ""))
+        .unwrap_or_default();
+    let text = format!("extract_subfolder={}\nlast_extract_dir={}\n", if sub { 1 } else { 0 }, last);
+    let _ = std::fs::write(path, text);
 }
 
 impl AppState {
     fn new() -> Self {
+        let (subfolder, last_dir) = load_settings_file();
         Self {
             archive: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
@@ -801,6 +883,8 @@ impl AppState {
             name_encoding: Arc::new(Mutex::new(None)),
             sort_key: Arc::new(Mutex::new("name".to_string())),
             sort_desc: Arc::new(Mutex::new(false)),
+            extract_subfolder: Arc::new(Mutex::new(subfolder)),
+            last_extract_dir: Arc::new(Mutex::new(last_dir)),
         }
     }
 }
@@ -1229,10 +1313,31 @@ fn open_about_dialog(ui: &AppWindow) {
     update_about_ui(ui, "");
     ui.set_info_visible(false);
     ui.set_password_visible(false);
+    set_window_ime(ui, true);
     ui.set_conflict_visible(false);
     ui.set_vault_visible(false);
     ui.set_about_visible(true);
 }
+
+#[cfg(windows)]
+fn set_window_ime(ui: &AppWindow, enabled: bool) {
+    use std::ffi::c_void;
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, flags: u32) -> i32;
+    }
+    if let Some(hwnd) = win_drop::hwnd_of(&ui.window()) {
+        // IACE_CHILDREN=1：只保留子窗口的输入法，主窗口停用输入法（密码框直接收键）
+        // IACE_DEFAULT=0x10：恢复默认输入法关联
+        let flags = if enabled { 0x0010 } else { 0x0001 };
+        unsafe {
+            ImmAssociateContextEx(hwnd as *mut c_void, std::ptr::null_mut(), flags);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_ime(_ui: &AppWindow, _enabled: bool) {}
 
 fn show_password_dialog(
     ui: &AppWindow,
@@ -1249,6 +1354,7 @@ fn show_password_dialog(
     // 手动输入的新密码默认勾选“保存到密码库”，验证成功后便于以后自动尝试；用户可取消勾选。
     ui.set_password_remember(true);
     ui.set_password_visible(true);
+    set_window_ime(ui, false);
     ui.set_info_visible(false);
     ui.set_vault_visible(false);
     ui.set_about_visible(false);
@@ -1269,6 +1375,7 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
     // 批量解压的密码请求：把密码（以及是否保存）交回后台线程重试，不走单文件解压流程
     if let Some(tx) = state.batch_password_reply.lock().unwrap().take() {
         ui.set_password_visible(false);
+        set_window_ime(ui, true);
         let _ = tx.send(Some(PasswordReply {
             password: pw.to_string(),
             remember,
@@ -1276,6 +1383,7 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
         return;
     }
     ui.set_password_visible(false);
+    set_window_ime(ui, true);
     *state.password.lock().unwrap() = Some(pw.to_string());
     *state.password_remember.lock().unwrap() = remember;
     let Some(pending) = state.pending.lock().unwrap().clone() else {
@@ -2005,8 +2113,20 @@ fn selection_status_text(
     format!("已选中：{name} · {hint}")
 }
 
+/// 有弹窗打开时，忽略从弹窗区域漏到后面列表的鼠标事件（输入框点选也会触发）。
+fn modal_blocking(ui: &AppWindow) -> bool {
+    ui.get_password_visible()
+        || ui.get_info_visible()
+        || ui.get_conflict_visible()
+        || ui.get_vault_visible()
+        || ui.get_about_visible()
+}
+
 /// 右侧列表单击：普通点击单选；Ctrl 切换单项；Shift 连选一段。
 fn selection_click(ui: &AppWindow, state: &AppState, path: &str, ctrl: bool, shift: bool) {
+    if modal_blocking(ui) {
+        return;
+    }
     let rows = visible_rows(state);
     let Some(idx) = rows.iter().position(|r| r.path == path) else {
         return;
@@ -2382,15 +2502,21 @@ fn go_forward_action(ui: &AppWindow, state: &AppState) {
     apply_location(ui, state, next);
 }
 /// 选解压目标位置：默认放进与压缩包同名的单独文件夹，取消勾选则直接放在所选目录。
-fn pick_extract_dest(path: &Path, subfolder: bool) -> Option<PathBuf> {
+fn pick_extract_dest(state: &AppState, path: &Path, subfolder: bool) -> Option<PathBuf> {
     // 自动化自测时可跳过系统文件夹选择框
     let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
         PathBuf::from(dir)
     } else {
-        rfd::FileDialog::new()
-            .set_title("选择解压到的位置")
-            .pick_folder()?
+        let mut dlg = rfd::FileDialog::new().set_title("选择解压到的位置");
+        if let Some(last) = state.last_extract_dir.lock().unwrap().clone() {
+            if last.is_dir() {
+                dlg = dlg.set_directory(last);
+            }
+        }
+        dlg.pick_folder()?
     };
+    *state.last_extract_dir.lock().unwrap() = Some(parent.clone());
+    save_settings_file(state);
     Some(if subfolder {
         parent.join(archive_stem(path))
     } else {
@@ -2403,7 +2529,7 @@ fn choose_and_extract(ui: &AppWindow, state: &AppState, subfolder: bool) {
     let Some(path) = current_archive(state) else {
         return;
     };
-    let Some(dest) = pick_extract_dest(&path, subfolder) else {
+    let Some(dest) = pick_extract_dest(state, &path, subfolder) else {
         return;
     };
     start_extract(ui, state, path, dest, None);
@@ -2423,7 +2549,7 @@ fn choose_and_extract_selected(ui: &AppWindow, state: &AppState, subfolder: bool
         ui.set_status_text("请先选中要解压的文件或文件夹".into());
         return;
     }
-    let Some(dest) = pick_extract_dest(&path, subfolder) else {
+    let Some(dest) = pick_extract_dest(state, &path, subfolder) else {
         return;
     };
     start_extract(ui, state, path, dest, Some(indices));
@@ -2459,6 +2585,7 @@ fn make_conflict_resolver(
                 ui.set_conflict_visible(true);
                 ui.set_info_visible(false);
                 ui.set_password_visible(false);
+                set_window_ime(&ui, true);
             }
         });
         if posted.is_err() {
@@ -2492,6 +2619,7 @@ fn start_extract(
     let candidates = vault_candidates(state);
     let encoding = *state.name_encoding.lock().unwrap();
     let entries_snapshot = state.entries_all.lock().unwrap().clone();
+    let dest_existed = dest.exists();
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
@@ -2590,6 +2718,10 @@ fn start_extract(
                     break;
                 }
             }
+        }
+        // 解压中途取消或失败：如果目标位置是本次新建的，整个删掉，不留半截文件或空目录
+        if result.is_err() && !dest_existed && dest.is_dir() {
+            let _ = std::fs::remove_dir_all(&dest);
         }
         match &result {
             Ok(s) => {
@@ -2731,6 +2863,7 @@ fn ask_batch_password(
             // 手动输入的密码默认勾选保存，验证成功后写入密码库，下次自动尝试
             ui.set_password_remember(true);
             ui.set_password_visible(true);
+            set_window_ime(&ui, false);
             ui.set_info_visible(false);
             ui.set_conflict_visible(false);
             ui.set_about_visible(false);
@@ -2753,6 +2886,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
     ui.set_progress(0.0);
     ui.set_info_visible(false);
     ui.set_password_visible(false);
+    set_window_ime(ui, true);
     ui.set_conflict_visible(false);
     ui.set_status_text(format!("正在批量解压（共 {total} 个压缩包）…").into());
 
@@ -3094,14 +3228,19 @@ fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
     let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
         PathBuf::from(dir)
     } else {
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("选择解压到的位置")
-            .pick_folder()
-        else {
+        let mut dlg = rfd::FileDialog::new().set_title("选择解压到的位置");
+        if let Some(last) = state.last_extract_dir.lock().unwrap().clone() {
+            if last.is_dir() {
+                dlg = dlg.set_directory(last);
+            }
+        }
+        let Some(dir) = dlg.pick_folder() else {
             return;
         };
         dir
     };
+    *state.last_extract_dir.lock().unwrap() = Some(parent.clone());
+    save_settings_file(state);
     let items: Vec<BatchItem> = archives
         .into_iter()
         .map(|archive| {
@@ -3206,6 +3345,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let state = AppState::new();
     cleanup_old_previews();
     let start_mode = parse_args();
+    ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
+    {
+        let state = state.clone();
+        ui.on_subfolder_toggled(move |v| {
+            *state.extract_subfolder.lock().unwrap() = v;
+            save_settings_file(&state);
+        });
+    }
 
     // 打开压缩包（文件选择框）
     {
@@ -3262,9 +3409,17 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        ui.on_password_ime_lock(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.get_password_visible() || ui.get_vault_visible() {
+                set_window_ime(&ui, false);
+            }
+        });
+        let ui_weak = ui.as_weak();
         ui.on_password_cancelled(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_password_visible(false);
+            set_window_ime(&ui, true);
             // 批量解压时点取消：只跳过当前这个压缩包
             if let Some(tx) = state.batch_password_reply.lock().unwrap().take() {
                 let _ = tx.send(None);
@@ -3339,11 +3494,50 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_vault_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             refresh_vault_ui(&ui, &state);
+            ui.set_vault_new_password("".into());
             ui.set_info_visible(false);
             ui.set_password_visible(false);
+            set_window_ime(&ui, true);
             ui.set_conflict_visible(false);
             ui.set_about_visible(false);
             ui.set_vault_visible(true);
+            set_window_ime(&ui, false);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_vault_add_manual(move |pw| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let pw = pw.to_string();
+            if pw.is_empty() {
+                ui.set_status_text("请输入要保存的密码".into());
+                return;
+            }
+            let snapshot = {
+                let mut list = state.saved_passwords.lock().unwrap();
+                if list.iter().any(|e| e.password == pw) {
+                    ui.set_status_text("这个密码已经在密码库里".into());
+                    return;
+                }
+                list.push(vault::VaultEntry {
+                    password: pw.clone(),
+                    source: "手动添加".to_string(),
+                });
+                list.clone()
+            };
+            match vault::save(&snapshot) {
+                Ok(()) => {
+                    refresh_vault_ui(&ui, &state);
+                    ui.set_vault_new_password("".into());
+                    ui.set_status_text("已添加到密码库".into());
+                }
+                Err(e) => {
+                    state.saved_passwords.lock().unwrap().pop();
+                    refresh_vault_ui(&ui, &state);
+                    ui.set_status_text(format!("密码库保存失败：{e}").into());
+                }
+            }
         });
     }
     {
@@ -3351,6 +3545,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_vault_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_vault_visible(false);
+                set_window_ime(&ui, true);
             }
         });
     }
@@ -3477,6 +3672,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_clear_selection(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) {
+                return;
+            }
             clear_selected(&state);
             refresh_action(&ui, &state);
         });
@@ -3486,6 +3684,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_open_row(move |path, is_dir| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) {
+                return;
+            }
             open_entry(&ui, &state, path.as_str(), is_dir);
         });
     }
@@ -3495,6 +3696,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_row_drag_requested(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) {
+                return;
+            }
             #[cfg(windows)]
             handle_row_drag(&ui, &state, path.as_str());
             #[cfg(not(windows))]
@@ -3509,6 +3713,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_ctx_menu_requested(move |path, is_dir, x, y| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) {
+                return;
+            }
             let raw = path.to_string();
             let local = *state.local_mode.lock().unwrap();
             let mut items: Vec<CtxItem> = Vec::new();
@@ -3727,6 +3934,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_nav_key(move |key| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if modal_blocking(&ui) {
+                return;
+            }
             let key = key.to_string();
             match key.as_str() {
                 "up" | "down" => {
@@ -3884,7 +4094,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let mut msg = format!("名称：{name}\n位置：{}", path.display());
-                if let Ok(md) = std::fs::metadata(&path) {
+                if let Some((total, parts)) = z01_split_total_size(&path) {
+                    msg.push_str(&format!(
+                        "\n大小：{}（{parts} 个分卷合计）",
+                        format_size(total)
+                    ));
+                } else if let Ok(md) = std::fs::metadata(&path) {
                     msg.push_str(&format!("\n大小：{}", format_size(md.len())));
                 }
                 let fmt = formats::detect_format(&path)

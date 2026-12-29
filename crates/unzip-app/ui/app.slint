@@ -138,7 +138,7 @@ component MonoLineEdit inherits Rectangle {
     in property <string> placeholder;
     in property <bool> password: false;
     callback edited(string);
-    callback accepted(string);
+    callback submitted(string);
 
     height: 30px;
     border-radius: 4px;
@@ -162,6 +162,7 @@ component MonoLineEdit inherits Rectangle {
         width: parent.width - 16px;
         height: parent.height;
         text <=> root.text;
+        single-line: true;
         input-type: root.password ? InputType.password : InputType.text;
         font-size: 12px;
         color: #111111;
@@ -170,7 +171,15 @@ component MonoLineEdit inherits Rectangle {
         horizontal-alignment: left;
         vertical-alignment: center;
         edited => { root.edited(ti.text); }
-        accepted => { root.accepted(ti.text); }
+        // 显式拦截回车：焦点在密码框里时 Slint 内置 accepted 没有触发，这里统一转发给业务回调
+        key-pressed(event) => {
+            if (event.text == Key.Return) {
+                root.submitted(ti.text);
+                return accept;
+            }
+            return reject;
+        }
+        accepted => { root.submitted(ti.text); }
     }
 }
 
@@ -179,6 +188,7 @@ component MonoCheckBox inherits Rectangle {
     in-out property <bool> checked;
     in property <string> text;
     in property <bool> enabled: true;
+    callback toggled(bool);
 
     width: 146px;
     height: 24px;
@@ -217,7 +227,7 @@ component MonoCheckBox inherits Rectangle {
     mcta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.checked = !root.checked; }
+        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
     }
 }
 
@@ -342,11 +352,13 @@ export component AppWindow inherits Window {
     in property <bool> vault-visible;
     in property <[VaultRow]> vault-used;
     in property <[VaultRow]> vault-saved;
+    in-out property <string> vault-new-password: "";
     callback vault-requested();
     callback vault-closed();
     callback vault-delete-saved(int);
     callback vault-copy-password(string);
     callback vault-clear-used();
+    callback vault-add-manual(string);
     // 同名文件冲突弹窗
     in property <bool> conflict-visible;
     in property <string> conflict-name;
@@ -366,8 +378,15 @@ export component AppWindow inherits Window {
     in property <bool> info-tall;
     // 解压选项：默认解压到单独的文件夹，避免文件散落
     in-out property <bool> extract-subfolder: true;
+    callback subfolder-toggled(bool);
     // 当前展开的菜单："", "file", "view", "help"
     in-out property <string> menu-open: "";
+    // 密码弹窗打开期间持续把窗口输入法锁到英文直通状态，避免中文输入法吞掉回车
+    Timer {
+        interval: 80ms;
+        running: root.password-visible || root.vault-visible;
+        triggered => { root.password-ime-lock(); }
+    }
     // 右键菜单
     in property <[CtxItem]> ctx-items;
     in-out property <bool> ctx-open: false;
@@ -382,6 +401,7 @@ export component AppWindow inherits Window {
     callback cancel-requested();
     callback password-confirmed(string);
     callback password-cancelled();
+    callback password-ime-lock();
     callback info-closed();
     callback enter-folder(string);
     callback go-up();
@@ -712,6 +732,7 @@ export component AppWindow inherits Window {
                 MonoCheckBox {
                     text: "解压到单独的文件夹";
                     checked <=> root.extract-subfolder;
+                    toggled(v) => { root.subfolder-toggled(v); }
                     enabled: !root.busy;
                 }
             }
@@ -1110,6 +1131,63 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 遮罩：密码弹窗 / 同名冲突弹窗 / 提示弹窗 / 密码库 ----------
+    // 键盘操作：↑↓ 选择，→/Enter 打开，←/Backspace 上一级，F5 刷新，Esc 取消选中
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (root.password-visible && event.text == Key.Return) {
+                root.password-confirmed(root.password-input);
+                return accept;
+            } else if (root.password-visible && event.text == Key.Escape) {
+                root.password-cancelled();
+                return accept;
+            } else if (event.text == Key.A && event.modifiers.control) {
+                root.nav-key("select-all");
+                return accept;
+            } else if (event.text == Key.C && event.modifiers.control) {
+                root.nav-key("copy-files");
+                return accept;
+            } else if (event.text == Key.UpArrow) {
+                root.nav-key("up");
+                return accept;
+            } else if (event.text == Key.DownArrow) {
+                root.nav-key("down");
+                return accept;
+            } else if (event.text == Key.LeftArrow && event.modifiers.alt) {
+                root.nav-key("alt-left");
+                return accept;
+            } else if (event.text == Key.RightArrow && event.modifiers.alt) {
+                root.nav-key("alt-right");
+                return accept;
+            } else if (event.text == Key.RightArrow) {
+                root.nav-key("right");
+                return accept;
+            } else if (event.text == Key.LeftArrow || event.text == Key.Backspace) {
+                root.nav-key("left");
+                return accept;
+            } else if (event.text == Key.Return) {
+                root.nav-key("enter");
+                return accept;
+            } else if (event.text == Key.F5) {
+                root.nav-key("refresh");
+                return accept;
+            } else if (event.text == Key.Escape) {
+                if (root.ctx-open) {
+                    root.ctx-open = false;
+                    return accept;
+                }
+                root.nav-key("escape");
+                return accept;
+            }
+            reject
+        }
+    }
+    // 弹窗关闭后把焦点还给键盘处理层，避免残留输入框焦点吞掉下一次点击
+    changed password-visible => { if (!root.password-visible && !root.vault-visible) { keys.focus(); } }
+    changed vault-visible => { if (!root.vault-visible && !root.password-visible) { keys.focus(); } }
     if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible || root.about-visible : Rectangle {
         background: #00000077;
         width: 100%;
@@ -1140,7 +1218,8 @@ export component AppWindow inherits Window {
                     password: !root.password-show;
                     placeholder: "请输入密码";
                     text <=> root.password-input;
-                    accepted(t) => { root.password-confirmed(t); }
+                    edited(t) => { root.password-input = t; }
+                    submitted(t) => { root.password-input = t; root.password-confirmed(t); }
                 }
                 HorizontalLayout {
                     spacing: 12px;
@@ -1327,7 +1406,7 @@ export component AppWindow inherits Window {
 
         if root.vault-visible : Rectangle {
             width: 580px;
-            height: 480px;
+            height: 600px;
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -1462,6 +1541,27 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                Rectangle {
+                    width: 100%;
+                    height: 36px;
+                    background: transparent;
+                    MonoLineEdit {
+                        x: 0;
+                        width: parent.width - 108px;
+                        height: 36px;
+                        placeholder: "输入要保存的密码";
+                        text <=> root.vault-new-password;
+                        submitted(t) => { root.vault-new-password = t; root.vault-add-manual(t); }
+                    }
+                    MonoButton {
+                        x: parent.width - 100px;
+                        y: 0;
+                        width: 100px;
+                        height: 36px;
+                        text: "添加到密码库";
+                        clicked => { root.vault-add-manual(root.vault-new-password); }
+                    }
+                }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     spacing: 8px;
@@ -1523,52 +1623,4 @@ export component AppWindow inherits Window {
         }
     }
 
-    // 键盘操作：↑↓ 选择，→/Enter 打开，←/Backspace 上一级，F5 刷新，Esc 取消选中
-    keys := FocusScope {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
-        key-pressed(event) => {
-            if (event.text == Key.A && event.modifiers.control) {
-                root.nav-key("select-all");
-                return accept;
-            } else if (event.text == Key.C && event.modifiers.control) {
-                root.nav-key("copy-files");
-                return accept;
-            } else if (event.text == Key.UpArrow) {
-                root.nav-key("up");
-                return accept;
-            } else if (event.text == Key.DownArrow) {
-                root.nav-key("down");
-                return accept;
-            } else if (event.text == Key.LeftArrow && event.modifiers.alt) {
-                root.nav-key("alt-left");
-                return accept;
-            } else if (event.text == Key.RightArrow && event.modifiers.alt) {
-                root.nav-key("alt-right");
-                return accept;
-            } else if (event.text == Key.RightArrow) {
-                root.nav-key("right");
-                return accept;
-            } else if (event.text == Key.LeftArrow || event.text == Key.Backspace) {
-                root.nav-key("left");
-                return accept;
-            } else if (event.text == Key.Return) {
-                root.nav-key("enter");
-                return accept;
-            } else if (event.text == Key.F5) {
-                root.nav-key("refresh");
-                return accept;
-            } else if (event.text == Key.Escape) {
-                if (root.ctx-open) {
-                    root.ctx-open = false;
-                    return accept;
-                }
-                root.nav-key("escape");
-                return accept;
-            }
-            reject
-        }
-    }
 }

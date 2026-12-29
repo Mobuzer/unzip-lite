@@ -21,6 +21,9 @@ fn map_zip_err(e: ZipError) -> UnzipError {
             UnzipError::PasswordRequired
         }
         ZipError::Io(io) => UnzipError::Io(io),
+        // 面向普通用户的坏包/截断包统一用中文，不把 zip 库的英文内部信息直接露在界面上
+        ZipError::InvalidArchive(_) => corrupt("不是有效的 ZIP 压缩包，文件可能已损坏或被截断"),
+        ZipError::CompressionMethodNotSupported(_) => corrupt("ZIP 使用了暂不支持的压缩方式"),
         other => corrupt(other),
     }
 }
@@ -39,9 +42,28 @@ fn entry_name(raw: &[u8], forced: Option<NameEncoding>) -> (String, Option<Strin
     (name, note)
 }
 
+fn refine_split_err(path: &Path, e: UnzipError) -> UnzipError {
+    let detail = match &e {
+        UnzipError::Corrupt(m) | UnzipError::Other(m) => m,
+        _ => return e,
+    };
+    if detail.contains("Multi-disk") {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return UnzipError::Other(format!(
+            "「{name}」是分卷压缩包的主文件，但缺少配套的 .z01/.z02 分卷；请把所有分卷放在同一文件夹后再打开"
+        ));
+    }
+    e
+}
+
 pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<EntryInfo>, UnzipError> {
     let file = File::open(path)?;
-    let zip = ZipArchive::new(file).map_err(map_zip_err)?;
+    let zip = ZipArchive::new(file)
+        .map_err(map_zip_err)
+        .map_err(|e| refine_split_err(path, e))?;
     let mut out = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let entry = zip.by_index_data(i).map_err(map_zip_err)?;
@@ -65,7 +87,9 @@ pub fn extract(
     progress: ProgressCallback,
 ) -> Result<ExtractSummary, UnzipError> {
     let file = File::open(path)?;
-    let mut zip = ZipArchive::new(file).map_err(map_zip_err)?;
+    let mut zip = ZipArchive::new(file)
+        .map_err(map_zip_err)
+        .map_err(|e| refine_split_err(path, e))?;
     let total = zip.len();
 
     // 先收集要处理的条目（序号 → 是否目录），文件总数用于进度条。
@@ -123,5 +147,5 @@ pub fn extract(
         progress(&p);
     }
 
-    Ok(sink.summary)
+    Ok(sink.into_summary())
 }

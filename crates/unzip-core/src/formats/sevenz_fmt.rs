@@ -152,7 +152,7 @@ pub fn extract(
         return Err(e);
     }
     match result {
-        Ok(()) => Ok(sink.summary),
+        Ok(()) => Ok(sink.into_summary()),
         Err(e) => {
             // 密码错误时，7z 解码层也可能在进入回调前就报错
             if any_encrypted {

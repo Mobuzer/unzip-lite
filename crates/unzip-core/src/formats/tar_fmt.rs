@@ -132,7 +132,7 @@ pub fn extract(
         progress(&p);
     }
 
-    Ok(sink.summary)
+    Ok(sink.into_summary())
 }
 
 /// 单文件流压缩包（GZ / BZ2 / XZ / ZST）的解压后文件名：去掉压缩后缀。
@@ -191,5 +191,5 @@ pub fn extract_single(
     sink.write_file(&name, &mut reader, progress, &mut p)?;
     p.files_done = 1;
     progress(&p);
-    Ok(sink.summary)
+    Ok(sink.into_summary())
 }

@@ -154,12 +154,13 @@ pub fn extract(
         let res = archive.extract(i, &mut writer);
         let cancelled = writer.cancelled;
         drop(writer);
+        drop(out);
         if cancelled {
             return Err(UnzipError::Cancelled);
         }
         match res {
             Ok(bytes) => {
-                sink.finish_file(bytes);
+                sink.finish_file(bytes)?;
                 p.files_done += 1;
                 progress(&p);
             }
@@ -167,5 +168,5 @@ pub fn extract(
         }
     }
 
-    Ok(sink.summary)
+    Ok(sink.into_summary())
 }
