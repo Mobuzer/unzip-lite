@@ -297,6 +297,34 @@ fn local_breadcrumb(dir: Option<&Path>) -> String {
     out
 }
 
+/// 文件名是否以点开头（类 Unix 习惯的隐藏文件）。
+fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+#[cfg(windows)]
+fn has_hidden_or_system_attr(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+}
+
+#[cfg(not(windows))]
+fn has_hidden_or_system_attr(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// 本机文件浏览是否应跳过该项：Windows 隐藏/系统属性文件，以及点开头的隐藏项。
+fn is_hidden_entry(path: &Path, name: &str) -> bool {
+    if is_hidden_name(name) {
+        return true;
+    }
+    std::fs::symlink_metadata(path)
+        .map(|m| has_hidden_or_system_attr(&m))
+        .unwrap_or(false)
+}
+
 /// 本机浏览：`dir` 为 None 时显示磁盘列表（此电脑），否则显示该文件夹内容。
 fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     let Some(dir) = dir else {
@@ -322,6 +350,9 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     for e in rd.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
+        if is_hidden_entry(&path, &name) {
+            continue;
+        }
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
             dirs.push((name, path));
@@ -369,8 +400,11 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
 fn dir_has_subdir(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .map(|rd| {
-            rd.flatten()
-                .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            rd.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                !is_hidden_entry(&path, &name) && e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            })
         })
         .unwrap_or(false)
 }
@@ -390,6 +424,7 @@ fn walk_local_tree(
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, path)| !is_hidden_entry(path, name))
         .collect();
     subs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     for (name, path) in subs {
@@ -3278,5 +3313,38 @@ mod tests {
             merge_vault_candidates(&used, &saved),
             vec!["used1", "123456", "saved1"]
         );
+    }
+
+    #[test]
+    fn local_rows_hide_dotfiles_and_windows_hidden_items() {
+        let dir = std::env::temp_dir().join(format!("unzip_lite_hide_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("normal.txt"), b"ok").unwrap();
+        std::fs::write(dir.join(".dotfile"), b"hidden").unwrap();
+        std::fs::create_dir_all(dir.join(".dotfolder")).unwrap();
+        let mut attr_hidden = None;
+        #[cfg(windows)]
+        {
+            let f = dir.join("attr_hidden.txt");
+            std::fs::write(&f, b"hidden").unwrap();
+            let ok = std::process::Command::new("attrib")
+                .arg("+H")
+                .arg(&f)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                attr_hidden = Some(f);
+            }
+        }
+        let names: Vec<String> = local_rows(Some(&dir))
+            .into_iter()
+            .map(|r| r.name.to_string())
+            .collect();
+        assert_eq!(names, vec!["normal.txt".to_string()]);
+        assert!(is_hidden_name(".secret"));
+        assert!(attr_hidden.is_none() || !names.contains(&"attr_hidden.txt".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
