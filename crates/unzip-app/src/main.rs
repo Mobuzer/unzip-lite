@@ -1334,6 +1334,45 @@ fn choose_and_extract_selected(ui: &AppWindow, state: &AppState, subfolder: bool
     start_extract(ui, state, path, dest, Some(indices));
 }
 
+/// 批量解压队列中的一项：压缩包 + 各自的目标位置。
+#[derive(Clone)]
+struct BatchItem {
+    archive: PathBuf,
+    dest: PathBuf,
+}
+
+/// 构造同名冲突解析器：把提示发到界面线程并阻塞等待用户选择；
+/// 勾选“后面都这样处理”后，本次解压剩余冲突直接复用该选择。
+fn make_conflict_resolver(
+    weak: slint::Weak<AppWindow>,
+    reply_slot: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
+    remembered_slot: Arc<Mutex<Option<ConflictChoice>>>,
+) -> impl Fn(&str) -> ConflictChoice + Send + 'static {
+    move |shown: &str| -> ConflictChoice {
+        if let Some(choice) = *remembered_slot.lock().unwrap() {
+            return choice;
+        }
+        let (tx, rx) = mpsc::channel::<ConflictChoice>();
+        let w = weak.clone();
+        let slot = reply_slot.clone();
+        let name = shown.to_string();
+        let posted = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = w.upgrade() {
+                *slot.lock().unwrap() = Some(tx);
+                ui.set_conflict_name(name.into());
+                ui.set_conflict_remember(false);
+                ui.set_conflict_visible(true);
+                ui.set_info_visible(false);
+                ui.set_password_visible(false);
+            }
+        });
+        if posted.is_err() {
+            return ConflictChoice::Cancel;
+        }
+        rx.recv().unwrap_or(ConflictChoice::Cancel)
+    }
+}
+
 fn start_extract(
     ui: &AppWindow,
     state: &AppState,
@@ -1356,34 +1395,11 @@ fn start_extract(
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
-        // 同名冲突：把提示发到界面线程并阻塞等待用户选择；
-        // 勾选“后面都这样处理”后，本次解压剩余冲突直接复用该选择。
-        let conflict_weak = weak.clone();
-        let reply_slot = state2.conflict_reply.clone();
-        let remembered_slot = state2.conflict_remember.clone();
-        let conflict_resolver = move |shown: &str| -> ConflictChoice {
-            if let Some(choice) = *remembered_slot.lock().unwrap() {
-                return choice;
-            }
-            let (tx, rx) = mpsc::channel::<ConflictChoice>();
-            let w = conflict_weak.clone();
-            let slot = reply_slot.clone();
-            let name = shown.to_string();
-            let posted = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = w.upgrade() {
-                    *slot.lock().unwrap() = Some(tx);
-                    ui.set_conflict_name(name.into());
-                    ui.set_conflict_remember(false);
-                    ui.set_conflict_visible(true);
-                    ui.set_info_visible(false);
-                    ui.set_password_visible(false);
-                }
-            });
-            if posted.is_err() {
-                return ConflictChoice::Cancel;
-            }
-            rx.recv().unwrap_or(ConflictChoice::Cancel)
-        };
+        let conflict_resolver = make_conflict_resolver(
+            weak.clone(),
+            state2.conflict_reply.clone(),
+            state2.conflict_remember.clone(),
+        );
         let mut opts = ExtractOptions::new(&dest);
         opts.overwrite = OverwritePolicy::Ask;
         opts.password = pw.as_deref();
@@ -1520,6 +1536,260 @@ fn handle_extract_result(
     }
 }
 
+/// 批量解压：依次处理多个压缩包，各自的解压目标已确定。
+/// 不逐个打开浏览，完成后弹一次汇总；加密/损坏的归档会跳过并记录原因。
+fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) {
+    if items.is_empty() {
+        return;
+    }
+    let total = items.len();
+    ui.set_busy(true);
+    ui.set_progress(0.0);
+    ui.set_info_visible(false);
+    ui.set_password_visible(false);
+    ui.set_conflict_visible(false);
+    ui.set_status_text(format!("正在批量解压（共 {total} 个压缩包）…").into());
+
+    let weak = ui.as_weak();
+    let state2 = state.clone();
+    let cancel = state_cancel(state);
+    cancel.store(false, Ordering::Relaxed);
+    *state.conflict_remember.lock().unwrap() = None;
+    *state.conflict_reply.lock().unwrap() = None;
+
+    std::thread::spawn(move || {
+        let conflict_resolver = make_conflict_resolver(
+            weak.clone(),
+            state2.conflict_reply.clone(),
+            state2.conflict_remember.clone(),
+        );
+        let mut ok_items: Vec<(String, usize)> = Vec::new();
+        let mut fail_items: Vec<(String, String)> = Vec::new();
+        let mut cancelled = false;
+
+        for (idx, item) in items.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            // 每个压缩包单独计算“记住的选择”，避免上一个包的选择影响下一个包
+            *state2.conflict_remember.lock().unwrap() = None;
+            *state2.conflict_reply.lock().unwrap() = None;
+            let name = item
+                .archive
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            {
+                let w = weak.clone();
+                let label = name.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_status_text(
+                            format!("正在批量解压 ({}/{})：{}", idx + 1, total, label).into(),
+                        );
+                    }
+                });
+            }
+            println!("{}", redact::log_line("开始批量解压", Some(&item.archive)));
+
+            let mut opts = ExtractOptions::new(&item.dest);
+            opts.overwrite = OverwritePolicy::Ask;
+            opts.conflict_resolver = Some(&conflict_resolver);
+            let dest_existed = item.dest.exists();
+            let mut last_update = Instant::now() - Duration::from_secs(1);
+            let weak_progress = weak.clone();
+            let cancel_cb = cancel.clone();
+            let mut cb = |p: &formats::Progress| -> bool {
+                if cancel_cb.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if last_update.elapsed() >= Duration::from_millis(100) {
+                    last_update = Instant::now();
+                    let frac = if p.bytes_total > 0 {
+                        (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+                    } else if p.files_total > 0 {
+                        (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
+                    let cur = p.current_name.clone();
+                    let w = weak_progress.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            ui.set_progress(overall);
+                            ui.set_status_text(
+                                format!("正在批量解压 ({}/{})：{}", idx + 1, total, cur).into(),
+                            );
+                        }
+                    });
+                }
+                true
+            };
+
+            match formats::extract(&item.archive, &opts, Some(&mut cb)) {
+                Ok(s) => {
+                    println!(
+                        "{}",
+                        redact::log_line(
+                            &format!("批量解压完成一个，写入 {} 个文件", s.files_written),
+                            None
+                        )
+                    );
+                    ok_items.push((name, s.files_written));
+                }
+                Err(UnzipError::Cancelled) => {
+                    // 失败/取消时，如果目标文件夹是本次新建且还是空的，就顺手清掉
+                    if !dest_existed && item.dest.is_dir() {
+                        let _ = std::fs::remove_dir_all(&item.dest);
+                    }
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    if !dest_existed && item.dest.is_dir() {
+                        let _ = std::fs::remove_dir_all(&item.dest);
+                    }
+                    println!(
+                        "{}",
+                        redact::log_line(&format!("批量解压跳过：{e}"), Some(&item.archive))
+                    );
+                    let reason = match e {
+                        UnzipError::PasswordRequired | UnzipError::WrongPassword => {
+                            "需要密码，请单独打开后解压".to_string()
+                        }
+                        UnzipError::RarEncrypted => "加密的 RAR 暂不支持".to_string(),
+                        UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
+                        other => other.to_string(),
+                    };
+                    fail_items.push((name, reason));
+                }
+            }
+        }
+
+        let handled = ok_items.len() + fail_items.len();
+        let remaining = total.saturating_sub(handled);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_busy(false);
+
+            let ok_n = ok_items.len();
+            let fail_n = fail_items.len();
+            let files_total: usize = ok_items.iter().map(|(_, n)| *n).sum();
+
+            let mut msg = String::new();
+            let title = if cancelled {
+                msg.push_str(&format!(
+                    "已取消批量解压：成功 {} 个，失败 {} 个",
+                    ok_n, fail_n
+                ));
+                if remaining > 0 {
+                    msg.push_str(&format!("，还有 {} 个未处理。", remaining));
+                } else {
+                    msg.push('.');
+                }
+                if fail_n > 0 {
+                    push_fail_list(&mut msg, &fail_items);
+                }
+                ui.set_status_text(format!("已取消批量解压：完成 {ok_n} 个").into());
+                "已取消批量解压"
+            } else if fail_n == 0 {
+                msg.push_str(&format!(
+                    "已成功解压 {} 个压缩包，共写入 {} 个文件。\n\n每个压缩包都放在各自的同名文件夹里。",
+                    ok_n, files_total
+                ));
+                // 显示共同的保存位置（同一目录下的多个压缩包）
+                if let Some(root) = common_parent_dir(&items) {
+                    msg.push_str(&format!("\n\n保存位置：\n{}", root.display()));
+                }
+                ui.set_status_text(
+                    format!("批量解压完成：成功 {ok_n} 个，共写入 {files_total} 个文件").into(),
+                );
+                "批量解压完成"
+            } else {
+                msg.push_str(&format!(
+                    "成功 {} 个，失败 {} 个（成功写入 {} 个文件）。",
+                    ok_n, fail_n, files_total
+                ));
+                push_fail_list(&mut msg, &fail_items);
+                if ok_n > 0 {
+                    msg.push_str("\n\n成功的压缩包已放在各自的同名文件夹里。");
+                }
+                ui.set_status_text(
+                    format!("批量解压完成：成功 {ok_n} 个，失败 {fail_n} 个").into(),
+                );
+                "批量解压完成"
+            };
+            if !cancelled && fail_n == 0 {
+                ui.set_progress(1.0);
+            } else if cancelled {
+                ui.set_progress(0.0);
+            } else {
+                ui.set_progress(1.0);
+            }
+            show_info(&ui, title, &msg);
+        });
+    });
+}
+
+/// 批量汇总里最多列出 4 个失败原因，避免提示弹窗装不下。
+fn push_fail_list(msg: &mut String, fail_items: &[(String, String)]) {
+    msg.push_str("\n\n失败的项目：");
+    for (name, reason) in fail_items.iter().take(4) {
+        msg.push_str(&format!("\n{name}：{reason}"));
+    }
+    if fail_items.len() > 4 {
+        msg.push_str(&format!("\n…另有 {} 个失败", fail_items.len() - 4));
+    }
+}
+
+/// 若所有压缩包的目标目录都位于同一父目录下（单独文件夹模式），返回这个父目录。
+fn common_parent_dir(items: &[BatchItem]) -> Option<PathBuf> {
+    let mut dirs = items
+        .iter()
+        .filter_map(|it| it.dest.parent().map(Path::to_path_buf));
+    let first = dirs.next()?;
+    if dirs.all(|d| d == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// 软件内“批量解压所选…”：选一个目标文件夹，每个压缩包解到它下面的同名子文件夹。
+fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
+    let selected = state.multi_selected.lock().unwrap().clone();
+    let archives: Vec<PathBuf> = selected
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file() && is_archive_file(p))
+        .collect();
+    if archives.is_empty() {
+        ui.set_status_text("请先选中要解压的压缩包".into());
+        return;
+    }
+    let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
+        PathBuf::from(dir)
+    } else {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择解压到的位置")
+            .pick_folder()
+        else {
+            return;
+        };
+        dir
+    };
+    let items: Vec<BatchItem> = archives
+        .into_iter()
+        .map(|archive| {
+            let dest = parent.join(archive_stem(&archive));
+            BatchItem { archive, dest }
+        })
+        .collect();
+    start_batch_extract(ui, state, items);
+}
+
 fn state_cancel(state: &AppState) -> Arc<AtomicBool> {
     let existing = state.cancel.lock().unwrap().clone();
     if let Some(c) = existing {
@@ -1534,8 +1804,17 @@ fn state_cancel(state: &AppState) -> Arc<AtomicBool> {
 /// 启动方式：普通打开界面、直接打开某个压缩包、或右键菜单触发“自动解压到指定位置”。
 enum StartMode {
     Normal,
-    Open { archive: PathBuf },
-    AutoExtract { archive: PathBuf, dest: PathBuf },
+    Open {
+        archive: PathBuf,
+    },
+    AutoExtract {
+        archive: PathBuf,
+        dest: PathBuf,
+    },
+    /// 资源管理器“发送到”/命令行传入多个压缩包：依次批量解压。
+    BatchExtract {
+        items: Vec<BatchItem>,
+    },
 }
 
 fn parse_args() -> StartMode {
@@ -1543,6 +1822,32 @@ fn parse_args() -> StartMode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--batch-here" | "--batch-folder" => {
+                let subfolder = args[i] == "--batch-folder";
+                let items: Vec<BatchItem> = args[i + 1..]
+                    .iter()
+                    .filter(|a| !a.starts_with("--"))
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .map(|archive| {
+                        let parent = archive
+                            .parent()
+                            .filter(|x| !x.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let dest = if subfolder {
+                            parent.join(archive_stem(&archive))
+                        } else {
+                            parent
+                        };
+                        BatchItem { archive, dest }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return StartMode::Normal;
+                }
+                return StartMode::BatchExtract { items };
+            }
             "--extract-here" | "--extract-folder" => {
                 let Some(p) = args.get(i + 1) else {
                     return StartMode::Normal;
@@ -1807,8 +2112,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 let can_extract = current_archive(&state).is_some();
                 let can_extract_selected =
                     !local && can_extract && !state.multi_selected.lock().unwrap().is_empty();
+                let local_archives_selected = if local {
+                    state
+                        .multi_selected
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| {
+                            let p = PathBuf::from(s.as_str());
+                            p.is_file() && is_archive_file(&p)
+                        })
+                        .count()
+                } else {
+                    0
+                };
                 items.push(ctx_row("打开", "open", is_dir || archive_here));
                 items.push(ctx_sep());
+                if local_archives_selected >= 2 {
+                    items.push(ctx_row("批量解压所选…", "batch-extract", true));
+                }
                 if !local {
                     items.push(ctx_row(
                         "解压所选…",
@@ -1887,6 +2209,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "extract-here" => ui.invoke_extract_here_requested(),
+                "batch-extract" => choose_and_batch_extract(&ui, &state),
                 "extract-selected" => {
                     let sub = ui.get_extract_subfolder();
                     choose_and_extract_selected(&ui, &state, sub);
@@ -2156,7 +2479,8 @@ fn main() -> Result<(), slint::PlatformError> {
                  3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置。\n\
                  4. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
                  5. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
-                 6. 也支持在资源管理器里右键压缩包直接解压。",
+                 6. 也支持在资源管理器里右键压缩包直接解压。\n\
+                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。",
             );
         });
     }
@@ -2252,6 +2576,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 *state.archive.lock().unwrap() = Some(archive.clone());
                 *state.auto_dest.lock().unwrap() = Some(dest);
                 open_archive(&ui, &state, archive);
+            });
+        }
+        StartMode::BatchExtract { items } => {
+            let ui_weak = ui.as_weak();
+            let state = state.clone();
+            slint::Timer::single_shot(Duration::from_millis(300), move || {
+                let Some(ui) = ui_weak.upgrade() else { return };
+                start_batch_extract(&ui, &state, items);
             });
         }
     }
