@@ -75,10 +75,11 @@ def _folder_path():
     """文件夹外轮廓：左侧圆角、顶部标签缺口、右侧圆弧转角（256 坐标系）。"""
     pts = []
     pts += _arc(56, 203, 18, 90, 180, 14)
-    pts += [(38, 99)]
+    pts += [(38, 98)]
     pts += _arc(51, 98, 13, 180, 270, 14)
-    pts += [(105, 85), (120, 97)]
-    pts += _bezier((120, 97), (124, 102), (129, 104), (136, 104))
+    pts += [(103, 85)]
+    pts += _bezier((103, 85), (111, 85), (115, 90), (120, 96), 10)
+    pts += _bezier((120, 96), (124, 101), (129, 104), (137, 104), 10)
     pts += [(186, 104)]
     pts += _arc(186, 123, 19, 270, 360, 16)
     pts += [(205, 203)]
@@ -131,16 +132,22 @@ def render_icon(size: int) -> Image.Image:
 
     front = [fit(p) for p in _transform(outline, 18, 160, 36)]
     front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
-    back_edge = [(40, 0)] + _arc(7, 7, 7, 270, 180, 10) + [(0, 52)]
-    back_edge = [fit(p) for p in _transform(back_edge, 15, 158, 34.5)]
+    # 后面一张纸稍微错开并倾一点角度，被前页遮挡后只露出顶边和左边的一小条。
+    back = [fit(p) for p in _transform(outline, 21, 155, 32)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
+    folder_polygon = [(x * scale, y * scale) for x, y in folder]
+    front_polygon = [(x * scale, y * scale) for x, y in front]
     paper = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     paper_draw = ImageDraw.Draw(paper)
 
     if size >= 32:
-        # 露出后面一张纸的顶边和左边，暗示压缩包里不止一页内容。
-        _stroke(paper_draw, scale, back_edge, width)
+        back_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        back_draw = ImageDraw.Draw(back_layer)
+        _stroke(back_draw, scale, back, width, closed=True)
+        back_draw.polygon(front_polygon, fill=(0, 0, 0, 0))
+        back_draw.polygon(folder_polygon, fill=(0, 0, 0, 0))
+        paper.alpha_composite(back_layer)
 
     _stroke(paper_draw, scale, front, width, closed=True)
     _stroke(paper_draw, scale, front_flap, width)
@@ -151,7 +158,6 @@ def render_icon(size: int) -> Image.Image:
             segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 36)]
             _stroke(paper_draw, scale, segment, line_width)
 
-    folder_polygon = [(x * scale, y * scale) for x, y in folder]
     paper_draw.polygon(folder_polygon, fill=(0, 0, 0, 0))
     canvas.alpha_composite(paper)
     draw = ImageDraw.Draw(canvas)
