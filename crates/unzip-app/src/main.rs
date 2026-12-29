@@ -2,7 +2,7 @@
 
 slint::include_modules!();
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -92,6 +92,7 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         path: path.into(),
         is_dir: e.is_dir,
         clickable: e.is_dir,
+        selected: false,
     }
 }
 
@@ -131,6 +132,8 @@ fn build_tree_rows(entries: &[formats::EntryInfo], current_dir: &str) -> Vec<Tre
                 path: path.clone().into(),
                 label: label.into(),
                 active: path == current,
+                has_children: !child.children.is_empty(),
+                expanded: true,
             });
             walk(child, &path, depth + 1, current, out);
         }
@@ -140,6 +143,8 @@ fn build_tree_rows(entries: &[formats::EntryInfo], current_dir: &str) -> Vec<Tre
         path: "".into(),
         label: "全部文件".into(),
         active: current_dir.is_empty(),
+        has_children: false,
+        expanded: true,
     }];
     walk(&root, "", 1, current_dir, &mut out);
     out
@@ -185,13 +190,14 @@ fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
     for seg in dirs.keys() {
         let path = format!("{prefix}{seg}");
         out.push(EntryRow {
-            name: format!("{seg}/").into(),
+            name: seg.clone().into(),
             size_text: "文件夹".into(),
             note: "".into(),
             encrypted: false,
             path: path.into(),
             is_dir: true,
             clickable: true,
+            selected: false,
         });
     }
     files.sort_by(|a, b| normalize_entry_name(&a.name).cmp(&normalize_entry_name(&b.name)));
@@ -213,7 +219,7 @@ fn rows_for_search(entries: &[formats::EntryInfo], query: &str) -> Vec<EntryRow>
             if n.is_empty() || !n.to_lowercase().contains(&q) {
                 return None;
             }
-            let display = if e.is_dir { format!("{n}/") } else { n.clone() };
+            let display = n.clone();
             Some(make_row(e, display, n))
         })
         .collect()
@@ -303,6 +309,7 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
                 path: format!("{c}:\\").into(),
                 is_dir: true,
                 clickable: true,
+                selected: false,
             })
             .collect();
     };
@@ -326,13 +333,14 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     let mut out: Vec<EntryRow> = Vec::new();
     for (name, path) in dirs {
         out.push(EntryRow {
-            name: format!("{name}/").into(),
+            name: name.into(),
             size_text: "文件夹".into(),
             note: "".into(),
             encrypted: false,
             path: path.to_string_lossy().into_owned().into(),
             is_dir: true,
             clickable: true,
+            selected: false,
         });
     }
     for (name, path) in files {
@@ -350,6 +358,157 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             path: path.to_string_lossy().into_owned().into(),
             is_dir: false,
             clickable: arc,
+            selected: false,
+        });
+    }
+    out
+}
+
+/// 目录下是否存在子文件夹（用于决定左侧树节点是否显示展开箭头）。
+fn dir_has_subdir(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        })
+        .unwrap_or(false)
+}
+
+/// 本机目录树的子节点（按名称排序、按深度缩进）。
+fn walk_local_tree(
+    dir: &Path,
+    depth: usize,
+    current: Option<&Path>,
+    expanded: &HashSet<PathBuf>,
+    out: &mut Vec<TreeRow>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    subs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    for (name, path) in subs {
+        let has = dir_has_subdir(&path);
+        let is_exp = expanded.contains(&path);
+        out.push(TreeRow {
+            path: path.to_string_lossy().into_owned().into(),
+            label: format!("{}{name}", "  ".repeat(depth)).into(),
+            active: current == Some(path.as_path()),
+            has_children: has,
+            expanded: is_exp,
+        });
+        if has && is_exp {
+            walk_local_tree(&path, depth + 1, current, expanded, out);
+        }
+    }
+}
+
+/// 本机模式的左侧目录树：盘符 + 已展开的文件夹层级。
+fn local_tree_rows(current: Option<&Path>, expanded: &HashSet<PathBuf>) -> Vec<TreeRow> {
+    let mut out = Vec::new();
+    for (c, label) in available_drives() {
+        let root = PathBuf::from(format!("{c}:\\"));
+        let has = dir_has_subdir(&root);
+        let is_exp = expanded.contains(&root);
+        out.push(TreeRow {
+            path: root.to_string_lossy().into_owned().into(),
+            label: label.into(),
+            active: current == Some(root.as_path()),
+            has_children: has,
+            expanded: is_exp,
+        });
+        if has && is_exp {
+            walk_local_tree(&root, 1, current, expanded, &mut out);
+        }
+    }
+    out
+}
+
+/// 把当前目录的所有上级路径加入展开集合，保证树里能看到当前位置。
+fn expand_ancestors(expanded: &mut HashSet<PathBuf>, dir: &Path) {
+    expanded.insert(dir.to_path_buf());
+    for anc in dir.ancestors().skip(1) {
+        if anc.parent().is_some() {
+            expanded.insert(anc.to_path_buf());
+        }
+    }
+}
+
+/// 本机模式的面包屑：此电脑 › C盘 › 文件夹 › …
+fn local_crumbs(dir: Option<&Path>) -> Vec<Crumb> {
+    let mut out = vec![Crumb {
+        label: "此电脑".into(),
+        path: "".into(),
+        clickable: dir.is_some(),
+        sep: false,
+    }];
+    let Some(dir) = dir else {
+        return out;
+    };
+    let mut prefix = PathBuf::new();
+    let mut drive_label = String::new();
+    for comp in dir.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                let s = p.as_os_str().to_string_lossy().into_owned();
+                drive_label = format!(
+                    "{}盘",
+                    s.trim_end_matches([':', '\\', '/']).to_ascii_uppercase()
+                );
+                prefix.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                prefix.push("\\");
+                if !drive_label.is_empty() {
+                    out.push(Crumb {
+                        label: drive_label.clone().into(),
+                        path: prefix.to_string_lossy().into_owned().into(),
+                        clickable: true,
+                        sep: true,
+                    });
+                }
+            }
+            std::path::Component::Normal(n) => {
+                prefix.push(n);
+                out.push(Crumb {
+                    label: n.to_string_lossy().into_owned().into(),
+                    path: prefix.to_string_lossy().into_owned().into(),
+                    clickable: true,
+                    sep: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(last) = out.last_mut() {
+        last.clickable = false;
+    }
+    out
+}
+/// 压缩包模式的面包屑：全部文件 › a › b
+fn archive_crumbs(dir: &str) -> Vec<Crumb> {
+    let mut out = vec![Crumb {
+        label: "全部文件".into(),
+        path: "".into(),
+        clickable: !dir.is_empty(),
+        sep: false,
+    }];
+    let parts: Vec<&str> = dir.split('/').filter(|x| !x.is_empty()).collect();
+    let mut acc = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(p);
+        out.push(Crumb {
+            label: (*p).into(),
+            path: acc.clone().into(),
+            clickable: i + 1 < parts.len(),
+            sep: true,
         });
     }
     out
@@ -381,6 +540,12 @@ struct AppState {
     local_mode: Arc<Mutex<bool>>,
     /// 本机浏览的当前目录；None 表示“此电脑”（显示磁盘列表）。
     local_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// 本机目录树里已展开的文件夹（路径集合）。
+    local_tree_expanded: Arc<Mutex<HashSet<PathBuf>>>,
+    /// 当前在右侧列表中选中的条目路径。
+    selected: Arc<Mutex<Option<String>>>,
+    /// 最近一次单击的条目与时间（用于自己判定双击，避免列表重建打断系统双击计时）。
+    last_click: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl AppState {
@@ -396,6 +561,9 @@ impl AppState {
             search: Arc::new(Mutex::new(String::new())),
             local_mode: Arc::new(Mutex::new(true)),
             local_dir: Arc::new(Mutex::new(None)),
+            local_tree_expanded: Arc::new(Mutex::new(HashSet::new())),
+            selected: Arc::new(Mutex::new(None)),
+            last_click: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -404,32 +572,20 @@ impl AppState {
 fn refresh_local_view(ui: &AppWindow, state: &AppState) {
     let dir = state.local_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
-    let drives = available_drives();
-    let tree: Vec<TreeRow> = drives
-        .iter()
-        .map(|(c, label)| {
-            let active = dir
-                .as_ref()
-                .map(|d| {
-                    d.to_string_lossy()
-                        .to_ascii_uppercase()
-                        .starts_with(&format!("{c}:"))
-                })
-                .unwrap_or(false);
-            TreeRow {
-                path: format!("{c}:\\").into(),
-                label: label.clone().into(),
-                active,
-            }
-        })
-        .collect();
+    let expanded = state.local_tree_expanded.lock().unwrap().clone();
+    let sel = state.selected.lock().unwrap().clone();
+    let tree = local_tree_rows(dir.as_deref(), &expanded);
     let crumb = local_breadcrumb(dir.as_deref());
     ui.set_tree(ModelRc::new(VecModel::from(tree)));
+    ui.set_crumbs(ModelRc::new(VecModel::from(local_crumbs(dir.as_deref()))));
     ui.set_breadcrumb(crumb.clone().into());
     ui.set_can_go_up(dir.is_some());
     ui.set_has_archive(false);
 
     let mut rows = local_rows(dir.as_deref());
+    for r in &mut rows {
+        r.selected = sel.as_deref() == Some(r.path.as_str());
+    }
     if !query.is_empty() {
         let q = query.to_lowercase();
         rows.retain(|r| r.name.trim_end_matches('/').to_lowercase().contains(&q));
@@ -441,7 +597,7 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
         let count = rows.len();
         ui.set_empty_text("这个文件夹是空的".into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
-        ui.set_status_text(format!("{crumb}：{count} 项").into());
+        ui.set_status_text(format!("{crumb}：{count} 项 · 单击选中，双击打开").into());
     }
 }
 
@@ -450,21 +606,31 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     let entries = state.entries_all.lock().unwrap().clone();
     let dir = state.current_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
+    let sel = state.selected.lock().unwrap().clone();
 
     ui.set_tree(ModelRc::new(VecModel::from(build_tree_rows(
         &entries, &dir,
     ))));
+    ui.set_crumbs(ModelRc::new(VecModel::from(archive_crumbs(&dir))));
     ui.set_breadcrumb(breadcrumb_for(&dir).into());
     ui.set_can_go_up(!dir.is_empty());
 
+    let mut rows = if query.is_empty() {
+        rows_for_dir(&entries, &dir)
+    } else {
+        rows_for_search(&entries, &query)
+    };
+    for r in &mut rows {
+        r.selected = sel.as_deref() == Some(r.path.as_str());
+    }
     if query.is_empty() {
-        let rows = rows_for_dir(&entries, &dir);
         let count = rows.len();
         ui.set_empty_text("这个文件夹是空的".into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
-        ui.set_status_text(format!("{}：{count} 项", breadcrumb_for(&dir)).into());
+        ui.set_status_text(
+            format!("{}：{count} 项 · 单击选中，双击打开", breadcrumb_for(&dir)).into(),
+        );
     } else {
-        let rows = rows_for_search(&entries, &query);
         let count = rows.len();
         ui.set_empty_text("没有找到匹配的文件".into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
@@ -529,7 +695,9 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_breadcrumb("正在读取…".into());
+    ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
     ui.set_empty_text("正在读取压缩包…".into());
+    *state.selected.lock().unwrap() = None;
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
     state.entries_all.lock().unwrap().clear();
@@ -913,14 +1081,18 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        // 进入文件夹 / 打开本机压缩包（左侧目录树、右侧双击、路径段）
         ui.on_enter_folder(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let raw = path.to_string();
             if *state.local_mode.lock().unwrap() {
                 let p = PathBuf::from(&raw);
                 if p.is_dir() {
-                    *state.local_dir.lock().unwrap() = Some(p);
+                    *state.local_dir.lock().unwrap() = Some(p.clone());
+                    expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
                     *state.search.lock().unwrap() = String::new();
+                    *state.selected.lock().unwrap() = None;
+                    *state.last_click.lock().unwrap() = None;
                     ui.set_search_text("".into());
                     refresh_local_view(&ui, &state);
                 } else if is_archive_file(&p) {
@@ -933,8 +1105,104 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             *state.current_dir.lock().unwrap() = raw;
             *state.search.lock().unwrap() = String::new();
+            *state.selected.lock().unwrap() = None;
+            *state.last_click.lock().unwrap() = None;
             ui.set_search_text("".into());
             refresh_view(&ui, &state);
+        });
+    }
+    // 点击路径栏中的某一段，直接跳到那一级
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_crumb_clicked(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = path.to_string();
+            *state.search.lock().unwrap() = String::new();
+            *state.selected.lock().unwrap() = None;
+            ui.set_search_text("".into());
+            if *state.local_mode.lock().unwrap() {
+                let dir = if raw.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(&raw))
+                };
+                if let Some(d) = &dir {
+                    expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), d);
+                }
+                *state.local_dir.lock().unwrap() = dir;
+                refresh_local_view(&ui, &state);
+            } else {
+                *state.current_dir.lock().unwrap() = raw;
+                refresh_view(&ui, &state);
+            }
+        });
+    }
+    // 左侧目录树：点箭头展开/折叠文件夹
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_toggle_tree(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if !*state.local_mode.lock().unwrap() {
+                return;
+            }
+            let p = PathBuf::from(path.to_string());
+            {
+                let mut expanded = state.local_tree_expanded.lock().unwrap();
+                if !expanded.remove(&p) {
+                    expanded.insert(p);
+                }
+            }
+            refresh_local_view(&ui, &state);
+        });
+    }
+    // 右侧列表：单击选中一行
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_select_row(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = path.to_string();
+            // 自己判定双击：500ms 内再次点同一条目 => 打开
+            let is_double = {
+                let prev = state.last_click.lock().unwrap().clone();
+                matches!(prev, Some((p, t)) if p == raw && t.elapsed() < Duration::from_millis(500))
+            };
+            if is_double {
+                *state.last_click.lock().unwrap() = None;
+                // 复用“进入/打开”的逻辑
+                if *state.local_mode.lock().unwrap() {
+                    let p = PathBuf::from(&raw);
+                    if p.is_dir() {
+                        *state.local_dir.lock().unwrap() = Some(p.clone());
+                        expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
+                        *state.search.lock().unwrap() = String::new();
+                        *state.selected.lock().unwrap() = None;
+                        ui.set_search_text("".into());
+                        refresh_local_view(&ui, &state);
+                    } else if is_archive_file(&p) {
+                        *state.password.lock().unwrap() = None;
+                        *state.auto_dest.lock().unwrap() = None;
+                        *state.archive.lock().unwrap() = Some(p.clone());
+                        open_archive(&ui, &state, p);
+                    }
+                } else {
+                    *state.current_dir.lock().unwrap() = raw;
+                    *state.search.lock().unwrap() = String::new();
+                    *state.selected.lock().unwrap() = None;
+                    ui.set_search_text("".into());
+                    refresh_view(&ui, &state);
+                }
+                return;
+            }
+            *state.last_click.lock().unwrap() = Some((raw.clone(), Instant::now()));
+            *state.selected.lock().unwrap() = Some(raw);
+            if *state.local_mode.lock().unwrap() {
+                refresh_local_view(&ui, &state);
+            } else {
+                refresh_view(&ui, &state);
+            }
         });
     }
     // 返回上一级
@@ -946,8 +1214,10 @@ fn main() -> Result<(), slint::PlatformError> {
             if *state.local_mode.lock().unwrap() {
                 let cur = state.local_dir.lock().unwrap().clone();
                 if let Some(d) = cur {
-                    *state.local_dir.lock().unwrap() = d.parent().map(|p| p.to_path_buf());
+                    let parent = d.parent().map(|p| p.to_path_buf());
+                    *state.local_dir.lock().unwrap() = parent;
                     *state.search.lock().unwrap() = String::new();
+                    *state.selected.lock().unwrap() = None;
                     ui.set_search_text("".into());
                     refresh_local_view(&ui, &state);
                 }
@@ -960,6 +1230,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             *state.current_dir.lock().unwrap() = parent;
             *state.search.lock().unwrap() = String::new();
+            *state.selected.lock().unwrap() = None;
             ui.set_search_text("".into());
             refresh_view(&ui, &state);
         });
@@ -1124,6 +1395,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .into(),
                     is_dir: false,
                     clickable: false,
+                    selected: false,
                 });
             }
             let t0 = Instant::now();
@@ -1185,7 +1457,7 @@ mod tests {
     fn root_lists_folders_first_then_files() {
         let rows = rows_for_dir(&sample(), "");
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["中文资料/", "数据/", "hello.txt"]);
+        assert_eq!(names, vec!["中文资料", "数据", "hello.txt"]);
         assert!(rows[0].is_dir && rows[1].is_dir && !rows[2].is_dir);
         assert_eq!(rows[0].path.as_str(), "中文资料");
     }
@@ -1194,14 +1466,14 @@ mod tests {
     fn subfolder_lists_only_direct_children() {
         let rows = rows_for_dir(&sample(), "中文资料");
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["子目录/", "说明.txt"]);
+        assert_eq!(names, vec!["子目录", "说明.txt"]);
         let rows = rows_for_dir(&sample(), "中文资料/子目录");
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["deep.bin"]);
         // 数据文件夹里没有显式的目录条目，notes 由文件路径推导出来
         let rows = rows_for_dir(&sample(), "数据");
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["notes/", "data.bin"]);
+        assert_eq!(names, vec!["notes", "data.bin"]);
     }
 
     #[test]
