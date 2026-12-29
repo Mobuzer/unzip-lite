@@ -98,6 +98,7 @@ cargo run -p unzip-core --bin m0_probe -- m0_fixtures m0_out
 - [docs/architecture.md](docs/architecture.md) — 架构说明（≤3 页）
 - [docs/third-party-licenses.md](docs/third-party-licenses.md) — 第三方组件与许可证清单
 - [docs/risks.md](docs/risks.md) — 风险清单
+- [docs/m2-clean-machine.md](docs/m2-clean-machine.md) — M2 干净 Windows 独立运行核查记录
 - [docs/m0_results.md](docs/m0_results.md) — 探针逐项结果
 
 ## 目录结构
