@@ -58,30 +58,42 @@ export component AppWindow inherits Window {
     callback search-changed(string);
 
     VerticalLayout {
-        padding: 20px;
-        spacing: 14px;
+        padding: 14px;
+        spacing: 10px;
 
-        // ---------- 顶栏 ----------
+        // ---------- 顶栏（紧凑单行） ----------
         HorizontalLayout {
-            spacing: 12px;
-            VerticalLayout {
-                spacing: 2px;
-                Text { text: "UnzipLite"; font-size: 26px; font-weight: 700; color: #111827; }
-                Text { text: "简单、干净、离线可用的开源解压工具"; font-size: 13px; color: #6b7280; }
+            spacing: 10px;
+            height: 32px;
+            Text {
+                text: "UnzipLite";
+                font-size: 20px;
+                font-weight: 700;
+                color: #111827;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "简单、干净、离线可用的开源解压工具";
+                font-size: 12px;
+                color: #6b7280;
+                vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
             Button {
                 text: "打开压缩包";
+                height: 32px;
                 enabled: !root.busy;
                 clicked => { root.open-requested(); }
             }
             Button {
                 text: "全部解压";
+                height: 32px;
                 enabled: root.has-archive && !root.busy;
                 clicked => { root.extract-requested(root.extract-subfolder); }
             }
             Button {
                 text: "取消";
+                height: 32px;
                 visible: root.busy;
                 clicked => { root.cancel-requested(); }
             }
