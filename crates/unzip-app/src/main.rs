@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
@@ -73,14 +73,71 @@ fn open_folder_in_explorer(path: &Path) {
     }
 }
 
+/// 压缩包内文件预览用的临时根目录。
+fn preview_root() -> PathBuf {
+    std::env::temp_dir().join("UnzipLite").join("preview")
+}
+
 /// 压缩包内文件预览用的临时目录：按压缩包路径稳定散列，避免每次换目录。
 fn preview_dir_for(archive: &Path) -> PathBuf {
     let mut h = DefaultHasher::new();
     archive.hash(&mut h);
-    std::env::temp_dir()
-        .join("UnzipLite")
-        .join("preview")
-        .join(format!("{:016x}", h.finish()))
+    preview_root().join(format!("{:016x}", h.finish()))
+}
+
+fn newest_modified(path: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::metadata(path).ok()?.modified().ok()?;
+    if path.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if let Some(t) = newest_modified(&entry.path()) {
+                    if t > newest {
+                        newest = t;
+                    }
+                }
+            }
+        }
+    }
+    Some(newest)
+}
+
+/// 启动时清理超过 7 天未使用的预览临时文件，以及上次异常退出留下的 .z01 转换临时文件。
+fn cleanup_old_previews() {
+    let max_age = Duration::from_secs(7 * 24 * 60 * 60);
+    let cutoff = SystemTime::now()
+        .checked_sub(max_age)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Ok(rd) = std::fs::read_dir(preview_root()) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let old = newest_modified(&path)
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if old {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("unziplite_z01_") {
+                continue;
+            }
+            let path = entry.path();
+            if newest_modified(&path)
+                .map(|t| t < cutoff)
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -324,6 +381,7 @@ fn is_archive_file(p: &Path) -> bool {
     matches!(
         ext.as_str(),
         "zip"
+            | "z01"
             | "7z"
             | "rar"
             | "tar"
@@ -707,6 +765,9 @@ struct AppState {
     info_folder: Arc<Mutex<Option<PathBuf>>>,
     /// ZIP 文件名编码手动选择；None 表示自动识别。
     name_encoding: Arc<Mutex<Option<NameEncoding>>>,
+    /// 当前列表排序字段（"name" / "size"）与是否降序。
+    sort_key: Arc<Mutex<String>>,
+    sort_desc: Arc<Mutex<bool>>,
 }
 
 impl AppState {
@@ -738,6 +799,8 @@ impl AppState {
             batch_password_reply: Arc::new(Mutex::new(None)),
             info_folder: Arc::new(Mutex::new(None)),
             name_encoding: Arc::new(Mutex::new(None)),
+            sort_key: Arc::new(Mutex::new("name".to_string())),
+            sort_desc: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -963,6 +1026,7 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
     ui.set_can_extract(can_extract);
 
     let mut rows = local_rows(dir.as_deref());
+    sort_rows_with_state(&mut rows, state);
     for r in &mut rows {
         r.selected = multi.iter().any(|p| p == r.path.as_str());
     }
@@ -1006,6 +1070,7 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     } else {
         rows_for_search(&entries, &query)
     };
+    sort_rows_with_state(&mut rows, state);
     for r in &mut rows {
         r.selected = multi.iter().any(|p| p == r.path.as_str());
     }
@@ -1080,7 +1145,7 @@ fn is_zip_path(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    name.ends_with(".zip") || name.ends_with(".zip.001")
+    name.ends_with(".zip") || name.ends_with(".zip.001") || name.ends_with(".z01")
 }
 
 fn refresh_encoding_label(ui: &AppWindow, state: &AppState) {
@@ -1401,6 +1466,75 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     }
 }
 
+/// 把选中的压缩包条目解到临时目录，供拖出/复制到资源管理器使用。
+#[cfg(windows)]
+fn extract_archive_entries_for_shell(
+    ui: &AppWindow,
+    state: &AppState,
+    archive: &Path,
+    indices: &[usize],
+    dest: &Path,
+    busy_text: &str,
+    fail_title: &str,
+    pwd_hint: &str,
+) -> bool {
+    if let Err(e) = std::fs::create_dir_all(dest) {
+        show_info(ui, fail_title, &format!("无法创建临时目录：{e}"));
+        return false;
+    }
+    let entries = state.entries_all.lock().unwrap().clone();
+    let encoding = *state.name_encoding.lock().unwrap();
+    let manual = state.password.lock().unwrap().clone();
+    let mut candidates = vault_candidates(state);
+    if let Some(pw) = manual.clone() {
+        if !pw.is_empty() {
+            candidates.retain(|c| c != &pw);
+            candidates.insert(0, pw);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(String::new());
+    }
+    ui.set_busy(true);
+    ui.set_status_text(busy_text.into());
+    let mut extracted = false;
+    let mut last_err: Option<UnzipError> = None;
+    for cand in &candidates {
+        let mut opts = ExtractOptions::new(dest);
+        opts.overwrite = OverwritePolicy::Overwrite;
+        opts.selected = Some(indices);
+        opts.password = if cand.is_empty() { None } else { Some(cand.as_str()) };
+        opts.name_encoding = encoding;
+        match extract_archive_auto(archive, &opts, &entries, None) {
+            Ok(_) => {
+                extracted = true;
+                break;
+            }
+            Err(e @ UnzipError::PasswordRequired) | Err(e @ UnzipError::WrongPassword) => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    ui.set_busy(false);
+    ui.set_progress(0.0);
+    if !extracted {
+        ui.set_status_text(fail_title.into());
+        match last_err {
+            Some(UnzipError::PasswordRequired) | Some(UnzipError::WrongPassword) => {
+                show_info(ui, "这个文件需要密码", pwd_hint);
+            }
+            Some(e) => show_info(ui, fail_title, &format!("准备文件失败：{e}")),
+            None => {}
+        }
+        return false;
+    }
+    true
+}
+
 /// 把列表中的文件作为 CF_HDROP 拖到资源管理器。
 #[cfg(windows)]
 fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
@@ -1470,59 +1604,16 @@ fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
     }
 
     let dest = preview_dir_for(&archive);
-    if let Err(e) = std::fs::create_dir_all(&dest) {
-        show_info(ui, "拖动失败", &format!("无法创建临时目录：{e}"));
-        return;
-    }
-    let encoding = *state.name_encoding.lock().unwrap();
-    let manual = state.password.lock().unwrap().clone();
-    let mut candidates = vault_candidates(state);
-    if let Some(pw) = manual.clone() {
-        if !pw.is_empty() {
-            candidates.retain(|c| c != &pw);
-            candidates.insert(0, pw);
-        }
-    }
-    if candidates.is_empty() {
-        candidates.push(String::new());
-    }
-    ui.set_busy(true);
-    ui.set_status_text("正在准备拖出的文件…".into());
-    let mut extracted = false;
-    let mut last_err: Option<UnzipError> = None;
-    for cand in &candidates {
-        let mut opts = ExtractOptions::new(&dest);
-        opts.overwrite = OverwritePolicy::Overwrite;
-        opts.selected = Some(&indices);
-        opts.password = if cand.is_empty() { None } else { Some(cand.as_str()) };
-        opts.name_encoding = encoding;
-        match extract_archive_auto(&archive, &opts, &entries, None) {
-            Ok(_) => {
-                extracted = true;
-                break;
-            }
-            Err(e @ UnzipError::PasswordRequired) | Err(e @ UnzipError::WrongPassword) => {
-                last_err = Some(e);
-            }
-            Err(e) => {
-                last_err = Some(e);
-                break;
-            }
-        }
-    }
-    ui.set_busy(false);
-    ui.set_progress(0.0);
-    if !extracted {
-        ui.set_status_text("拖出失败".into());
-        match last_err {
-            Some(UnzipError::PasswordRequired) | Some(UnzipError::WrongPassword) => show_info(
-                ui,
-                "这个文件需要密码",
-                "请先双击这个文件并输入一次正确密码，再把它拖到资源管理器。",
-            ),
-            Some(e) => show_info(ui, "拖动失败", &format!("准备文件失败：{e}")),
-            None => {}
-        }
+    if !extract_archive_entries_for_shell(
+        ui,
+        state,
+        &archive,
+        &indices,
+        &dest,
+        "正在准备拖出的文件…",
+        "拖动失败",
+        "请先双击这个文件并输入一次正确密码，再把它拖到资源管理器。",
+    ) {
         return;
     }
     let paths: Vec<PathBuf> = names.iter().map(|n| dest.join(n)).collect();
@@ -1533,6 +1624,175 @@ fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
     } else {
         ui.set_status_text("已拖出文件".into());
     }
+}
+
+/// 把一组文件/文件夹以 CF_HDROP 放进 Windows 剪贴板，资源管理器里可以直接粘贴。
+#[cfg(windows)]
+fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    if paths.is_empty() {
+        return false;
+    }
+    // DROPFILES 头 20 字节 + 以 UTF-16 NUL 分隔的路径列表 + 末尾额外 NUL。
+    let mut data: Vec<u8> = Vec::new();
+    data.extend_from_slice(&20u32.to_le_bytes());
+    data.extend_from_slice(&0i32.to_le_bytes());
+    data.extend_from_slice(&0i32.to_le_bytes());
+    data.extend_from_slice(&0i32.to_le_bytes());
+    data.extend_from_slice(&1i32.to_le_bytes());
+    for p in paths {
+        for unit in p.as_os_str().encode_wide() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&0u16.to_le_bytes());
+    }
+    data.extend_from_slice(&0u16.to_le_bytes());
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            GlobalUnlock(h);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
+        GlobalUnlock(h);
+        // 15 = CF_HDROP
+        let ok = !SetClipboardData(15, h).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Ctrl+C：本机模式复制选中文件/文件夹；压缩包内模式先把选中条目解到临时目录再复制。
+#[cfg(windows)]
+fn copy_selected_files_action(ui: &AppWindow, state: &AppState) {
+    let local = *state.local_mode.lock().unwrap();
+    if local {
+        let mut paths: Vec<PathBuf> = state
+            .multi_selected
+            .lock()
+            .unwrap()
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            if let Some(sel) = state.selected.lock().unwrap().clone() {
+                paths.push(PathBuf::from(sel));
+            }
+        }
+        paths.retain(|p| p.exists());
+        if paths.is_empty() {
+            ui.set_status_text("请先选中要复制的文件".into());
+            return;
+        }
+        if copy_files_to_clipboard(&paths) {
+            ui.set_status_text(format!("已复制 {} 个项目到剪贴板", paths.len()).into());
+        } else {
+            ui.set_status_text("复制失败".into());
+            show_info(ui, "复制失败", "无法写入 Windows 剪贴板。");
+        }
+        return;
+    }
+
+    let Some(archive) = state.archive.lock().unwrap().clone() else {
+        return;
+    };
+    let entries = state.entries_all.lock().unwrap().clone();
+    let multi = state.multi_selected.lock().unwrap().clone();
+    let mut names: Vec<String> = if !multi.is_empty() {
+        multi
+    } else {
+        state.selected.lock().unwrap().iter().cloned().collect()
+    };
+    if let Some(primary) = state.selected.lock().unwrap().clone() {
+        if !primary.is_empty() && !names.contains(&primary) {
+            names.push(primary);
+        }
+    }
+    names.retain(|n| {
+        entries
+            .iter()
+            .any(|e| !e.is_dir && normalize_entry_name(&e.name) == *n)
+    });
+    if names.is_empty() {
+        ui.set_status_text("请先选中要复制的文件".into());
+        return;
+    }
+    let indices: Vec<usize> = entries
+        .iter()
+        .filter(|e| !e.is_dir && names.iter().any(|n| normalize_entry_name(&e.name) == *n))
+        .map(|e| e.index)
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    let dest = preview_dir_for(&archive);
+    if !extract_archive_entries_for_shell(
+        ui,
+        state,
+        &archive,
+        &indices,
+        &dest,
+        "正在准备复制的文件…",
+        "复制失败",
+        "请先双击这个文件并输入一次正确密码，再复制它。",
+    ) {
+        return;
+    }
+    let paths: Vec<PathBuf> = names.iter().map(|n| dest.join(n)).collect();
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        ui.set_status_text("没有可复制的文件".into());
+        return;
+    }
+    if copy_files_to_clipboard(&existing) {
+        ui.set_status_text(format!("已复制 {} 个文件到剪贴板", existing.len()).into());
+    } else {
+        ui.set_status_text("复制失败".into());
+        show_info(ui, "复制失败", "无法写入 Windows 剪贴板。");
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_selected_files_action(_ui: &AppWindow, _state: &AppState) {}
+
+/// 关闭当前压缩包，返回本机浏览（并保留打开压缩包前所在的文件夹）。
+fn close_archive_action(ui: &AppWindow, state: &AppState) {
+    if *state.local_mode.lock().unwrap() {
+        return;
+    }
+    record_location(state);
+    *state.archive.lock().unwrap() = None;
+    *state.auto_dest.lock().unwrap() = None;
+    *state.password.lock().unwrap() = None;
+    *state.name_encoding.lock().unwrap() = None;
+    state.entries_all.lock().unwrap().clear();
+    *state.current_dir.lock().unwrap() = String::new();
+    *state.search.lock().unwrap() = String::new();
+    clear_selected(state);
+    *state.local_mode.lock().unwrap() = true;
+    ui.set_search_text("".into());
+    ui.set_has_archive(false);
+    ui.set_archive_name("".into());
+    ui.set_archive_meta("".into());
+    ui.set_zip_encoding_visible(false);
+    refresh_local_view(ui, state);
+    ui.set_status_text("已关闭压缩包，返回本机浏览".into());
 }
 
 /// 把文本放进 Windows 剪贴板。
@@ -1618,9 +1878,61 @@ fn ctx_sep() -> CtxItem {
     }
 }
 
+fn parse_size_text(text: &str) -> f64 {
+    let t = text.trim();
+    let Some((num, unit)) = t.split_once(' ') else {
+        return 0.0;
+    };
+    let Ok(v) = num.trim().parse::<f64>() else {
+        return 0.0;
+    };
+    let factor = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => 0.0,
+    };
+    v * factor
+}
+
+/// 列表排序：文件夹始终排在前面，同组内按名称或大小排，可切换升降序。
+fn sort_rows(rows: &mut [EntryRow], key: &str, desc: bool) {
+    rows.sort_by(|a, b| {
+        let group = b.is_dir.cmp(&a.is_dir);
+        if group != std::cmp::Ordering::Equal {
+            return group;
+        }
+        let ord = if key == "size" {
+            parse_size_text(a.size_text.as_str())
+                .partial_cmp(&parse_size_text(b.size_text.as_str()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            a.name
+                .as_str()
+                .to_lowercase()
+                .cmp(&b.name.as_str().to_lowercase())
+        };
+        let ord = if desc { ord.reverse() } else { ord };
+        ord.then_with(|| {
+            a.name
+                .as_str()
+                .to_lowercase()
+                .cmp(&b.name.as_str().to_lowercase())
+        })
+    });
+}
+
+fn sort_rows_with_state(rows: &mut [EntryRow], state: &AppState) {
+    let key = state.sort_key.lock().unwrap().clone();
+    let desc = *state.sort_desc.lock().unwrap();
+    sort_rows(rows, &key, desc);
+}
+
 fn visible_rows(state: &AppState) -> Vec<EntryRow> {
     let query = state.search.lock().unwrap().trim().to_string();
-    if *state.local_mode.lock().unwrap() {
+    let mut rows = if *state.local_mode.lock().unwrap() {
         let dir = state.local_dir.lock().unwrap().clone();
         let mut rows = local_rows(dir.as_deref());
         if !query.is_empty() {
@@ -1636,7 +1948,9 @@ fn visible_rows(state: &AppState) -> Vec<EntryRow> {
         } else {
             rows_for_search(&entries, &query)
         }
-    }
+    };
+    sort_rows_with_state(&mut rows, state);
+    rows
 }
 
 /// 设置当前选中行（界面即时高亮 + 状态栏提示 + 是否可解压）。
@@ -2237,11 +2551,12 @@ fn start_extract(
                         0.0
                     };
                     let name = p.current_name.clone();
+                    let pct = (frac * 100.0).round() as u32;
                     let w = weak_progress.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = w.upgrade() {
                             ui.set_progress(frac);
-                            ui.set_status_text(format!("正在解压：{name}").into());
+                            ui.set_status_text(format!("正在解压：{name}（{pct}%）").into());
                         }
                     });
                 }
@@ -2521,13 +2836,20 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             0.0
                         };
                         let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
+                        let pct = (overall * 100.0).round() as u32;
                         let cur = p.current_name.clone();
                         let w = weak_progress.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = w.upgrade() {
                                 ui.set_progress(overall);
                                 ui.set_status_text(
-                                    format!("正在批量解压 ({}/{})：{}", idx + 1, total, cur).into(),
+                                    format!(
+                                        "正在批量解压 ({}/{})：{}（{pct}%）",
+                                        idx + 1,
+                                        total,
+                                        cur
+                                    )
+                                    .into(),
                                 );
                             }
                         });
@@ -2882,6 +3204,7 @@ fn parse_args() -> StartMode {
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let state = AppState::new();
+    cleanup_old_previews();
     let start_mode = parse_args();
 
     // 打开压缩包（文件选择框）
@@ -2895,7 +3218,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .add_filter(
                     "压缩包",
                     &[
-                        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz",
+                        "zip", "z01", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz",
                         "zst", "tzst", "001",
                     ],
                 )
@@ -3254,6 +3577,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 items.push(ctx_row("解压到这里", "extract-here", can_extract));
                 items.push(ctx_row("全部解压…", "extract-all", can_extract));
                 items.push(ctx_sep());
+                items.push(ctx_row("复制文件", "copy-files", true));
                 items.push(ctx_row("复制路径", "copy-path", true));
                 if local {
                     items.push(ctx_row("打开位置", "open-location", true));
@@ -3331,6 +3655,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let sub = ui.get_extract_subfolder();
                     ui.invoke_extract_requested(sub);
                 }
+                "copy-files" => copy_selected_files_action(&ui, &state),
                 "copy-path" => {
                     if let Some((p, _, true)) = tgt {
                         if copy_to_clipboard(&p) {
@@ -3448,6 +3773,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "forward" | "alt-right" => go_forward_action(&ui, &state),
                 "refresh" => refresh_action(&ui, &state),
                 "select-all" => select_all_action(&ui, &state),
+                "copy-files" => copy_selected_files_action(&ui, &state),
                 "escape" => {
                     if !state.search.lock().unwrap().trim().is_empty() {
                         *state.search.lock().unwrap() = String::new();
@@ -3475,6 +3801,38 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             start_extract(&ui, &state, path, parent, None);
+        });
+    }
+    // 列表表头点击排序：再次点击同一列切换升序/降序
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_sort_requested(move |key| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let key = key.to_string();
+            let (new_key, new_desc) = {
+                let mut k = state.sort_key.lock().unwrap();
+                let mut d = state.sort_desc.lock().unwrap();
+                if *k == key {
+                    *d = !*d;
+                } else {
+                    *k = key;
+                    *d = false;
+                }
+                (k.clone(), *d)
+            };
+            ui.set_sort_key(new_key.into());
+            ui.set_sort_desc(new_desc);
+            refresh_action(&ui, &state);
+        });
+    }
+    // 工具栏「关闭压缩包」：回到本机浏览
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_close_archive_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            close_archive_action(&ui, &state);
         });
     }
     // 工具栏“复制路径”：把当前压缩包/选中项/当前文件夹路径复制到剪贴板
@@ -3616,8 +3974,8 @@ fn main() -> Result<(), slint::PlatformError> {
                  8. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。\n\
                  9. 加密 RAR：点顶部「帮助 → 关于 UnzipLite」→「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
                  10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。\n\
-                 11. 拖出文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器或桌面。\n\
-                 12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，把 .001 那一卷拖进来或打开即可。",
+                 11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。\n\
+                 12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。",
             );
             ui.set_info_tall(true);
         });
@@ -3675,6 +4033,8 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // 启动默认进入本机磁盘浏览（此电脑：C盘、D盘…）
+    ui.set_sort_key("name".into());
+    ui.set_sort_desc(false);
     refresh_local_view(&ui, &state);
 
     ui.show()?;

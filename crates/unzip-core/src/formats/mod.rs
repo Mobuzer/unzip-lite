@@ -5,7 +5,8 @@ pub mod sevenz_fmt;
 pub mod tar_fmt;
 pub mod zip_fmt;
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::encoding::NameEncoding;
@@ -26,19 +27,341 @@ impl Drop for SplitVolume {
     }
 }
 
-/// 判断是否是普通的分卷 `.001` 文件，并把同目录的 `.002/.003…` 拼成临时完整文件。
-fn resolve_split_volume(path: &Path) -> Result<SplitVolume, UnzipError> {
+fn le_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// 在目录里找同名但扩展名大小写不敏感的文件（如 archive.z01 / ARCHIVE.Z01）。
+fn sibling_ignore_case(path: &Path, suffix: &str) -> Option<PathBuf> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let want = format!("{stem}{suffix}").to_ascii_lowercase();
+    let rd = std::fs::read_dir(parent).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == want && entry.path().is_file() {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// 找到 `.z01` 分卷对应的完整卷名：`.zip` 结尾返回对应的 z01；`.z01` 结尾返回配套 `.zip`。
+fn z01_related(path: &Path) -> Result<Option<(PathBuf, Option<PathBuf>)>, UnzipError> {
     let name = path
         .file_name()
-        .and_then(|n| n.to_str())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let lower = name.to_ascii_lowercase();
+    if name.ends_with(".z01") {
+        let Some(final_zip) = sibling_ignore_case(path, ".zip") else {
+            return Err(UnzipError::Other(format!(
+                "找不到配套的 .zip 分卷：{}",
+                path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+            )));
+        };
+        return Ok(Some((final_zip, None)));
+    }
+    if name.ends_with(".zip") {
+        if let Some(z01) = sibling_ignore_case(path, ".z01") {
+            return Ok(Some((path.to_path_buf(), Some(z01))));
+        }
+    }
+    Ok(None)
+}
+
+/// 把 Info-ZIP / WinZip 风格的 `.z01/.z02/.../.zip` 分卷整理成 zip crate 能读的单文件临时 ZIP。
+/// 只支持普通单卷 CD 与单层 ZIP64 以外的基本分卷；遇到 ZIP64 分卷会给出明确错误。
+fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
+    let parent = final_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = final_zip
+        .file_stem()
+        .ok_or_else(|| UnzipError::Other("分卷文件名无效".into()))?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    // 按 z01、z02… 序号收集分卷，要求从 1 开始连续。
+    let rd = std::fs::read_dir(parent)?;
+    let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let prefix = format!("{stem}.z");
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.len() < 2 || !rest.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(num) = rest.parse::<u32>() {
+            if num >= 1 && entry.path().is_file() {
+                numbered.push((num, entry.path()));
+            }
+        }
+    }
+    numbered.sort_by_key(|(n, _)| *n);
+    if numbered.is_empty() {
+        return Ok(None);
+    }
+    for (idx, (num, _)) in numbered.iter().enumerate() {
+        if *num != idx as u32 + 1 {
+            return Err(UnzipError::Other(format!(
+                "找不到分卷文件：缺少 {stem}.z{:02}",
+                idx + 1
+            )));
+        }
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let merged_path = std::env::temp_dir().join(format!(
+        "unziplite_z01_merged_{}_{}.bin",
+        std::process::id(),
+        stamp
+    ));
+    let fixed_path = std::env::temp_dir().join(format!(
+        "unziplite_z01_fixed_{}_{}.zip",
+        std::process::id(),
+        stamp
+    ));
+
+    let res: Result<Option<PathBuf>, UnzipError> = (|| {
+        // 1) 依次拼出虚拟连续流；去掉首卷开头的 4 字节跨卷标记 PK\x07\x08。
+        let mut disks: Vec<PathBuf> = numbered.into_iter().map(|(_, p)| p).collect();
+        disks.push(final_zip.to_path_buf());
+        let mut base: Vec<u64> = Vec::with_capacity(disks.len());
+        let mut skip: Vec<u64> = Vec::with_capacity(disks.len());
+        let mut written = 0u64;
+        {
+            let mut out = std::fs::File::create(&merged_path)?;
+            let mut buf = [0u8; 64 * 1024];
+            for (i, disk_path) in disks.iter().enumerate() {
+                let mut f = std::fs::File::open(disk_path)?;
+                let len = f.metadata()?.len();
+                let mut skip_n = 0u64;
+                if i == 0 && len >= 4 {
+                    let mut sig = [0u8; 4];
+                    if f.read_exact(&mut sig).is_ok() && sig == *b"PK\x07\x08" {
+                        skip_n = 4;
+                    } else {
+                        f.seek(SeekFrom::Start(0))?;
+                    }
+                }
+                base.push(written);
+                skip.push(skip_n);
+                let mut remaining = len.saturating_sub(skip_n);
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = f.read(&mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                    written += n as u64;
+                    remaining -= n as u64;
+                }
+            }
+            out.flush()?;
+        }
+        let merged_len = written;
+        let mut file = File::open(&merged_path)?;
+        let global = |disk_no: u16, off: u64| -> Result<u64, UnzipError> {
+            let idx = disk_no as usize;
+            let Some(&b) = base.get(idx) else {
+                return Err(UnzipError::Other("分卷 ZIP 的卷号无效".into()));
+            };
+            let s = skip[idx];
+            if off < s {
+                return Err(UnzipError::Other("分卷 ZIP 的偏移无效".into()));
+            }
+            let g = b + (off - s);
+            if g > merged_len {
+                return Err(UnzipError::Other("分卷 ZIP 数据不完整".into()));
+            }
+            Ok(g)
+        };
+        // 2) 在拼接流末尾找 EOCD。
+        let tail_len = merged_len.min(65557) as usize;
+        let mut tail = vec![0u8; tail_len];
+        file.seek(SeekFrom::Start(merged_len - tail_len as u64))?;
+        file.read_exact(&mut tail)?;
+        let eocd_rel = tail
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .ok_or_else(|| corrupt("找不到分卷 ZIP 的目录结尾"))?;
+        let e = &tail[eocd_rel..];
+        if e.len() < 22 {
+            return Err(corrupt("分卷 ZIP 的目录结尾不完整"));
+        }
+        let disk_no = le_u16(e, 4);
+        let cd_disk = le_u16(e, 6);
+        let entries_disk = le_u16(e, 8);
+        let entries_total = le_u16(e, 10);
+        let cd_size = le_u32(e, 12);
+        let cd_off = le_u32(e, 16);
+        let comment_len = le_u16(e, 20) as usize;
+        if disk_no == 0 && cd_disk == 0 {
+            // 其实是普通单卷 ZIP（可能残留了无关的 .z01），按原文件处理。
+            return Ok(None);
+        }
+        if disk_no == 0xFFFF
+            || cd_disk == 0xFFFF
+            || entries_disk == 0xFFFF
+            || entries_total == 0xFFFF
+            || cd_size == 0xFFFFFFFF
+            || cd_off == 0xFFFFFFFF
+        {
+            return Err(UnzipError::Other(
+                "暂不支持 ZIP64 格式的 .z01 分卷".into(),
+            ));
+        }
+        if entries_total != entries_disk {
+            return Err(UnzipError::Other(
+                "暂不支持中央目录跨多个分卷的 .z01 分卷".into(),
+            ));
+        }
+        if 22 + comment_len > e.len() {
+            return Err(corrupt("分卷 ZIP 的目录结尾不完整"));
+        }
+        let cd_global = global(cd_disk, cd_off as u64)?;
+        if cd_global
+            .checked_add(cd_size as u64)
+            .map(|end| end > merged_len)
+            .unwrap_or(true)
+        {
+            return Err(corrupt("分卷 ZIP 的中央目录不完整"));
+        }
+        file.seek(SeekFrom::Start(cd_global))?;
+        let mut cd_buf = vec![0u8; cd_size as usize];
+        file.read_exact(&mut cd_buf)?;
+
+        // 3) 逐个条目重建本地文件头 + 数据，并修正中央目录里的卷号与本地偏移。
+        let mut out = File::create(&fixed_path)?;
+        let mut patched_cd: Vec<u8> = Vec::with_capacity(cd_buf.len());
+        let mut p = 0usize;
+        for _ in 0..entries_total {
+            if p + 46 > cd_buf.len() || &cd_buf[p..p + 4] != b"PK\x01\x02" {
+                return Err(corrupt("分卷 ZIP 的中央目录不完整"));
+            }
+            let csize = le_u32(&cd_buf, p + 20) as u64;
+            let usize_field = le_u32(&cd_buf, p + 24);
+            let name_len = le_u16(&cd_buf, p + 28) as usize;
+            let extra_len = le_u16(&cd_buf, p + 30) as usize;
+            let comment_len_cd = le_u16(&cd_buf, p + 32) as usize;
+            let entry_disk = le_u16(&cd_buf, p + 34);
+            let local_off = le_u32(&cd_buf, p + 42) as u64;
+            let end = p + 46 + name_len + extra_len + comment_len_cd;
+            if end > cd_buf.len() {
+                return Err(corrupt("分卷 ZIP 的中央目录不完整"));
+            }
+            if csize == 0xFFFFFFFF || usize_field == 0xFFFFFFFF || local_off == 0xFFFFFFFF {
+                return Err(UnzipError::Other(
+                    "暂不支持 ZIP64 格式的 .z01 分卷".into(),
+                ));
+            }
+            let local_global = global(entry_disk, local_off)?;
+            file.seek(SeekFrom::Start(local_global))?;
+            let mut lh = [0u8; 30];
+            file.read_exact(&mut lh)
+                .map_err(|_| corrupt("分卷 ZIP 的本地文件头不完整"))?;
+            if &lh[0..4] != b"PK\x03\x04" {
+                return Err(corrupt("分卷 ZIP 的本地文件头无效"));
+            }
+            let lh_name = le_u16(&lh, 26) as u64;
+            let lh_extra = le_u16(&lh, 28) as u64;
+            let header_len = 30 + lh_name + lh_extra;
+            let total = header_len
+                .checked_add(csize)
+                .ok_or_else(|| corrupt("分卷 ZIP 条目过大"))?;
+            if local_global
+                .checked_add(total)
+                .map(|end| end > merged_len)
+                .unwrap_or(true)
+            {
+                return Err(corrupt("分卷 ZIP 条目数据不完整"));
+            }
+            let new_off = out.stream_position()?;
+            if new_off > u32::MAX as u64 {
+                return Err(UnzipError::Other(
+                    "暂不支持 ZIP64 格式的 .z01 分卷".into(),
+                ));
+            }
+            file.seek(SeekFrom::Start(local_global))?;
+            let copied = std::io::copy(&mut Read::by_ref(&mut file).take(total), &mut out)?;
+            if copied != total {
+                return Err(corrupt("分卷 ZIP 条目数据不完整"));
+            }
+            let mut entry = cd_buf[p..end].to_vec();
+            entry[34..36].copy_from_slice(&0u16.to_le_bytes());
+            entry[42..46].copy_from_slice(&(new_off as u32).to_le_bytes());
+            patched_cd.extend_from_slice(&entry);
+            p = end;
+        }
+        let new_cd_off = out.stream_position()?;
+        if new_cd_off > u32::MAX as u64 {
+            return Err(UnzipError::Other(
+                "暂不支持 ZIP64 格式的 .z01 分卷".into(),
+            ));
+        }
+        out.write_all(&patched_cd)?;
+        let mut eocd = e[..22 + comment_len].to_vec();
+        eocd[4..6].copy_from_slice(&0u16.to_le_bytes());
+        eocd[6..8].copy_from_slice(&0u16.to_le_bytes());
+        eocd[8..10].copy_from_slice(&entries_total.to_le_bytes());
+        eocd[12..16].copy_from_slice(&(patched_cd.len() as u32).to_le_bytes());
+        eocd[16..20].copy_from_slice(&(new_cd_off as u32).to_le_bytes());
+        out.write_all(&eocd)?;
+        out.flush()?;
+        Ok(Some(fixed_path.clone()))
+    })();
+
+    let _ = std::fs::remove_file(&merged_path);
+    match res {
+        Ok(Some(p)) => Ok(Some(p)),
+        Ok(None) => {
+            let _ = std::fs::remove_file(&fixed_path);
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&fixed_path);
+            Err(e)
+        }
+    }
+}
+
+/// 判断是否是普通的分卷 `.001` 或 `.z01/.z02/.../.zip` 分卷，并整理成临时完整 ZIP。
+fn resolve_split_volume(path: &Path) -> Result<SplitVolume, UnzipError> {
+    let name_owned = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name_owned.to_ascii_lowercase();
+    // .z01/.z02/…/.zip 分卷：重建为单个标准 ZIP。
+    if let Some((final_zip, _)) = z01_related(path)? {
+        if let Some(temp) = merge_z01_split(&final_zip)? {
+            return Ok(SplitVolume {
+                path: temp.clone(),
+                temp: Some(temp),
+            });
+        }
+        return Ok(SplitVolume {
+            path: final_zip,
+            temp: None,
+        });
+    }
     if !lower.ends_with(".001") {
         return Ok(SplitVolume {
             path: path.to_path_buf(),
             temp: None,
         });
     }
+    let name = name_owned.as_str();
     let base_name = &name[..name.len() - 4];
     if base_name.is_empty() {
         return Ok(SplitVolume {
@@ -168,6 +491,7 @@ pub fn detect_format(path: &Path) -> Result<Format, UnzipError> {
     let ext = name.rsplit('.').next().unwrap_or("");
     match ext {
         "zip" => Ok(Format::Zip),
+        "z01" => Ok(Format::Zip),
         "7z" => Ok(Format::SevenZ),
         "rar" => Ok(Format::Rar),
         "gz" => Ok(Format::Gz),

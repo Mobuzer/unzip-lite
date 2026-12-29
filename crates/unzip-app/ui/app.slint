@@ -305,6 +305,10 @@ export component AppWindow inherits Window {
     in property <bool> busy;
     in property <float> progress;
     in property <bool> has-archive;
+    // 列表排序状态：点击表头切换
+    in property <string> sort-key;
+    in property <bool> sort-desc;
+    callback sort-requested(string);
     // 当前是否可以解压：已打开压缩包，或在本机列表里选中了压缩包
     in property <bool> can-extract;
     // 当前选中的条目路径（由界面即时更新，避免每次单击都重建列表）
@@ -400,6 +404,7 @@ export component AppWindow inherits Window {
     callback about-requested();
     callback help-requested();
     callback extract-here-requested();
+    callback close-archive-requested();
     callback info-requested();
     callback copy-path-requested();
     callback open-location-requested();
@@ -565,6 +570,23 @@ export component AppWindow inherits Window {
                         viewbox-width: 32;
                         viewbox-height: 32;
                         commands: "M7 12 L12 7 L19 7 L24 12 L24 19 L19 24 L12 24 L7 19 Z M24 16 H30 M26 16 V21 M29 16 V20";
+                        stroke: #111111;
+                        stroke-width: 3px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
+                }
+                ToolButton {
+                    label: "关闭压缩包";
+                    active: root.has-archive && !root.busy;
+                    visible: root.has-archive;
+                    clicked => { root.close-archive-requested(); }
+                    Path {
+                        width: 24px;
+                        height: 24px;
+                        viewbox-width: 32;
+                        viewbox-height: 32;
+                        commands: "M3 8 H12 L15 11 H29 V26 H3 Z M11 15 L21 25 M21 15 L11 25";
                         stroke: #111111;
                         stroke-width: 3px;
                         stroke-line-cap: round;
@@ -825,9 +847,41 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
-                        Text { text: "文件名"; font-size: 12px; color: #666666; horizontal-stretch: 1; }
-                        Text { text: "备注"; font-size: 12px; color: #666666; width: 150px; }
-                        Text { text: "大小"; font-size: 12px; color: #666666; width: 96px; horizontal-alignment: right; }
+                        spacing: 0px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 18px;
+                            Text {
+                                text: "文件名" + (root.sort-key == "name" ? (root.sort-desc ? " ↓" : " ↑") : "");
+                                font-size: 12px;
+                                color: root.sort-key == "name" ? #111111 : #666666;
+                                width: parent.width;
+                                height: parent.height;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.sort-requested("name"); }
+                            }
+                        }
+                        Text { text: "备注"; font-size: 12px; color: #666666; width: 150px; vertical-alignment: center; }
+                        Rectangle {
+                            width: 96px;
+                            height: 18px;
+                            Text {
+                                text: "大小" + (root.sort-key == "size" ? (root.sort-desc ? " ↓" : " ↑") : "");
+                                font-size: 12px;
+                                color: root.sort-key == "size" ? #111111 : #666666;
+                                width: parent.width;
+                                height: parent.height;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.sort-requested("size"); }
+                            }
+                        }
                     }
                     Rectangle { height: 1px; background: #ececec; }
 
@@ -1060,6 +1114,9 @@ export component AppWindow inherits Window {
         background: #00000077;
         width: 100%;
         height: 100%;
+
+        // 遮罩层吞掉点击，避免弹窗打开时误触到后面的主界面按钮
+        TouchArea { width: 100%; height: 100%; }
 
         if root.password-visible : Rectangle {
             width: 400px;
@@ -1475,6 +1532,9 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             if (event.text == Key.A && event.modifiers.control) {
                 root.nav-key("select-all");
+                return accept;
+            } else if (event.text == Key.C && event.modifiers.control) {
+                root.nav-key("copy-files");
                 return accept;
             } else if (event.text == Key.UpArrow) {
                 root.nav-key("up");
