@@ -566,6 +566,8 @@ export component AppWindow inherits Window {
     in-out property <string> vault-new-password: "";
     // 清空已保存密码前的二次确认
     in-out property <bool> vault-confirm-clear: false;
+    // 已保存密码默认打码，需要时再点「显示」查看
+    in-out property <bool> vault-reveal-saved: false;
     callback vault-requested();
     callback vault-closed();
     callback vault-delete-saved(int);
@@ -1721,7 +1723,10 @@ export component AppWindow inherits Window {
     }
     // 弹窗关闭后把焦点还给键盘处理层，避免残留输入框焦点吞掉下一次点击
     changed password-visible => { if (!root.password-visible && !root.vault-visible && !root.today-visible) { keys.focus(); } }
-    changed vault-visible => { if (!root.vault-visible && !root.password-visible && !root.today-visible) { keys.focus(); } }
+    changed vault-visible => {
+        if (!root.vault-visible) { root.vault-reveal-saved = false; }
+        if (!root.vault-visible && !root.password-visible && !root.today-visible) { keys.focus(); }
+    }
     changed today-visible => { if (!root.today-visible && !root.password-visible && !root.vault-visible) { keys.focus(); } }
     changed test-visible => { if (!root.test-visible && !root.password-visible && !root.vault-visible && !root.today-visible) { keys.focus(); } }
     if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible || root.about-visible || root.today-visible || root.delete-visible || root.test-visible : Rectangle {
@@ -2326,7 +2331,7 @@ export component AppWindow inherits Window {
                                     spacing: 1px;
                                     horizontal-stretch: 1;
                                     Text {
-                                        text: it.password;
+                                        text: root.vault-reveal-saved ? it.password : "••••••••";
                                         font-size: 13px;
                                         color: #111111;
                                         overflow: elide;
@@ -2344,6 +2349,14 @@ export component AppWindow inherits Window {
                                     MiniButton {
                                         text: "复制";
                                         clicked => { root.vault-copy-password(it.password); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    MiniButton {
+                                        text: root.vault-reveal-saved ? "隐藏" : "显示";
+                                        clicked => { root.vault-reveal-saved = !root.vault-reveal-saved; }
                                     }
                                 }
                                 VerticalLayout {

@@ -2426,10 +2426,8 @@ fn archive_kind_label(path: &Path) -> String {
     "压缩包".to_string()
 }
 
-/// 生成压缩包信息条：格式 · 文件数 · 文件夹数 · 加密数 · 解压后 · 压缩后 · 压缩率。
-fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
-    let files: Vec<&formats::EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
-    // 有些格式（例如系统压缩生成的 ZIP）不单独记录文件夹条目，按路径前缀补算，避免信息条显示“0 个文件夹”。
+/// 计算压缩包内文件夹总数；部分 ZIP 不单独记录文件夹条目，会按路径前缀把隐式目录一并算上。
+fn archive_dir_count(entries: &[formats::EntryInfo]) -> usize {
     let mut dir_set: HashSet<String> = HashSet::new();
     for e in entries {
         let n = normalize_entry_name(&e.name);
@@ -2442,7 +2440,13 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
             dir_set.insert(parts[..i].join("/"));
         }
     }
-    let dirs = dir_set.len();
+    dir_set.len()
+}
+
+/// 生成压缩包信息条：格式 · 文件数 · 文件夹数 · 加密数 · 解压后 · 压缩后 · 压缩率。
+fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
+    let files: Vec<&formats::EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
+    let dirs = archive_dir_count(entries);
     let encrypted = files.iter().filter(|e| e.encrypted).count();
     let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let unpacked: u64 = files
@@ -7294,14 +7298,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 msg.push_str(&format!("\n格式：{fmt}"));
                 if !*state.local_mode.lock().unwrap() {
                     let entries = state.entries_all.lock().unwrap();
-                    let dirs = entries.iter().filter(|e| e.is_dir).count();
-                    let enc = entries.iter().filter(|e| e.encrypted).count();
+                    let files = entries.iter().filter(|e| !e.is_dir).count();
+                    let dirs = archive_dir_count(&entries);
+                    let enc = entries.iter().filter(|e| !e.is_dir && e.encrypted).count();
                     msg.push_str(&format!(
-                        "\n条目：{} 个（{} 个文件，{} 个文件夹，{} 个加密）",
-                        entries.len(),
-                        entries.len() - dirs,
-                        dirs,
-                        enc
+                        "\n文件：{} 个（{} 个加密）\n文件夹：{} 个",
+                        files, enc, dirs
                     ));
                 }
                 show_info(&ui, "压缩包信息", &msg);
