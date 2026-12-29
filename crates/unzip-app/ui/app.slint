@@ -110,6 +110,8 @@ export component AppWindow inherits Window {
     in property <bool> has-archive;
     // 当前是否可以解压：已打开压缩包，或在本机列表里选中了压缩包
     in property <bool> can-extract;
+    // 当前选中的条目路径（由界面即时更新，避免每次单击都重建列表）
+    in-out property <string> selected-path: "";
 
     // 密码弹窗
     in property <bool> password-visible;
@@ -137,6 +139,8 @@ export component AppWindow inherits Window {
     callback crumb-clicked(string);
     callback toggle-tree(string);
     callback select-row(string);
+    callback open-row(string, bool);
+    callback clear-selection();
     callback quit-requested();
     callback refresh-requested();
     callback about-requested();
@@ -666,6 +670,19 @@ export component AppWindow inherits Window {
                 border-radius: 12px;
                 border-width: 1px;
                 border-color: #e5e7eb;
+                // 点击空白处取消选中
+                TouchArea {
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        if (root.selected-path != "") {
+                            root.selected-path = "";
+                            root.clear-selection();
+                        }
+                    }
+                }
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
@@ -697,10 +714,10 @@ export component AppWindow inherits Window {
                                 y: 0;
                                 width: parent.width;
                                 height: 34px;
-                                background: row.selected ? #dbeafe : (row.clickable ? #ffffff : #f3f4f6);
+                                background: row.path == root.selected-path ? #dbeafe : #ffffff;
                                 border-radius: 4px;
                                 border-width: 1px;
-                                border-color: row.selected ? #93c5fd : (row.clickable ? #dbe3ec : #eef0f3);
+                                border-color: row.path == root.selected-path ? #93c5fd : #dbe3ec;
                                 HorizontalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
@@ -733,11 +750,14 @@ export component AppWindow inherits Window {
                                 }
                             }
                             TouchArea {
-                                mouse-cursor: row.clickable ? pointer : default;
+                                mouse-cursor: pointer;
                                 clicked => {
-                                    if (row.clickable) {
-                                        root.select-row(row.path);
-                                    }
+                                    root.selected-path = row.path;
+                                    root.select-row(row.path);
+                                }
+                                double-clicked => {
+                                    root.selected-path = row.path;
+                                    root.open-row(row.path, row.is-dir);
                                 }
                             }
                         }

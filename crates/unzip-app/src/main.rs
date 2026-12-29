@@ -91,7 +91,7 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         encrypted: e.encrypted,
         path: path.into(),
         is_dir: e.is_dir,
-        clickable: e.is_dir,
+        clickable: true,
         selected: false,
     }
 }
@@ -132,7 +132,7 @@ fn build_tree_rows(entries: &[formats::EntryInfo], current_dir: &str) -> Vec<Tre
                 path: path.clone().into(),
                 label: label.into(),
                 active: path == current,
-                has_children: !child.children.is_empty(),
+                has_children: false,
                 expanded: true,
             });
             walk(child, &path, depth + 1, current, out);
@@ -350,14 +350,14 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             name: name.into(),
             size_text: format_size(size).into(),
             note: if arc {
-                "压缩包 · 点击打开".into()
+                "压缩包 · 双击打开".into()
             } else {
                 "".into()
             },
             encrypted: false,
             path: path.to_string_lossy().into_owned().into(),
             is_dir: false,
-            clickable: arc,
+            clickable: true,
             selected: false,
         });
     }
@@ -544,8 +544,6 @@ struct AppState {
     local_tree_expanded: Arc<Mutex<HashSet<PathBuf>>>,
     /// 当前在右侧列表中选中的条目路径。
     selected: Arc<Mutex<Option<String>>>,
-    /// 最近一次单击的条目与时间（用于自己判定双击，避免列表重建打断系统双击计时）。
-    last_click: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl AppState {
@@ -563,7 +561,6 @@ impl AppState {
             local_dir: Arc::new(Mutex::new(None)),
             local_tree_expanded: Arc::new(Mutex::new(HashSet::new())),
             selected: Arc::new(Mutex::new(None)),
-            last_click: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -574,6 +571,7 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
     let query = state.search.lock().unwrap().trim().to_string();
     let expanded = state.local_tree_expanded.lock().unwrap().clone();
     let sel = state.selected.lock().unwrap().clone();
+    ui.set_selected_path(sel.clone().unwrap_or_default().into());
     let tree = local_tree_rows(dir.as_deref(), &expanded);
     let crumb = local_breadcrumb(dir.as_deref());
     ui.set_tree(ModelRc::new(VecModel::from(tree)));
@@ -615,6 +613,7 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     let dir = state.current_dir.lock().unwrap().clone();
     let query = state.search.lock().unwrap().trim().to_string();
     let sel = state.selected.lock().unwrap().clone();
+    ui.set_selected_path(sel.clone().unwrap_or_default().into());
 
     ui.set_tree(ModelRc::new(VecModel::from(build_tree_rows(
         &entries, &dir,
@@ -708,6 +707,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
     ui.set_empty_text("正在读取压缩包…".into());
     *state.selected.lock().unwrap() = None;
+    ui.set_selected_path("".into());
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
     state.entries_all.lock().unwrap().clear();
@@ -1167,7 +1167,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
                     *state.search.lock().unwrap() = String::new();
                     *state.selected.lock().unwrap() = None;
-                    *state.last_click.lock().unwrap() = None;
                     ui.set_search_text("".into());
                     refresh_local_view(&ui, &state);
                 } else if is_archive_file(&p) {
@@ -1181,7 +1180,6 @@ fn main() -> Result<(), slint::PlatformError> {
             *state.current_dir.lock().unwrap() = raw;
             *state.search.lock().unwrap() = String::new();
             *state.selected.lock().unwrap() = None;
-            *state.last_click.lock().unwrap() = None;
             ui.set_search_text("".into());
             refresh_view(&ui, &state);
         });
@@ -1232,47 +1230,42 @@ fn main() -> Result<(), slint::PlatformError> {
             refresh_local_view(&ui, &state);
         });
     }
-    // 右侧列表：单击选中一行
+    // 右侧列表：单击选中一行（只更新选中状态，不重建列表，保证双击可靠）
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_select_row(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let raw = path.to_string();
-            // 自己判定双击：500ms 内再次点同一条目 => 打开
-            let is_double = {
-                let prev = state.last_click.lock().unwrap().clone();
-                matches!(prev, Some((p, t)) if p == raw && t.elapsed() < Duration::from_millis(500))
+            let local = *state.local_mode.lock().unwrap();
+            let p = Path::new(&raw);
+            let is_arc = local && p.is_file() && is_archive_file(p);
+            *state.selected.lock().unwrap() = Some(raw.clone());
+            ui.set_selected_path(raw.clone().into());
+            ui.set_can_extract(local && is_arc || !local);
+            let name = raw
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&raw)
+                .to_string();
+            let hint = if p.is_dir() {
+                "双击打开"
+            } else if is_arc {
+                "双击打开，或点「解压到这里」「全部解压」"
+            } else {
+                "可点「信息」「复制路径」「打开位置」"
             };
-            if is_double {
-                *state.last_click.lock().unwrap() = None;
-                // 复用“进入/打开”的逻辑
-                if *state.local_mode.lock().unwrap() {
-                    let p = PathBuf::from(&raw);
-                    if p.is_dir() {
-                        *state.local_dir.lock().unwrap() = Some(p.clone());
-                        expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
-                        *state.search.lock().unwrap() = String::new();
-                        *state.selected.lock().unwrap() = None;
-                        ui.set_search_text("".into());
-                        refresh_local_view(&ui, &state);
-                    } else if is_archive_file(&p) {
-                        *state.password.lock().unwrap() = None;
-                        *state.auto_dest.lock().unwrap() = None;
-                        *state.archive.lock().unwrap() = Some(p.clone());
-                        open_archive(&ui, &state, p);
-                    }
-                } else {
-                    *state.current_dir.lock().unwrap() = raw;
-                    *state.search.lock().unwrap() = String::new();
-                    *state.selected.lock().unwrap() = None;
-                    ui.set_search_text("".into());
-                    refresh_view(&ui, &state);
-                }
-                return;
-            }
-            *state.last_click.lock().unwrap() = Some((raw.clone(), Instant::now()));
-            *state.selected.lock().unwrap() = Some(raw);
+            ui.set_status_text(format!("已选中：{name} · {hint}").into());
+        });
+    }
+    // 点击列表空白处：取消选中
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_clear_selection(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            *state.selected.lock().unwrap() = None;
             if *state.local_mode.lock().unwrap() {
                 refresh_local_view(&ui, &state);
             } else {
@@ -1280,7 +1273,41 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // 返回上一级
+    // 右侧列表：双击打开文件夹/压缩包
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_row(move |path, is_dir| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = path.to_string();
+            if *state.local_mode.lock().unwrap() {
+                let p = PathBuf::from(&raw);
+                if is_dir && p.is_dir() {
+                    *state.local_dir.lock().unwrap() = Some(p.clone());
+                    expand_ancestors(&mut state.local_tree_expanded.lock().unwrap(), &p);
+                    *state.search.lock().unwrap() = String::new();
+                    *state.selected.lock().unwrap() = None;
+                    ui.set_search_text("".into());
+                    refresh_local_view(&ui, &state);
+                } else if !is_dir && is_archive_file(&p) {
+                    *state.password.lock().unwrap() = None;
+                    *state.auto_dest.lock().unwrap() = None;
+                    *state.archive.lock().unwrap() = Some(p.clone());
+                    open_archive(&ui, &state, p);
+                }
+                return;
+            }
+            // 压缩包模式：只进入文件夹；对普通文件双击不做处理
+            if !is_dir {
+                return;
+            }
+            *state.current_dir.lock().unwrap() = raw;
+            *state.search.lock().unwrap() = String::new();
+            *state.selected.lock().unwrap() = None;
+            ui.set_search_text("".into());
+            refresh_view(&ui, &state);
+        });
+    } // 返回上一级
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
@@ -1317,6 +1344,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_search_changed(move |text| {
             let Some(ui) = ui_weak.upgrade() else { return };
             *state.search.lock().unwrap() = text.to_string();
+            *state.selected.lock().unwrap() = None;
             if *state.local_mode.lock().unwrap() {
                 refresh_local_view(&ui, &state);
             } else {
@@ -1337,7 +1365,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_refresh_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            *state.selected.lock().unwrap() = None;
             if *state.local_mode.lock().unwrap() {
                 refresh_local_view(&ui, &state);
             } else {
