@@ -112,34 +112,8 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ---------- 空状态（同时也是拖放提示） ----------
-        if !root.has-archive : Rectangle {
-            vertical-stretch: 1;
-            background: white;
-            border-radius: 12px;
-            border-width: 2px;
-            border-color: #cbd5e1;
-            VerticalLayout {
-                alignment: center;
-                spacing: 10px;
-                Text {
-                    text: "把压缩包拖到这里";
-                    horizontal-alignment: center;
-                    font-size: 20px;
-                    font-weight: 600;
-                    color: #334155;
-                }
-                Text {
-                    text: "支持 ZIP / 7Z / RAR / TAR / GZ / BZ2 / XZ / ZST，也可以点击右上角「打开压缩包」";
-                    horizontal-alignment: center;
-                    font-size: 13px;
-                    color: #64748b;
-                }
-            }
-        }
-
-        // ---------- 文件夹目录树 + 文件列表 + 搜索 ----------
-        if root.has-archive : HorizontalLayout {
+        // ---------- 文件夹目录树 + 文件列表 + 搜索（未打开压缩包时也显示此布局） ----------
+        HorizontalLayout {
             vertical-stretch: 1;
             spacing: 10px;
 

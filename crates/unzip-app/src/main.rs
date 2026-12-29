@@ -350,7 +350,8 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_busy(true);
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
-    ui.set_breadcrumb("".into());
+    ui.set_breadcrumb("正在读取…".into());
+    ui.set_empty_text("正在读取压缩包…".into());
     ui.set_can_go_up(false);
     ui.set_search_text("".into());
     state.entries_all.lock().unwrap().clear();
@@ -402,6 +403,10 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
 }
 
 fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipError) {
+    ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_breadcrumb("未打开压缩包".into());
+    ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
+    ui.set_can_go_up(false);
     match e {
         UnzipError::PasswordRequired => {
             ui.set_has_archive(false);
@@ -653,6 +658,8 @@ fn parse_args() -> StartMode {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
+    ui.set_breadcrumb("未打开压缩包".into());
     let state = AppState::new();
     let start_mode = parse_args();
 
