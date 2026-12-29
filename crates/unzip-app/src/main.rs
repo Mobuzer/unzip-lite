@@ -12,11 +12,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
+use i18n::set_english;
 use unzip_core::formats::{self, ConflictChoice, ExtractOptions, OverwritePolicy};
 use unzip_core::redact;
 use unzip_core::{NameEncoding, UnzipError};
 
 mod doc_thumb;
+mod i18n;
 mod unrar;
 mod vault;
 #[cfg(windows)]
@@ -51,7 +53,7 @@ fn shell_open(path: &Path) -> Result<(), String> {
         if ret as isize > 32 {
             Ok(())
         } else {
-            Err("系统没有为这种文件关联默认程序，或文件无法打开".to_string())
+            Err(crate::i18n::tr("系统没有为这种文件关联默认程序，或文件无法打开").to_string())
         }
     }
     #[cfg(not(windows))]
@@ -120,17 +122,17 @@ fn recycle_paths(paths: &[PathBuf]) -> Result<(), String> {
         | FOF_WANTNUKEWARNING) as u16;
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
-        return Err(format!("系统返回错误码 {rc}"));
+        return Err(crate::trf!("系统返回错误码 {rc}"));
     }
     if op.fAnyOperationsAborted != 0 {
-        return Err("操作已取消".into());
+        return Err(crate::i18n::tr("操作已取消").into());
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
 fn recycle_paths(_paths: &[PathBuf]) -> Result<(), String> {
-    Err("当前系统不支持回收站".into())
+    Err(crate::i18n::tr("当前系统不支持回收站").into())
 }
 
 /// 只允许删除本机绝对路径下的具体条目，拒绝盘符根目录等危险目标。
@@ -253,20 +255,20 @@ fn today_scan_roots() -> Vec<(PathBuf, &'static str)> {
         use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
         let mut out = Vec::new();
         if let Some(p) = known_folder_path(&FOLDERID_Desktop) {
-            out.push((p, "桌面"));
+            out.push((p, crate::i18n::tr("桌面")));
         }
         if let Some(p) = known_folder_path(&FOLDERID_Downloads) {
-            out.push((p, "下载"));
+            out.push((p, crate::i18n::tr("下载")));
         }
         if let Some(p) = known_folder_path(&FOLDERID_Documents) {
-            out.push((p, "文档"));
+            out.push((p, crate::i18n::tr("文档")));
         }
         if out.is_empty() {
             if let Some(profile) = std::env::var_os("USERPROFILE") {
                 let base = PathBuf::from(profile);
-                out.push((base.join("Desktop"), "桌面"));
-                out.push((base.join("Downloads"), "下载"));
-                out.push((base.join("Documents"), "文档"));
+                out.push((base.join("Desktop"), crate::i18n::tr("桌面")));
+                out.push((base.join("Downloads"), crate::i18n::tr("下载")));
+                out.push((base.join("Documents"), crate::i18n::tr("文档")));
             }
         }
         out
@@ -373,10 +375,10 @@ fn refresh_today_rows(ui: &AppWindow) {
     let count = rows.len();
     ui.set_today_rows(ModelRc::new(VecModel::from(rows)));
     ui.set_today_summary(
-        format!("今天进入电脑的压缩包（桌面、下载、文档及下一层子文件夹，共 {count} 个）").into(),
+        crate::trf!("今天进入电脑的压缩包（桌面、下载、文档及下一层子文件夹，共 {count} 个）").into(),
     );
     ui.set_today_empty_text(
-        "今天还没有新进入电脑的压缩包。\n把压缩包下载或复制到桌面、下载、文档后，点「刷新」即可看到。"
+        crate::i18n::tr("今天还没有新进入电脑的压缩包。\n把压缩包下载或复制到桌面、下载、文档后，点「刷新」即可看到。")
             .into(),
     );
 }
@@ -414,7 +416,7 @@ fn format_recent_opened_at(secs: u64) -> String {
     };
     let today = local_today();
     if today == Some((dt.year, dt.month, dt.day)) {
-        format!("今天 {:02}:{:02}", dt.hour, dt.minute)
+        crate::trf!("今天 {:02}:{:02}", dt.hour, dt.minute)
     } else if today.map(|(y, _, _)| y == dt.year).unwrap_or(false) {
         format!("{:02}-{:02} {:02}:{:02}", dt.month, dt.day, dt.hour, dt.minute)
     } else {
@@ -478,10 +480,10 @@ fn refresh_recent_rows(ui: &AppWindow, state: &AppState) {
     let count = rows.len();
     ui.set_today_rows(ModelRc::new(VecModel::from(rows)));
     ui.set_today_summary(
-        format!("最近打开过的压缩包（共 {count} 个，最多保留 {MAX_RECENT_ARCHIVES} 个）").into(),
+        crate::trf!("最近打开过的压缩包（共 {count} 个，最多保留 {MAX_RECENT_ARCHIVES} 个）").into(),
     );
     ui.set_today_empty_text(
-        "还没有打开过压缩包。\n从工具栏「打开」或双击压缩包打开后，会记在这里，下次启动也能看到。"
+        crate::i18n::tr("还没有打开过压缩包。\n从工具栏「打开」或双击压缩包打开后，会记在这里，下次启动也能看到。")
             .into(),
     );
 }
@@ -560,11 +562,11 @@ fn cleanup_old_previews() {
 fn format_duration(seconds: f64) -> String {
     let s = seconds.ceil().max(1.0);
     if s < 60.0 {
-        format!("{} 秒", s as u64)
+        crate::trf!("{} 秒", s as u64)
     } else if s < 3600.0 {
-        format!("{} 分 {} 秒", (s / 60.0) as u64, (s % 60.0) as u64)
+        crate::trf!("{} 分 {} 秒", (s / 60.0) as u64, (s % 60.0) as u64)
     } else {
-        format!("{} 小时 {} 分", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+        crate::trf!("{} 小时 {} 分", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
     }
 }
 
@@ -572,11 +574,11 @@ fn format_duration(seconds: f64) -> String {
 fn format_elapsed_short(seconds: f64) -> String {
     let s = seconds.max(0.0);
     if s < 60.0 {
-        format!("{s:.1} 秒")
+        crate::trf!("{s:.1} 秒")
     } else if s < 3600.0 {
-        format!("{} 分 {} 秒", (s / 60.0) as u64, (s % 60.0) as u64)
+        crate::trf!("{} 分 {} 秒", (s / 60.0) as u64, (s % 60.0) as u64)
     } else {
-        format!("{} 小时 {} 分", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+        crate::trf!("{} 小时 {} 分", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
     }
 }
 
@@ -603,21 +605,20 @@ fn test_progress_fraction(p: &formats::Progress) -> f32 {
 
 fn test_files_text(p: &formats::Progress) -> String {
     if p.files_total > 0 {
-        format!("已检查：{} / {} 个文件", p.files_done, p.files_total)
+        crate::trf!("已检查：{} / {} 个文件", p.files_done, p.files_total)
     } else {
-        format!("已检查：{} 个文件", p.files_done)
+        crate::trf!("已检查：{} 个文件", p.files_done)
     }
 }
 
 fn test_bytes_text(p: &formats::Progress) -> String {
     if p.bytes_total > 0 {
-        format!(
-            "已处理：{} / {}",
+        crate::trf!("已处理：{} / {}",
             format_size(p.bytes_done),
             format_size(p.bytes_total)
         )
     } else {
-        format!("已处理：{}", format_size(p.bytes_done))
+        crate::trf!("已处理：{}", format_size(p.bytes_done))
     }
 }
 
@@ -666,29 +667,29 @@ fn archive_packed_bytes(
 /// 测试弹窗里的压缩率文本（压缩后 / 解压后），未知时不乱算。
 fn test_ratio_text(packed: u64, unpacked: u64) -> String {
     if packed > 0 && unpacked > 0 {
-        format!("压缩率：{:.1}%", packed as f64 * 100.0 / unpacked as f64)
+        crate::trf!("压缩率：{:.1}%", packed as f64 * 100.0 / unpacked as f64)
     } else {
-        "压缩率：—".to_string()
+        crate::i18n::tr("压缩率：—").to_string()
     }
 }
 
 /// 测试弹窗里的预计剩余时间文本；刚开始或总大小未知时显示“—”。
 fn test_eta_text(p: &formats::Progress, elapsed_secs: f64) -> String {
     if elapsed_secs < 0.5 || p.bytes_done == 0 || p.bytes_total == 0 {
-        return "剩余：—".to_string();
+        return crate::i18n::tr("剩余：—").to_string();
     }
     if p.bytes_done >= p.bytes_total {
-        return "剩余：0 秒".to_string();
+        return crate::i18n::tr("剩余：0 秒").to_string();
     }
     let speed = p.bytes_done as f64 / elapsed_secs;
     if !speed.is_finite() || speed <= 0.0 {
-        return "剩余：—".to_string();
+        return crate::i18n::tr("剩余：—").to_string();
     }
     let eta = (p.bytes_total - p.bytes_done) as f64 / speed;
     if !eta.is_finite() || eta < 0.0 {
-        "剩余：—".to_string()
+        crate::i18n::tr("剩余：—").to_string()
     } else {
-        format!("剩余：约 {}", format_duration(eta))
+        crate::trf!("剩余：约 {}", format_duration(eta))
     }
 }
 
@@ -698,24 +699,24 @@ fn batch_error_details(failed: &[String], skipped: &[String]) -> String {
     const MAX_SKIPPED: usize = 3;
     let mut parts: Vec<String> = Vec::new();
     if !failed.is_empty() {
-        parts.push(format!("未通过（{} 个）：", failed.len()));
+        parts.push(crate::trf!("未通过（{} 个）：", failed.len()));
         for line in failed.iter().take(MAX_FAILED) {
             parts.push(format!("· {line}"));
         }
         if failed.len() > MAX_FAILED {
-            parts.push(format!("… 还有 {} 个未通过", failed.len() - MAX_FAILED));
+            parts.push(crate::trf!("… 还有 {} 个未通过", failed.len() - MAX_FAILED));
         }
     }
     if !skipped.is_empty() {
         if !parts.is_empty() {
             parts.push(String::new());
         }
-        parts.push(format!("跳过（{} 个）：", skipped.len()));
+        parts.push(crate::trf!("跳过（{} 个）：", skipped.len()));
         for line in skipped.iter().take(MAX_SKIPPED) {
             parts.push(format!("· {line}"));
         }
         if skipped.len() > MAX_SKIPPED {
-            parts.push(format!("… 还有 {} 个跳过", skipped.len() - MAX_SKIPPED));
+            parts.push(crate::trf!("… 还有 {} 个跳过", skipped.len() - MAX_SKIPPED));
         }
     }
     parts.join("\n")
@@ -757,7 +758,7 @@ fn format_bytes_eta(bytes_done: u64, bytes_total: u64, elapsed_secs: f64) -> Str
     let mut out = format!("{} /s", format_size(speed as u64));
     if bytes_total > bytes_done {
         let eta = (bytes_total - bytes_done) as f64 / speed;
-        out.push_str(&format!("，约剩 {}", format_duration(eta)));
+        out.push_str(&crate::trf!("，约剩 {}", format_duration(eta)));
     }
     out
 }
@@ -836,7 +837,7 @@ fn archive_stem(path: &Path) -> String {
         }
     }
     if name.is_empty() {
-        "解压文件".to_string()
+        crate::i18n::tr("解压文件").to_string()
     } else {
         name
     }
@@ -886,16 +887,16 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
     EntryRow {
         name: display.into(),
         size_text: if e.is_dir {
-            "文件夹".into()
+            crate::i18n::tr("文件夹").into()
         } else if e.size_known {
             format_size(e.size).into()
         } else {
-            "未知".into()
+            crate::i18n::tr("未知").into()
         },
         note: match (e.encrypted, &e.note) {
-            (true, Some(n)) => format!("已加密 · {n}").into(),
-            (true, None) => "已加密".into(),
-            (false, Some(n)) => n.clone().into(),
+            (true, Some(n)) => crate::trf!("已加密 · {n}").into(),
+            (true, None) => crate::i18n::tr("已加密").into(),
+            (false, Some(n)) => unzip_core::i18n::tr(n).into(),
             (false, None) => "".into(),
         },
         encrypted: e.encrypted,
@@ -929,9 +930,9 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         encrypted_text: if e.is_dir {
             "—".into()
         } else if e.encrypted {
-            "是".into()
+            crate::i18n::tr("是").into()
         } else {
-            "否".into()
+            crate::i18n::tr("否").into()
         },
         note_detail: e.note.clone().unwrap_or_default().into(),
     }
@@ -982,7 +983,7 @@ fn build_tree_rows(entries: &[formats::EntryInfo], current_dir: &str) -> Vec<Tre
 
     let mut out = vec![TreeRow {
         path: "".into(),
-        label: "全部文件".into(),
+        label: crate::i18n::tr("全部文件").into(),
         active: current_dir.is_empty(),
         has_children: false,
         expanded: true,
@@ -1032,7 +1033,7 @@ fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
         let path = format!("{prefix}{seg}");
         out.push(simple_row(
             seg.clone(),
-            "文件夹".into(),
+            crate::i18n::tr("文件夹").into(),
             "".into(),
             path,
             true,
@@ -1065,9 +1066,9 @@ fn rows_for_search(entries: &[formats::EntryInfo], query: &str) -> Vec<EntryRow>
 
 fn breadcrumb_for(dir: &str) -> String {
     if dir.is_empty() {
-        return "全部文件".into();
+        return crate::i18n::tr("全部文件").into();
     }
-    let mut s = String::from("全部文件");
+    let mut s = String::from(crate::i18n::tr("全部文件"));
     for p in dir.split('/').filter(|x| !x.is_empty()) {
         s.push_str(" / ");
         s.push_str(p);
@@ -1119,7 +1120,7 @@ fn available_drives() -> Vec<(char, String)> {
         .filter_map(|c| {
             let root = format!("{c}:\\");
             if Path::new(&root).exists() {
-                Some((c, format!("{c}盘")))
+                Some((c, crate::trf!("{c}盘")))
             } else {
                 None
             }
@@ -1129,14 +1130,14 @@ fn available_drives() -> Vec<(char, String)> {
 
 fn local_breadcrumb(dir: Option<&Path>) -> String {
     let Some(dir) = dir else {
-        return "此电脑".into();
+        return crate::i18n::tr("此电脑").into();
     };
     let s = dir.to_string_lossy();
     let mut parts = s.split(['\\', '/']).filter(|x| !x.is_empty());
     let root = parts.next().unwrap_or("");
     let letter = root.trim_end_matches(':').to_ascii_uppercase();
     let mut out = if letter.len() == 1 {
-        format!("{letter}盘")
+        crate::trf!("{letter}盘")
     } else {
         root.to_string()
     };
@@ -1183,7 +1184,7 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             .map(|(c, label)| {
                 simple_row(
                     label,
-                    "磁盘".into(),
+                    crate::i18n::tr("磁盘").into(),
                     "".into(),
                     format!("{c}:\\"),
                     true,
@@ -1215,7 +1216,7 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
     for (name, path) in dirs {
         let mut row = simple_row(
             name,
-            "文件夹".into(),
+            crate::i18n::tr("文件夹").into(),
             "".into(),
             path.to_string_lossy().into_owned(),
             true,
@@ -1238,7 +1239,7 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             .unwrap_or_else(|| "—".into());
         let arc = is_archive_file(&path);
         let note = if arc {
-            "压缩包 · 双击打开".to_string()
+            crate::i18n::tr("压缩包 · 双击打开").to_string()
         } else {
             String::new()
         };
@@ -1250,7 +1251,7 @@ fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
             false,
         );
         row.modified_text = modified_text.into();
-        row.encrypted_text = "否".into();
+        row.encrypted_text = crate::i18n::tr("否").into();
         out.push(row);
     }
     out
@@ -1337,7 +1338,7 @@ fn expand_ancestors(expanded: &mut HashSet<PathBuf>, dir: &Path) {
 /// 本机模式的面包屑：此电脑 › C盘 › 文件夹 › …
 fn local_crumbs(dir: Option<&Path>) -> Vec<Crumb> {
     let mut out = vec![Crumb {
-        label: "此电脑".into(),
+        label: crate::i18n::tr("此电脑").into(),
         path: "".into(),
         clickable: dir.is_some(),
         sep: false,
@@ -1351,8 +1352,7 @@ fn local_crumbs(dir: Option<&Path>) -> Vec<Crumb> {
         match comp {
             std::path::Component::Prefix(p) => {
                 let s = p.as_os_str().to_string_lossy().into_owned();
-                drive_label = format!(
-                    "{}盘",
+                drive_label = crate::trf!("{}盘",
                     s.trim_end_matches([':', '\\', '/']).to_ascii_uppercase()
                 );
                 prefix.push(p.as_os_str());
@@ -1388,7 +1388,7 @@ fn local_crumbs(dir: Option<&Path>) -> Vec<Crumb> {
 /// 压缩包模式的面包屑：全部文件 › a › b
 fn archive_crumbs(dir: &str) -> Vec<Crumb> {
     let mut out = vec![Crumb {
-        label: "全部文件".into(),
+        label: crate::i18n::tr("全部文件").into(),
         path: "".into(),
         clickable: !dir.is_empty(),
         sep: false,
@@ -1762,7 +1762,7 @@ impl AppState {
 fn archive_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "压缩包".to_string())
+        .unwrap_or_else(|| crate::i18n::tr("压缩包").to_string())
 }
 
 /// 记录一个已经验证正确的密码到“本次用过的密码”（只在内存里，自动去重）。
@@ -1770,7 +1770,7 @@ fn record_used_password(state: &AppState, archive: &Path, pw: &str) {
     if pw.is_empty() {
         return;
     }
-    let source = format!("来自 {}", archive_label(archive));
+    let source = crate::trf!("来自 {}", archive_label(archive));
     let mut list = state.used_passwords.lock().unwrap();
     list.retain(|e| e.password != pw);
     list.insert(
@@ -1788,7 +1788,7 @@ fn save_password(state: &AppState, archive: &Path, pw: &str) {
     if pw.is_empty() {
         return;
     }
-    let source = format!("来自 {}", archive_label(archive));
+    let source = crate::trf!("来自 {}", archive_label(archive));
     let snapshot = {
         let mut list = state.saved_passwords.lock().unwrap();
         if let Some(existing) = list.iter_mut().find(|e| e.password == pw) {
@@ -1808,7 +1808,7 @@ fn save_password(state: &AppState, archive: &Path, pw: &str) {
     if let Err(e) = vault::save(&snapshot) {
         println!(
             "{}",
-            redact::log_line(&format!("密码库保存失败：{e}"), None)
+            redact::log_line(&crate::trf!("密码库保存失败：{e}"), None)
         );
     }
 }
@@ -1881,7 +1881,7 @@ fn prompt_delete_local_paths(ui: &AppWindow, state: &AppState, paths: Vec<PathBu
         }
     }
     if targets.is_empty() {
-        ui.set_status_text("没有可删除的项目".into());
+        ui.set_status_text(crate::i18n::tr("没有可删除的项目").into());
         return;
     }
     let total = targets.len();
@@ -1892,16 +1892,15 @@ fn prompt_delete_local_paths(ui: &AppWindow, state: &AppState, paths: Vec<PathBu
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string());
-            let kind = if p.is_dir() { "文件夹" } else { "文件" };
+            let kind = if p.is_dir() { crate::i18n::tr("文件夹") } else { crate::i18n::tr("文件") };
             format!("· {name}（{kind}）")
         })
         .collect();
     let mut shown: Vec<String> = entries.iter().take(4).cloned().collect();
     if total > 4 {
-        shown.push(format!("… 等共 {total} 项"));
+        shown.push(crate::trf!("… 等共 {total} 项"));
     }
-    let message = format!(
-        "以下 {total} 个项目将移到回收站，之后可以从回收站还原：\n\n{}",
+    let message = crate::trf!("以下 {total} 个项目将移到回收站，之后可以从回收站还原：\n\n{}",
         shown.join("\n")
     );
     *state.pending_delete.lock().unwrap() = targets;
@@ -1916,13 +1915,13 @@ fn request_delete_selection(ui: &AppWindow, state: &AppState) {
     }
     if !*state.local_mode.lock().unwrap() {
         if state.selected.lock().unwrap().is_some() {
-            ui.set_status_text("压缩包里的内容不能直接删除".into());
+            ui.set_status_text(crate::i18n::tr("压缩包里的内容不能直接删除").into());
         }
         return;
     }
     if state.local_dir.lock().unwrap().is_none() {
         if state.selected.lock().unwrap().is_some() {
-            ui.set_status_text("不能删除磁盘".into());
+            ui.set_status_text(crate::i18n::tr("不能删除磁盘").into());
         }
         return;
     }
@@ -1979,14 +1978,13 @@ fn confirm_pending_delete(ui: &AppWindow, state: &AppState) {
             clear_selected(state);
             ui.set_selected_path("".into());
             refresh_local_view(ui, state);
-            ui.set_status_text(format!("已移到回收站：{total} 项").into());
+            ui.set_status_text(crate::trf!("已移到回收站：{total} 项").into());
         }
         Err(e) => {
             show_info(
                 ui,
-                "移到回收站失败",
-                &format!(
-                    "没有删除任何内容：{e}。\n如果这个位置不支持回收站，请在资源管理器中手动处理。"
+                crate::i18n::tr("移到回收站失败"),
+                &crate::trf!("没有删除任何内容：{e}。\n如果这个位置不支持回收站，请在资源管理器中手动处理。"
                 ),
             );
         }
@@ -2113,15 +2111,15 @@ fn refresh_local_view(ui: &AppWindow, state: &AppState) {
         let q = query.to_lowercase();
         rows.retain(|r| r.name.trim_end_matches('/').to_lowercase().contains(&q));
         let count = rows.len();
-        ui.set_empty_text("没有找到匹配的文件".into());
+        ui.set_empty_text(crate::i18n::tr("没有找到匹配的文件").into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
-        ui.set_status_text(format!("搜索「{query}」：找到 {count} 项").into());
+        ui.set_status_text(crate::trf!("搜索「{query}」：找到 {count} 项").into());
     } else {
         let count = rows.len();
-        ui.set_empty_text("这个文件夹是空的".into());
+        ui.set_empty_text(crate::i18n::tr("这个文件夹是空的").into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
         ui.set_status_text(
-            format!("{crumb}：{count} 项 · 单击选中，双击打开 · ↑↓ 选择 → 打开 ← 返回").into(),
+            crate::trf!("{crumb}：{count} 项 · 单击选中，双击打开 · ↑↓ 选择 → 打开 ← 返回").into(),
         );
     }
 }
@@ -2157,20 +2155,19 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     }
     if query.is_empty() {
         let count = rows.len();
-        ui.set_empty_text("这个文件夹是空的".into());
+        ui.set_empty_text(crate::i18n::tr("这个文件夹是空的").into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
         ui.set_status_text(
-            format!(
-                "{}：{count} 项 · 单击选中，双击打开 · ↑↓ 选择 → 打开 ← 返回",
+            crate::trf!("{}：{count} 项 · 单击选中，双击打开 · ↑↓ 选择 → 打开 ← 返回",
                 breadcrumb_for(&dir)
             )
             .into(),
         );
     } else {
         let count = rows.len();
-        ui.set_empty_text("没有找到匹配的文件".into());
+        ui.set_empty_text(crate::i18n::tr("没有找到匹配的文件").into());
         ui.set_entries(ModelRc::new(VecModel::from(rows)));
-        ui.set_status_text(format!("搜索「{query}」：找到 {count} 项").into());
+        ui.set_status_text(crate::trf!("搜索「{query}」：找到 {count} 项").into());
     }
 }
 
@@ -2231,10 +2228,10 @@ fn is_zip_path(path: &Path) -> bool {
 
 fn refresh_encoding_label(ui: &AppWindow, state: &AppState) {
     let label = match *state.name_encoding.lock().unwrap() {
-        None => "文件名编码：自动",
-        Some(NameEncoding::Gbk) => "文件名编码：GBK",
-        Some(NameEncoding::Utf8) => "文件名编码：UTF-8",
-        Some(NameEncoding::Raw) => "文件名编码：原始",
+        None => crate::i18n::tr("文件名编码：自动"),
+        Some(NameEncoding::Gbk) => crate::i18n::tr("文件名编码：GBK"),
+        Some(NameEncoding::Utf8) => crate::i18n::tr("文件名编码：UTF-8"),
+        Some(NameEncoding::Raw) => crate::i18n::tr("文件名编码：原始"),
     };
     ui.set_zip_encoding_label(label.into());
 }
@@ -2258,9 +2255,9 @@ fn show_unrar_needed(ui: &AppWindow, title: &str) {
     show_info(
         ui,
         title,
-        "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开右上角「帮助」里的「关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。",
+        crate::i18n::tr("当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开右上角「帮助」里的「关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。"),
     );
-    ui.set_info_extra_label("去下载 UnRAR".into());
+    ui.set_info_extra_label(crate::i18n::tr("去下载 UnRAR").into());
     ui.set_info_extra_visible(true);
 }
 
@@ -2279,8 +2276,7 @@ fn show_info_with_folder(
 /// 刷新「关于」窗口里的 UnRAR 状态与提示。
 fn update_about_ui(ui: &AppWindow, extra_message: &str) {
     ui.set_about_version(
-        format!(
-            "版本 {} · GPL-3.0-only · 只解压，不创建压缩包",
+        crate::trf!("版本 {} · GPL-3.0-only · 只解压，不创建压缩包",
             env!("CARGO_PKG_VERSION")
         )
         .into(),
@@ -2288,16 +2284,16 @@ fn update_about_ui(ui: &AppWindow, extra_message: &str) {
     ui.set_about_unrar_busy(false);
     match unrar::installed_path() {
         Some(_) => {
-            ui.set_about_unrar_status("UnRAR 可选模块：已安装，可解压加密 RAR".into());
-            ui.set_about_unrar_button("重新下载".into());
+            ui.set_about_unrar_status(crate::i18n::tr("UnRAR 可选模块：已安装，可解压加密 RAR").into());
+            ui.set_about_unrar_button(crate::i18n::tr("重新下载").into());
             ui.set_about_unrar_message(extra_message.into());
         }
         None => {
-            ui.set_about_unrar_status("UnRAR 可选模块：未安装".into());
-            ui.set_about_unrar_button("下载 UnRAR".into());
+            ui.set_about_unrar_status(crate::i18n::tr("UnRAR 可选模块：未安装").into());
+            ui.set_about_unrar_button(crate::i18n::tr("下载 UnRAR").into());
             ui.set_about_unrar_message(
                 if extra_message.is_empty() {
-                    "加密的 RAR 需要这个可选模块。点击下方按钮从 RARLAB 官网下载并安装；不安装时程序不会调用它，普通压缩包照常使用。"
+                    crate::i18n::tr("加密的 RAR 需要这个可选模块。点击下方按钮从 RARLAB 官网下载并安装；不安装时程序不会调用它，普通压缩包照常使用。")
                 } else {
                     extra_message
                 }
@@ -2374,7 +2370,7 @@ fn show_password_dialog(
 
 fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) {
     if pw.is_empty() {
-        ui.set_password_error("请输入密码".into());
+        ui.set_password_error(crate::i18n::tr("请输入密码").into());
         return;
     }
     // 批量解压的密码请求：把密码（以及是否保存）交回后台线程重试，不走单文件解压流程
@@ -2423,7 +2419,7 @@ fn archive_kind_label(path: &Path) -> String {
             return f.label().to_string();
         }
     }
-    "压缩包".to_string()
+    crate::i18n::tr("压缩包").to_string()
 }
 
 /// 计算压缩包内文件夹总数；部分 ZIP 不单独记录文件夹条目，会按路径前缀把隐式目录一并算上。
@@ -2459,9 +2455,9 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
         "0 B".to_string()
     } else if any_unknown && unpacked == 0 {
         if file_len > 0 {
-            format!("未知（压缩包 {}）", format_size(file_len))
+            crate::trf!("未知（压缩包 {}）", format_size(file_len))
         } else {
-            "未知".to_string()
+            crate::i18n::tr("未知").to_string()
         }
     } else if any_unknown {
         format!("≥ {}", format_size(unpacked))
@@ -2478,7 +2474,7 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
     } else if files.is_empty() && file_len == 0 {
         "—".to_string()
     } else {
-        "未知".to_string()
+        crate::i18n::tr("未知").to_string()
     };
     let ratio_text = if !files.is_empty() && !any_unknown && unpacked > 0 && packed > 0 {
         format!("{:.1}%", packed as f64 * 100.0 / unpacked as f64)
@@ -2486,8 +2482,7 @@ fn archive_summary_meta(path: &Path, entries: &[formats::EntryInfo]) -> String {
         "—".to_string()
     };
 
-    format!(
-        "{} · {} 个文件 · {} 个文件夹 · 加密 {} · 解压后 {} · 压缩后 {} · 压缩率 {}",
+    crate::trf!("{} · {} 个文件 · {} 个文件夹 · 加密 {} · 解压后 {} · 压缩后 {} · 压缩率 {}",
         archive_kind_label(path),
         files.len(),
         dirs,
@@ -2522,19 +2517,19 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     *state.local_mode.lock().unwrap() = false;
     let file_name = redact::file_label(&path);
     ui.set_archive_name(file_name.clone().into());
-    ui.set_archive_meta("正在读取…".into());
-    ui.set_status_text(format!("正在读取 {file_name}…").into());
+    ui.set_archive_meta(crate::i18n::tr("正在读取…").into());
+    ui.set_status_text(crate::trf!("正在读取 {file_name}…").into());
     ui.set_has_archive(true);
     ui.set_busy(true);
-    ui.set_busy_label("取消读取".into());
+    ui.set_busy_label(crate::i18n::tr("取消读取").into());
     ui.set_can_extract(false);
     ui.set_zip_encoding_visible(is_zip_path(&path));
     refresh_encoding_label(ui, state);
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
-    ui.set_breadcrumb("正在读取…".into());
+    ui.set_breadcrumb(crate::i18n::tr("正在读取…").into());
     ui.set_crumbs(ModelRc::new(VecModel::from(Vec::<Crumb>::new())));
-    ui.set_empty_text("正在读取压缩包…".into());
+    ui.set_empty_text(crate::i18n::tr("正在读取压缩包…").into());
     hide_preview(ui, state);
     clear_selected(state);
     ui.set_selected_path("".into());
@@ -2557,7 +2552,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     *state.password_remember.lock().unwrap() = false;
     let candidates = vault_candidates(state);
     let manual_encoding = *state.name_encoding.lock().unwrap();
-    println!("{}", redact::log_line("正在读取", Some(&path)));
+    println!("{}", redact::log_line(crate::i18n::tr("正在读取"), Some(&path)));
     std::thread::spawn(move || {
         let mut used_pw = manual_pw.clone();
         let mut from_manual = manual_pw.is_some();
@@ -2570,7 +2565,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
             let w = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = w.upgrade() {
-                    ui.set_status_text("正在用密码库里的密码自动尝试…".into());
+                    ui.set_status_text(crate::i18n::tr("正在用密码库里的密码自动尝试…").into());
                 }
             });
             let mut still_password_error = true;
@@ -2632,9 +2627,9 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                     ui.set_search_text("".into());
                     refresh_view(&ui, &state2);
                     ui.set_status_text(
-                        format!("已打开 {file_name}，共 {} 个条目", entries.len()).into(),
+                        crate::trf!("已打开 {file_name}，共 {} 个条目", entries.len()).into(),
                     );
-                    println!("{}", redact::log_line("已打开", Some(&path)));
+                    println!("{}", redact::log_line(crate::i18n::tr("已打开"), Some(&path)));
                     // 多标签页：新压缩包加入标签列表，重复打开同一个文件不新增标签。
                     {
                         let mut tabs = state2.tabs.lock().unwrap();
@@ -2685,19 +2680,19 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     match e {
         UnzipError::PasswordRequired => {
             *state.password.lock().unwrap() = None;
-            ui.set_status_text("这个压缩包需要密码".into());
-            show_password_dialog(ui, state, Pending::Open { path }, "这个压缩包需要密码", "", "");
+            ui.set_status_text(crate::i18n::tr("这个压缩包需要密码").into());
+            show_password_dialog(ui, state, Pending::Open { path }, crate::i18n::tr("这个压缩包需要密码"), "", "");
         }
         UnzipError::WrongPassword => {
             // 保留刚才手动输入的密码，弹窗会全选，方便直接修改
             let prefill = state.password.lock().unwrap().clone().unwrap_or_default();
-            ui.set_status_text("密码不对，请重新输入".into());
+            ui.set_status_text(crate::i18n::tr("密码不对，请重新输入").into());
             show_password_dialog(
                 ui,
                 state,
                 Pending::Open { path },
-                "这个压缩包需要密码",
-                "密码不对，请重新输入",
+                crate::i18n::tr("这个压缩包需要密码"),
+                crate::i18n::tr("密码不对，请重新输入"),
                 &prefill,
             );
         }
@@ -2706,16 +2701,16 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
             *state.password.lock().unwrap() = None;
             *state.name_encoding.lock().unwrap() = None;
             *state.auto_dest.lock().unwrap() = None;
-            ui.set_status_text("无法打开：这个 RAR 有密码".into());
-            show_unrar_needed(ui, "无法打开加密的 RAR");
+            ui.set_status_text(crate::i18n::tr("无法打开：这个 RAR 有密码").into());
+            show_unrar_needed(ui, crate::i18n::tr("无法打开加密的 RAR"));
         }
         other => {
             *state.archive.lock().unwrap() = None;
             *state.password.lock().unwrap() = None;
             *state.name_encoding.lock().unwrap() = None;
             *state.auto_dest.lock().unwrap() = None;
-            ui.set_status_text(format!("打开失败：{other}").into());
-            show_info(ui, "打开失败", &format!("{other}"));
+            ui.set_status_text(crate::trf!("打开失败：{other}").into());
+            show_info(ui, crate::i18n::tr("打开失败"), &format!("{other}"));
         }
     }
 }
@@ -2734,7 +2729,7 @@ fn extract_archive_entries_for_shell(
     pwd_hint: &str,
 ) -> bool {
     if let Err(e) = std::fs::create_dir_all(dest) {
-        show_info(ui, fail_title, &format!("无法创建临时目录：{e}"));
+        show_info(ui, fail_title, &crate::trf!("无法创建临时目录：{e}"));
         return false;
     }
     let entries = state.entries_all.lock().unwrap().clone();
@@ -2751,7 +2746,7 @@ fn extract_archive_entries_for_shell(
         candidates.push(String::new());
     }
     ui.set_busy(true);
-    ui.set_busy_label("取消解压".into());
+    ui.set_busy_label(crate::i18n::tr("取消解压").into());
     ui.set_status_text(busy_text.into());
     let mut extracted = false;
     let mut last_err: Option<UnzipError> = None;
@@ -2785,9 +2780,9 @@ fn extract_archive_entries_for_shell(
         ui.set_status_text(fail_title.into());
         match last_err {
             Some(UnzipError::PasswordRequired) | Some(UnzipError::WrongPassword) => {
-                show_info(ui, "这个文件需要密码", pwd_hint);
+                show_info(ui, crate::i18n::tr("这个文件需要密码"), pwd_hint);
             }
-            Some(e) => show_info(ui, fail_title, &format!("准备文件失败：{e}")),
+            Some(e) => show_info(ui, fail_title, &crate::trf!("准备文件失败：{e}")),
             None => {}
         }
         return false;
@@ -2815,8 +2810,8 @@ fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
             return;
         }
         if let Err(e) = win_drag::start_drag(&paths) {
-            ui.set_status_text(format!("拖动失败：{e}").into());
-            show_info(ui, "拖动失败", &e);
+            ui.set_status_text(crate::trf!("拖动失败：{e}").into());
+            show_info(ui, crate::i18n::tr("拖动失败"), &e);
         }
         return;
     }
@@ -2864,19 +2859,19 @@ fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
         &archive,
         &indices,
         &dest,
-        "正在准备拖出的文件…",
-        "拖动失败",
-        "请先双击这个文件并输入一次正确密码，再把它拖到资源管理器。",
+        crate::i18n::tr("正在准备拖出的文件…"),
+        crate::i18n::tr("拖动失败"),
+        crate::i18n::tr("请先双击这个文件并输入一次正确密码，再把它拖到资源管理器。"),
     ) {
         return;
     }
     let paths: Vec<PathBuf> = names.iter().map(|n| dest.join(n)).collect();
-    ui.set_status_text("松开鼠标即可放到资源管理器".into());
+    ui.set_status_text(crate::i18n::tr("松开鼠标即可放到资源管理器").into());
     if let Err(e) = win_drag::start_drag(&paths) {
-        ui.set_status_text(format!("拖动失败：{e}").into());
-        show_info(ui, "拖动失败", &e);
+        ui.set_status_text(crate::trf!("拖动失败：{e}").into());
+        show_info(ui, crate::i18n::tr("拖动失败"), &e);
     } else {
-        ui.set_status_text("已拖出文件".into());
+        ui.set_status_text(crate::i18n::tr("已拖出文件").into());
     }
 }
 
@@ -2951,14 +2946,14 @@ fn copy_selected_files_action(ui: &AppWindow, state: &AppState) {
         }
         paths.retain(|p| p.exists());
         if paths.is_empty() {
-            ui.set_status_text("请先选中要复制的文件".into());
+            ui.set_status_text(crate::i18n::tr("请先选中要复制的文件").into());
             return;
         }
         if copy_files_to_clipboard(&paths) {
-            ui.set_status_text(format!("已复制 {} 个项目到剪贴板", paths.len()).into());
+            ui.set_status_text(crate::trf!("已复制 {} 个项目到剪贴板", paths.len()).into());
         } else {
-            ui.set_status_text("复制失败".into());
-            show_info(ui, "复制失败", "无法写入 Windows 剪贴板。");
+            ui.set_status_text(crate::i18n::tr("复制失败").into());
+            show_info(ui, crate::i18n::tr("复制失败"), crate::i18n::tr("无法写入 Windows 剪贴板。"));
         }
         return;
     }
@@ -2984,7 +2979,7 @@ fn copy_selected_files_action(ui: &AppWindow, state: &AppState) {
             .any(|e| !e.is_dir && normalize_entry_name(&e.name) == *n)
     });
     if names.is_empty() {
-        ui.set_status_text("请先选中要复制的文件".into());
+        ui.set_status_text(crate::i18n::tr("请先选中要复制的文件").into());
         return;
     }
     let indices: Vec<usize> = entries
@@ -3002,23 +2997,23 @@ fn copy_selected_files_action(ui: &AppWindow, state: &AppState) {
         &archive,
         &indices,
         &dest,
-        "正在准备复制的文件…",
-        "复制失败",
-        "请先双击这个文件并输入一次正确密码，再复制它。",
+        crate::i18n::tr("正在准备复制的文件…"),
+        crate::i18n::tr("复制失败"),
+        crate::i18n::tr("请先双击这个文件并输入一次正确密码，再复制它。"),
     ) {
         return;
     }
     let paths: Vec<PathBuf> = names.iter().map(|n| dest.join(n)).collect();
     let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
     if existing.is_empty() {
-        ui.set_status_text("没有可复制的文件".into());
+        ui.set_status_text(crate::i18n::tr("没有可复制的文件").into());
         return;
     }
     if copy_files_to_clipboard(&existing) {
-        ui.set_status_text(format!("已复制 {} 个文件到剪贴板", existing.len()).into());
+        ui.set_status_text(crate::trf!("已复制 {} 个文件到剪贴板", existing.len()).into());
     } else {
-        ui.set_status_text("复制失败".into());
-        show_info(ui, "复制失败", "无法写入 Windows 剪贴板。");
+        ui.set_status_text(crate::i18n::tr("复制失败").into());
+        show_info(ui, crate::i18n::tr("复制失败"), crate::i18n::tr("无法写入 Windows 剪贴板。"));
     }
 }
 
@@ -3080,7 +3075,7 @@ fn reset_local_after_all_tabs_closed(ui: &AppWindow, state: &AppState) {
     ui.set_zip_encoding_visible(false);
     refresh_tabs(ui, state);
     refresh_local_view(ui, state);
-    ui.set_status_text("已关闭压缩包，返回本机浏览".into());
+    ui.set_status_text(crate::i18n::tr("已关闭压缩包，返回本机浏览").into());
 }
 
 /// 点击标签页：若同一个压缩包已经打开则直接切换读取；不重复新增标签。
@@ -3089,7 +3084,7 @@ fn switch_to_open_tab(ui: &AppWindow, state: &AppState, path: PathBuf) {
         let name = archive_label(&path);
         state.tabs.lock().unwrap().retain(|p| !same_tab_path(p, &path));
         refresh_tabs(ui, state);
-        ui.set_status_text(format!("压缩包已不存在：{name}").into());
+        ui.set_status_text(crate::trf!("压缩包已不存在：{name}").into());
         return;
     }
     record_location(state);
@@ -3134,7 +3129,7 @@ fn close_tab_action(ui: &AppWindow, state: &AppState, target: &Path) {
     } else {
         refresh_tabs(ui, state);
         let name = archive_label(target);
-        ui.set_status_text(format!("已关闭标签：{name}").into());
+        ui.set_status_text(crate::trf!("已关闭标签：{name}").into());
     }
 }
 
@@ -3344,14 +3339,13 @@ fn selection_status_text(
 ) -> String {
     if count > 1 {
         if *state.local_mode.lock().unwrap() {
-            return format!("已选中 {count} 项");
+            return crate::trf!("已选中 {count} 项");
         }
-        return format!("已选中 {count} 项 · 右键可「解压所选…」");
+        return crate::trf!("已选中 {count} 项 · 右键可「解压所选…」");
     }
     let trimmed = path.trim_end_matches(['\\', '/']);
     let name = if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!(
-            "{}盘",
+        crate::trf!("{}盘",
             trimmed.chars().next().unwrap_or('?').to_ascii_uppercase()
         )
     } else {
@@ -3362,15 +3356,15 @@ fn selection_status_text(
             .to_string()
     };
     let hint = if is_dir {
-        "双击或按 → 打开"
+        crate::i18n::tr("双击或按 → 打开")
     } else if is_arc {
-        "双击或按 → 打开 / 解压"
+        crate::i18n::tr("双击或按 → 打开 / 解压")
     } else if *state.local_mode.lock().unwrap() {
-        "可点「信息」「复制路径」「打开位置」"
+        crate::i18n::tr("可点「信息」「复制路径」「打开位置」")
     } else {
-        "Ctrl / Shift 可多选 · 右键可「解压所选…」"
+        crate::i18n::tr("Ctrl / Shift 可多选 · 右键可「解压所选…」")
     };
-    format!("已选中：{name} · {hint}")
+    crate::trf!("已选中：{name} · {hint}")
 }
 
 /// 有弹窗打开时，忽略从弹窗区域漏到后面列表的鼠标事件（输入框点选也会触发）。
@@ -3439,7 +3433,7 @@ fn selection_click(ui: &AppWindow, state: &AppState, path: &str, ctrl: bool, shi
         .map(|r| r.is_dir)
         .unwrap_or(is_dir);
     if multi.is_empty() {
-        ui.set_status_text("已取消选中".into());
+        ui.set_status_text(crate::i18n::tr("已取消选中").into());
     } else {
         ui.set_status_text(
             selection_status_text(state, primary_path, primary_is_dir, is_arc, multi.len()).into(),
@@ -3477,12 +3471,12 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             match shell_open(&p) {
                 Ok(()) => {
                     ui.set_status_text(
-                        format!("已用默认程序打开：{}", redact::file_label(&p)).into(),
+                        crate::trf!("已用默认程序打开：{}", redact::file_label(&p)).into(),
                     );
                 }
                 Err(e) => {
-                    ui.set_status_text("打不开这个文件".into());
-                    show_info(ui, "打不开文件", &format!("{}\n\n{e}", p.display()));
+                    ui.set_status_text(crate::i18n::tr("打不开这个文件").into());
+                    show_info(ui, crate::i18n::tr("打不开文件"), &format!("{}\n\n{e}", p.display()));
                 }
             }
         }
@@ -3589,16 +3583,16 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
     };
     let short_name = name.rsplit('/').next().unwrap_or(&name).to_string();
     let title = if entry.size_known {
-        format!("预览：{}（{}）", short_name, format_size(entry.size))
+        crate::trf!("预览：{}（{}）", short_name, format_size(entry.size))
     } else {
-        format!("预览：{}", short_name)
+        crate::trf!("预览：{}", short_name)
     };
     if entry.encrypted {
         show_preview_message(
             ui,
             state,
             &title,
-            "加密文件不自动预览。\n\n双击这个文件，输入密码后可以用系统默认程序打开。",
+            crate::i18n::tr("加密文件不自动预览。\n\n双击这个文件，输入密码后可以用系统默认程序打开。"),
         );
         return;
     }
@@ -3607,7 +3601,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
             ui,
             state,
             &title,
-            "这个文件大小未知，不自动预览。\n\n双击这个文件可用系统默认程序打开。",
+            crate::i18n::tr("这个文件大小未知，不自动预览。\n\n双击这个文件可用系统默认程序打开。"),
         );
         return;
     }
@@ -3616,7 +3610,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
             ui,
             state,
             &title,
-            "文件大于 10 MB，不自动预览。\n\n双击这个文件可用系统默认程序打开。",
+            crate::i18n::tr("文件大于 10 MB，不自动预览。\n\n双击这个文件可用系统默认程序打开。"),
         );
         return;
     }
@@ -3624,7 +3618,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
     hide_preview(ui, state);
     let seq = state.preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
     ui.set_preview_title(title.into());
-    ui.set_preview_text("正在准备预览…".into());
+    ui.set_preview_text(crate::i18n::tr("正在准备预览…").into());
     ui.set_preview_is_image(false);
     ui.set_preview_visible(true);
 
@@ -3653,7 +3647,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                     if target.is_file() {
                         image = Some(target.clone());
                     } else {
-                        text = "找不到预览文件，双击可用系统默认程序打开。".to_string();
+                        text = crate::i18n::tr("找不到预览文件，双击可用系统默认程序打开。").to_string();
                     }
                 }
                 PreviewKind::DocumentThumbnail => {
@@ -3667,11 +3661,11 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                             Err(_) => {
                                 let _ = std::fs::remove_file(&target);
                                 let _ = std::fs::remove_file(&thumb);
-                                text = "这个文档暂时生成不了缩略图（可能是旧版 .doc，或文档内容无法预览）。\n\n双击这个文件可用系统默认程序打开。".to_string();
+                                text = crate::i18n::tr("这个文档暂时生成不了缩略图（可能是旧版 .doc，或文档内容无法预览）。\n\n双击这个文件可用系统默认程序打开。").to_string();
                             }
                         }
                     } else {
-                        text = "找不到预览文件，双击可用系统默认程序打开。".to_string();
+                        text = crate::i18n::tr("找不到预览文件，双击可用系统默认程序打开。").to_string();
                     }
                 }
                 PreviewKind::Text => {
@@ -3696,7 +3690,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                             .to_string(),
                     };
                     if content.contains('\0') {
-                        text = "这个文件看起来不是纯文本，双击可打开查看。".to_string();
+                        text = crate::i18n::tr("这个文件看起来不是纯文本，双击可打开查看。").to_string();
                     } else {
                         let preview = content
                             .lines()
@@ -3716,7 +3710,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                             .collect::<Vec<_>>()
                             .join("\n");
                         text = if preview.trim().is_empty() {
-                            "（空文件）".to_string()
+                            crate::i18n::tr("（空文件）").to_string()
                         } else {
                             preview
                         };
@@ -3724,7 +3718,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                 }
             },
             Err(e) => {
-                text = format!("无法预览：{e}\n\n双击这个文件可用系统默认程序打开。");
+                text = crate::trf!("无法预览：{e}\n\n双击这个文件可用系统默认程序打开。");
             }
         }
         let _ = slint::invoke_from_event_loop(move || {
@@ -3758,7 +3752,7 @@ fn request_preview(ui: &AppWindow, state: &AppState, raw: &str) {
                         }
                         ui.set_preview_is_image(false);
                         ui.set_preview_text(
-                            "这个图片格式暂时不能预览，双击可用系统默认程序打开。".into(),
+                            crate::i18n::tr("这个图片格式暂时不能预览，双击可用系统默认程序打开。").into(),
                         );
                     }
                 }
@@ -3785,18 +3779,18 @@ fn start_open_archive_entry(
             .map(|e| e.index)
     };
     let Some(index) = index else {
-        ui.set_status_text("找不到要打开的文件".into());
+        ui.set_status_text(crate::i18n::tr("找不到要打开的文件").into());
         return;
     };
     let dest = preview_dir_for(&archive);
     if let Err(e) = std::fs::create_dir_all(&dest) {
-        show_info(ui, "打不开文件", &format!("无法创建临时目录：{e}"));
+        show_info(ui, crate::i18n::tr("打不开文件"), &crate::trf!("无法创建临时目录：{e}"));
         return;
     }
     ui.set_busy(true);
-    ui.set_busy_label("取消打开".into());
+    ui.set_busy_label(crate::i18n::tr("取消打开").into());
     ui.set_progress(0.0);
-    ui.set_status_text(format!("正在打开：{entry_name}").into());
+    ui.set_status_text(crate::trf!("正在打开：{entry_name}").into());
 
     let weak = ui.as_weak();
     let state2 = state.clone();
@@ -3862,14 +3856,13 @@ fn start_open_archive_entry(
             ui.set_busy(false);
             match result {
                 Ok(_) => {
-                    ui.set_status_text(format!("已打开：{entry_name}").into());
+                    ui.set_status_text(crate::trf!("已打开：{entry_name}").into());
                     let target = dest.join(&entry_name);
                     if let Err(e) = shell_open(&target) {
                         show_info(
                             &ui,
-                            "打不开文件",
-                            &format!(
-                                "文件已解到临时目录，但系统无法用默认程序打开：\n{}\n\n{e}",
+                            crate::i18n::tr("打不开文件"),
+                            &crate::trf!("文件已解到临时目录，但系统无法用默认程序打开：\n{}\n\n{e}",
                                 target.display()
                             ),
                         );
@@ -3877,7 +3870,7 @@ fn start_open_archive_entry(
                 }
                 Err(UnzipError::PasswordRequired) => {
                     *state2.password.lock().unwrap() = None;
-                    ui.set_status_text("这个文件需要密码".into());
+                    ui.set_status_text(crate::i18n::tr("这个文件需要密码").into());
                     show_password_dialog(
                         &ui,
                         &state2,
@@ -3885,7 +3878,7 @@ fn start_open_archive_entry(
                             archive,
                             entry: entry_name,
                         },
-                        "这个文件需要密码",
+                        crate::i18n::tr("这个文件需要密码"),
                         "",
                         "",
                     );
@@ -3897,7 +3890,7 @@ fn start_open_archive_entry(
                         .unwrap()
                         .take()
                         .unwrap_or_default();
-                    ui.set_status_text("密码不对，请重新输入".into());
+                    ui.set_status_text(crate::i18n::tr("密码不对，请重新输入").into());
                     show_password_dialog(
                         &ui,
                         &state2,
@@ -3905,14 +3898,14 @@ fn start_open_archive_entry(
                             archive,
                             entry: entry_name,
                         },
-                        "这个文件需要密码",
-                        "密码不对，请重新输入",
+                        crate::i18n::tr("这个文件需要密码"),
+                        crate::i18n::tr("密码不对，请重新输入"),
                         &prefill,
                     );
                 }
                 Err(e) => {
-                    ui.set_status_text(format!("打不开文件：{e}").into());
-                    show_info(&ui, "打不开文件", &format!("{e}"));
+                    ui.set_status_text(crate::trf!("打不开文件：{e}").into());
+                    show_info(&ui, crate::i18n::tr("打不开文件"), &format!("{e}"));
                 }
             }
         });
@@ -4022,7 +4015,7 @@ fn apply_location(ui: &AppWindow, state: &AppState, loc: Location) {
 fn go_back_action(ui: &AppWindow, state: &AppState) {
     let prev = state.back_stack.lock().unwrap().pop();
     let Some(prev) = prev else {
-        ui.set_status_text("没有可后退的位置".into());
+        ui.set_status_text(crate::i18n::tr("没有可后退的位置").into());
         return;
     };
     let cur = current_location(state);
@@ -4034,7 +4027,7 @@ fn go_back_action(ui: &AppWindow, state: &AppState) {
 fn go_forward_action(ui: &AppWindow, state: &AppState) {
     let next = state.forward_stack.lock().unwrap().pop();
     let Some(next) = next else {
-        ui.set_status_text("没有可前进的位置".into());
+        ui.set_status_text(crate::i18n::tr("没有可前进的位置").into());
         return;
     };
     let cur = current_location(state);
@@ -4052,7 +4045,7 @@ fn pick_extract_dest(state: &AppState, path: &Path, subfolder: bool) -> Option<P
     let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
         PathBuf::from(dir)
     } else {
-        let mut dlg = rfd::FileDialog::new().set_title("选择解压到的位置");
+        let mut dlg = rfd::FileDialog::new().set_title(crate::i18n::tr("选择解压到的位置"));
         if let Some(last) = state.last_extract_dir.lock().unwrap().clone() {
             if last.is_dir() {
                 dlg = dlg.set_directory(last);
@@ -4114,9 +4107,9 @@ fn shell_folder_path(label: &str, fallback_name: &str) -> Option<PathBuf> {
 /// 解析「全部解压」菜单里的常用目标文件夹；不可用时返回 None。
 fn resolve_dest_base(action: &str, state: &AppState, archive: &Path) -> Option<PathBuf> {
     match action {
-        "desktop" => shell_folder_path("桌面", "Desktop"),
-        "downloads" => shell_folder_path("下载", "Downloads"),
-        "documents" => shell_folder_path("文档", "Documents"),
+        "desktop" => shell_folder_path(crate::i18n::tr("桌面"), "Desktop"),
+        "downloads" => shell_folder_path(crate::i18n::tr("下载"), "Downloads"),
+        "documents" => shell_folder_path(crate::i18n::tr("文档"), "Documents"),
         "last" => state
             .last_extract_dir
             .lock()
@@ -4184,11 +4177,11 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
     let mut items: Vec<ActionItem> = Vec::new();
     if let Some(ref archive) = archive {
         let destinations: [(&str, &str); 5] = [
-            ("desktop", "桌面"),
-            ("downloads", "下载"),
-            ("documents", "文档"),
-            ("last", "上次解压位置"),
-            ("archive", "压缩包所在文件夹"),
+            ("desktop", crate::i18n::tr("桌面")),
+            ("downloads", crate::i18n::tr("下载")),
+            ("documents", crate::i18n::tr("文档")),
+            ("last", crate::i18n::tr("上次解压位置")),
+            ("archive", crate::i18n::tr("压缩包所在文件夹")),
         ];
         for (action, label) in destinations {
             if let Some(base) = resolve_dest_base(action, state, archive) {
@@ -4203,8 +4196,8 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
             }
         }
         items.push(ActionItem {
-            label: "选择其他位置…".into(),
-            detail: "打开文件夹选择窗口，自己选位置".into(),
+            label: crate::i18n::tr("选择其他位置…").into(),
+            detail: crate::i18n::tr("打开文件夹选择窗口，自己选位置").into(),
             action: "pick".into(),
             checked: false,
             sep: false,
@@ -4218,9 +4211,9 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
         });
         let policy = state.conflict_default.lock().unwrap().clone();
         for (action, label, key) in [
-            ("policy-ask", "同名文件：每次询问（推荐）", "ask"),
-            ("policy-rename", "同名文件：自动保留两份", "rename"),
-            ("policy-skip", "同名文件：自动跳过", "skip"),
+            ("policy-ask", crate::i18n::tr("同名文件：每次询问（推荐）"), "ask"),
+            ("policy-rename", crate::i18n::tr("同名文件：自动保留两份"), "rename"),
+            ("policy-skip", crate::i18n::tr("同名文件：自动跳过"), "skip"),
         ] {
             items.push(ActionItem {
                 label: label.into(),
@@ -4239,7 +4232,7 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
         });
         let auto_open = *state.auto_open_folder.lock().unwrap();
         items.push(ActionItem {
-            label: "解压完成后打开文件夹".into(),
+            label: crate::i18n::tr("解压完成后打开文件夹").into(),
             detail: "".into(),
             action: "toggle-autoopen".into(),
             checked: auto_open,
@@ -4248,25 +4241,24 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
 
         let here_dest = extract_here_dest(archive, subfolder);
         let here_hint = if subfolder {
-            format!(
-                "「解压到这里」→ 当前文件夹\\{}\\",
+            crate::trf!("「解压到这里」→ 当前文件夹\\{}\\",
                 archive_stem(archive)
             )
         } else {
-            "「解压到这里」→ 直接放在当前文件夹".to_string()
+            crate::i18n::tr("「解压到这里」→ 直接放在当前文件夹").to_string()
         };
         ui.set_extract_here_hint(here_hint.into());
         ui.set_here_items(ModelRc::new(VecModel::from(vec![
             ActionItem {
-                label: "按当前设置解压到这里".into(),
+                label: crate::i18n::tr("按当前设置解压到这里").into(),
                 detail: format!("→ {}", here_dest.display()).into(),
                 action: "here-normal".into(),
                 checked: false,
                 sep: false,
             },
             ActionItem {
-                label: "智能解压到此处".into(),
-                detail: "只有一个顶层文件夹时直接展开，多文件自动建同名文件夹".into(),
+                label: crate::i18n::tr("智能解压到此处").into(),
+                detail: crate::i18n::tr("只有一个顶层文件夹时直接展开，多文件自动建同名文件夹").into(),
                 action: "here-smart".into(),
                 checked: false,
                 sep: false,
@@ -4315,7 +4307,7 @@ fn choose_and_extract_selected(ui: &AppWindow, state: &AppState, subfolder: bool
         entry_indices_for_selection(&entries, &selected)
     };
     if indices.is_empty() {
-        ui.set_status_text("请先选中要解压的文件或文件夹".into());
+        ui.set_status_text(crate::i18n::tr("请先选中要解压的文件或文件夹").into());
         return;
     }
     let Some(dest) = pick_extract_dest(state, &path, subfolder) else {
@@ -4372,9 +4364,9 @@ fn start_extract(
     selected: Option<Vec<usize>>,
 ) {
     ui.set_busy(true);
-    ui.set_busy_label("取消解压".into());
+    ui.set_busy_label(crate::i18n::tr("取消解压").into());
     ui.set_progress(0.0);
-    ui.set_status_text("正在解压…".into());
+    ui.set_status_text(crate::i18n::tr("正在解压…").into());
 
     let weak = ui.as_weak();
     let state2 = state.clone();
@@ -4391,7 +4383,7 @@ fn start_extract(
     let entries_snapshot = state.entries_all.lock().unwrap().clone();
     let default_policy = conflict_policy_from_state(state);
     let dest_existed = dest.exists();
-    println!("{}", redact::log_line("开始解压", Some(&archive)));
+    println!("{}", redact::log_line(crate::i18n::tr("开始解压"), Some(&archive)));
 
     std::thread::spawn(move || {
         let conflict_resolver = make_conflict_resolver(
@@ -4421,7 +4413,7 @@ fn start_extract(
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
-                        ui.set_status_text("正在用密码库里的密码自动尝试…".into());
+                        ui.set_status_text(crate::i18n::tr("正在用密码库里的密码自动尝试…").into());
                     }
                 });
             }
@@ -4463,9 +4455,9 @@ fn start_extract(
                         if let Some(ui) = w.upgrade() {
                             ui.set_progress(frac);
                             let text = if detail.is_empty() {
-                                format!("正在解压：{name}（{pct}%）")
+                                crate::trf!("正在解压：{name}（{pct}%）")
                             } else {
-                                format!("正在解压：{name}（{pct}% · {detail}）")
+                                crate::trf!("正在解压：{name}（{pct}% · {detail}）")
                             };
                             ui.set_status_text(text.into());
                         }
@@ -4519,12 +4511,12 @@ fn start_extract(
                 }
                 println!(
                     "{}",
-                    redact::log_line(&format!("解压完成，写入 {} 个文件", s.files_written), None)
+                    redact::log_line(&crate::trf!("解压完成，写入 {} 个文件", s.files_written), None)
                 );
             }
             Err(e) => println!(
                 "{}",
-                redact::log_line(&format!("解压失败：{e}"), Some(&archive))
+                redact::log_line(&crate::trf!("解压失败：{e}"), Some(&archive))
             ),
         }
         let _ = slint::invoke_from_event_loop(move || {
@@ -4607,7 +4599,7 @@ fn scan_path_with_defender(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("已取消".to_string());
+            return Err(crate::i18n::tr("已取消").to_string());
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -4653,7 +4645,7 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
         }
     }
     if items.is_empty() {
-        ui.set_status_text("要扫描的文件或文件夹已经不存在".into());
+        ui.set_status_text(crate::i18n::tr("要扫描的文件或文件夹已经不存在").into());
         return;
     }
     #[cfg(windows)]
@@ -4661,8 +4653,8 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
         let Some(exe) = find_windows_defender() else {
             show_info(
                 ui,
-                "找不到安全中心",
-                "本机没有找到 Windows 安全中心的命令行扫描程序（MpCmdRun.exe）。\n\n这不影响解压功能；需要扫描时请手动打开 Windows 安全中心。",
+                crate::i18n::tr("找不到安全中心"),
+                crate::i18n::tr("本机没有找到 Windows 安全中心的命令行扫描程序（MpCmdRun.exe）。\n\n这不影响解压功能；需要扫描时请手动打开 Windows 安全中心。"),
             );
             return;
         };
@@ -4672,17 +4664,17 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
     {
         show_info(
             ui,
-            "当前系统不支持",
-            "本机杀毒扫描入口目前只支持 Windows 安全中心。",
+            crate::i18n::tr("当前系统不支持"),
+            crate::i18n::tr("本机杀毒扫描入口目前只支持 Windows 安全中心。"),
         );
         return;
     }
 
     let total = items.len();
     ui.set_busy(true);
-    ui.set_busy_label("取消扫描".into());
+    ui.set_busy_label(crate::i18n::tr("取消扫描").into());
     ui.set_progress(0.0);
-    ui.set_status_text("正在用 Windows 安全中心扫描…".into());
+    ui.set_status_text(crate::i18n::tr("正在用 Windows 安全中心扫描…").into());
     let cancel = state_cancel(state);
     cancel.store(false, Ordering::Relaxed);
     let weak = ui.as_weak();
@@ -4703,8 +4695,7 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
                 .unwrap_or_else(|| p.display().to_string());
             {
                 let w = weak.clone();
-                let msg = format!(
-                    "正在用 Windows 安全中心扫描（{} / {}）：{name}",
+                let msg = crate::trf!("正在用 Windows 安全中心扫描（{} / {}）：{name}",
                     i + 1,
                     total
                 );
@@ -4716,10 +4707,10 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
             }
             #[cfg(windows)]
             match scan_path_with_defender(&exe, p, &cancel) {
-                Ok((0, _)) => lines.push(format!("· {name}：未发现威胁")),
+                Ok((0, _)) => lines.push(crate::trf!("· {name}：未发现威胁")),
                 Ok((2, detail)) => {
                     threats += 1;
-                    lines.push(format!("· {name}：发现威胁（只报告，没有自动删除或隔离）"));
+                    lines.push(crate::trf!("· {name}：发现威胁（只报告，没有自动删除或隔离）"));
                     if !detail.is_empty() {
                         lines.push(format!("  {detail}"));
                     }
@@ -4730,7 +4721,7 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
                         break;
                     }
                     failed += 1;
-                    lines.push(format!("· {name}：扫描未完成（退出码 {code}）"));
+                    lines.push(crate::trf!("· {name}：扫描未完成（退出码 {code}）"));
                     if !detail.is_empty() {
                         lines.push(format!("  {detail}"));
                     }
@@ -4741,7 +4732,7 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
                         break;
                     }
                     failed += 1;
-                    lines.push(format!("· {name}：扫描失败（{e}）"));
+                    lines.push(crate::trf!("· {name}：扫描失败（{e}）"));
                 }
             }
         }
@@ -4749,29 +4740,29 @@ fn start_local_av_scan(ui: &AppWindow, state: &AppState, paths: Vec<PathBuf>) {
         let done = total.min(lines.iter().filter(|l| l.starts_with("· ")).count());
         let mut body = String::new();
         if cancelled {
-            body.push_str("已取消扫描。\n\n");
+            body.push_str(crate::i18n::tr("已取消扫描。\n\n"));
         }
-        body.push_str(&format!("已扫描 {done} / {total} 项 · 用时 {elapsed}\n\n"));
+        body.push_str(&crate::trf!("已扫描 {done} / {total} 项 · 用时 {elapsed}\n\n"));
         body.push_str(&lines.join("\n"));
         if threats > 0 {
-            body.push_str("\n\n发现威胁时本程序不会自动处理，请打开 Windows 安全中心查看并处理。");
+            body.push_str(crate::i18n::tr("\n\n发现威胁时本程序不会自动处理，请打开 Windows 安全中心查看并处理。"));
         }
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
             ui.set_progress(0.0);
             if cancelled {
-                ui.set_status_text("已取消安全扫描".into());
-                show_info(&ui, "已取消扫描", &body);
+                ui.set_status_text(crate::i18n::tr("已取消安全扫描").into());
+                show_info(&ui, crate::i18n::tr("已取消扫描"), &body);
             } else if threats > 0 {
-                ui.set_status_text(format!("安全扫描完成：发现 {threats} 项威胁").into());
-                show_info(&ui, "安全扫描：发现威胁", &body);
+                ui.set_status_text(crate::trf!("安全扫描完成：发现 {threats} 项威胁").into());
+                show_info(&ui, crate::i18n::tr("安全扫描：发现威胁"), &body);
             } else if failed > 0 {
-                ui.set_status_text("安全扫描未全部完成".into());
-                show_info(&ui, "安全扫描未全部完成", &body);
+                ui.set_status_text(crate::i18n::tr("安全扫描未全部完成").into());
+                show_info(&ui, crate::i18n::tr("安全扫描未全部完成"), &body);
             } else {
-                ui.set_status_text(format!("安全扫描完成：已扫描 {done} 项，未发现威胁").into());
-                show_info(&ui, "安全扫描完成", &body);
+                ui.set_status_text(crate::trf!("安全扫描完成：已扫描 {done} 项，未发现威胁").into());
+                show_info(&ui, crate::i18n::tr("安全扫描完成"), &body);
             }
         });
     });
@@ -4786,24 +4777,24 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| archive.display().to_string());
     ui.set_busy(true);
-    ui.set_busy_label("取消测试".into());
+    ui.set_busy_label(crate::i18n::tr("取消测试").into());
     ui.set_progress(0.0);
-    ui.set_status_text("正在测试压缩包…".into());
+    ui.set_status_text(crate::i18n::tr("正在测试压缩包…").into());
     ui.set_test_visible(true);
     ui.set_test_busy(true);
     ui.set_test_dialog_height(332.0);
-    ui.set_test_title("正在测试压缩包".into());
-    ui.set_test_status(format!("正在测试「{archive_name}」…").into());
-    ui.set_test_detail(format!("当前文件：{archive_name}").into());
-    ui.set_test_files_text("已检查：准备中…".into());
-    ui.set_test_bytes_text("已处理：—".into());
-    ui.set_test_speed_text("速度：—".into());
-    ui.set_test_time_text("用时：0.0 秒".into());
-    ui.set_test_eta_text("剩余：—".into());
-    ui.set_test_ratio_text("压缩率：—".into());
-    ui.set_test_errors_text("错误数：0".into());
+    ui.set_test_title(crate::i18n::tr("正在测试压缩包").into());
+    ui.set_test_status(crate::trf!("正在测试「{archive_name}」…").into());
+    ui.set_test_detail(crate::trf!("当前文件：{archive_name}").into());
+    ui.set_test_files_text(crate::i18n::tr("已检查：准备中…").into());
+    ui.set_test_bytes_text(crate::i18n::tr("已处理：—").into());
+    ui.set_test_speed_text(crate::i18n::tr("速度：—").into());
+    ui.set_test_time_text(crate::i18n::tr("用时：0.0 秒").into());
+    ui.set_test_eta_text(crate::i18n::tr("剩余：—").into());
+    ui.set_test_ratio_text(crate::i18n::tr("压缩率：—").into());
+    ui.set_test_errors_text(crate::i18n::tr("错误数：0").into());
     ui.set_test_error("".into());
-    ui.set_test_error_title("错误详情".into());
+    ui.set_test_error_title(crate::i18n::tr("错误详情").into());
     ui.set_test_progress(0.0);
 
     let weak = ui.as_weak();
@@ -4815,7 +4806,7 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
     *state.password_remember.lock().unwrap() = false;
     let candidates = vault_candidates(state);
     let encoding = *state.name_encoding.lock().unwrap();
-    println!("{}", redact::log_line("开始测试压缩包", Some(&archive)));
+    println!("{}", redact::log_line(crate::i18n::tr("开始测试压缩包"), Some(&archive)));
 
     std::thread::spawn(move || {
         let mut packed_bytes = archive_packed_bytes(&archive, manual_pw.as_deref(), encoding);
@@ -4848,8 +4839,8 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
-                        ui.set_status_text("正在用密码库里的密码自动尝试…".into());
-                        ui.set_test_status("正在用密码库里的密码自动尝试…".into());
+                        ui.set_status_text(crate::i18n::tr("正在用密码库里的密码自动尝试…").into());
+                        ui.set_test_status(crate::i18n::tr("正在用密码库里的密码自动尝试…").into());
                     }
                 });
             }
@@ -4877,7 +4868,7 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                     let eta = format_progress_eta(p, elapsed);
                     // 单文件流等总大小未知时，百分比没有意义，改为显示已检查大小
                     let text = if p.bytes_total == 0 && p.bytes_done > 0 {
-                        let mut t = format!("正在测试：{name}（已检查 {}", format_size(p.bytes_done));
+                        let mut t = crate::trf!("正在测试：{name}（已检查 {}", format_size(p.bytes_done));
                         if !eta.is_empty() {
                             t.push_str(" · ");
                             t.push_str(&eta);
@@ -4887,20 +4878,20 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                     } else {
                         let pct = (frac * 100.0).round() as u32;
                         if eta.is_empty() {
-                            format!("正在测试：{name}（{pct}%）")
+                            crate::trf!("正在测试：{name}（{pct}%）")
                         } else {
-                            format!("正在测试：{name}（{pct}% · {eta}）")
+                            crate::trf!("正在测试：{name}（{pct}% · {eta}）")
                         }
                     };
                     let detail_txt = if name.is_empty() {
-                        format!("当前文件：{archive_name}")
+                        crate::trf!("当前文件：{archive_name}")
                     } else {
-                        format!("当前文件：{name}")
+                        crate::trf!("当前文件：{name}")
                     };
                     let files_txt = test_files_text(p);
                     let bytes_txt = test_bytes_text(p);
-                    let speed_txt = format!("速度：{}", format_speed_text(p.bytes_done, elapsed));
-                    let time_txt = format!("用时：{}", format_elapsed_short(elapsed));
+                    let speed_txt = crate::trf!("速度：{}", format_speed_text(p.bytes_done, elapsed));
+                    let time_txt = crate::trf!("用时：{}", format_elapsed_short(elapsed));
                     let eta_txt = test_eta_text(p, elapsed);
                     let ratio_txt = test_ratio_text(packed_bytes, p.bytes_total);
                     let w = weak_progress.clone();
@@ -4968,17 +4959,17 @@ fn start_test_archive(ui: &AppWindow, state: &AppState, archive: PathBuf) {
                 }
                 println!(
                     "{}",
-                    redact::log_line(&format!("测试通过，检查 {} 个文件", s.files_checked), Some(&archive))
+                    redact::log_line(&crate::trf!("测试通过，检查 {} 个文件", s.files_checked), Some(&archive))
                 );
             }
             Err(e) => {
                 // 取消是用户主动操作，不记为失败
                 if matches!(e, UnzipError::Cancelled) {
-                    println!("{}", redact::log_line("已取消测试", Some(&archive)));
+                    println!("{}", redact::log_line(crate::i18n::tr("已取消测试"), Some(&archive)));
                 } else {
                     println!(
                         "{}",
-                        redact::log_line(&format!("测试未通过：{e}"), Some(&archive))
+                        redact::log_line(&crate::trf!("测试未通过：{e}"), Some(&archive))
                     );
                 }
             }
@@ -5007,9 +4998,9 @@ fn handle_test_result(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let path_text = format!("压缩包：{}", path.display());
-    let time_txt = format!("用时：{}", format_elapsed_short(elapsed_secs));
-    ui.set_test_error_title("错误详情".into());
+    let path_text = crate::trf!("压缩包：{}", path.display());
+    let time_txt = crate::trf!("用时：{}", format_elapsed_short(elapsed_secs));
+    ui.set_test_error_title(crate::i18n::tr("错误详情").into());
     match result {
         Ok(s) => {
             let total_files = last_p.files_total.max(s.files_checked);
@@ -5017,15 +5008,14 @@ fn handle_test_result(
             ui.set_progress(1.0);
             ui.set_test_busy(false);
             ui.set_test_visible(true);
-            ui.set_test_title("测试通过".into());
+            ui.set_test_title(crate::i18n::tr("测试通过").into());
             ui.set_test_detail(path_text.into());
             ui.set_test_files_text(
-                format!("已检查：{} / {} 个文件", s.files_checked, total_files).into(),
+                crate::trf!("已检查：{} / {} 个文件", s.files_checked, total_files).into(),
             );
             if total_bytes > 0 {
                 ui.set_test_bytes_text(
-                    format!(
-                        "已处理：{} / {}",
+                    crate::trf!("已处理：{} / {}",
                         format_size(s.bytes_checked),
                         format_size(total_bytes)
                     )
@@ -5033,16 +5023,16 @@ fn handle_test_result(
                 );
             } else {
                 ui.set_test_bytes_text(
-                    format!("已处理：{}", format_size(s.bytes_checked)).into(),
+                    crate::trf!("已处理：{}", format_size(s.bytes_checked)).into(),
                 );
             }
             ui.set_test_speed_text(
-                format!("速度：{}", format_speed_text(s.bytes_checked, elapsed_secs)).into(),
+                crate::trf!("速度：{}", format_speed_text(s.bytes_checked, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
-            ui.set_test_eta_text("剩余：0 秒".into());
+            ui.set_test_eta_text(crate::i18n::tr("剩余：0 秒").into());
             ui.set_test_ratio_text(test_ratio_text(packed_bytes, total_bytes).into());
-            ui.set_test_errors_text("错误数：0".into());
+            ui.set_test_errors_text(crate::i18n::tr("错误数：0").into());
             ui.set_test_error("".into());
             ui.set_test_dialog_height(332.0);
             ui.set_test_progress(1.0);
@@ -5051,13 +5041,13 @@ fn handle_test_result(
                 *state.password.lock().unwrap() = None;
             }
             if s.files_checked == 0 {
-                ui.set_status_text(format!("测试通过：「{name}」是空的").into());
-                ui.set_test_status("压缩包是空的，没有文件需要检查。".into());
+                ui.set_status_text(crate::trf!("测试通过：「{name}」是空的").into());
+                ui.set_test_status(crate::i18n::tr("压缩包是空的，没有文件需要检查。").into());
             } else {
                 ui.set_status_text(
-                    format!("测试通过：「{name}」共 {} 个文件均完整", s.files_checked).into(),
+                    crate::trf!("测试通过：「{name}」共 {} 个文件均完整", s.files_checked).into(),
                 );
-                ui.set_test_status("压缩包完整，没有发现损坏。".into());
+                ui.set_test_status(crate::i18n::tr("压缩包完整，没有发现损坏。").into());
             }
         }
         Err(UnzipError::PasswordRequired) => {
@@ -5065,12 +5055,12 @@ fn handle_test_result(
             ui.set_test_busy(false);
             *state.password.lock().unwrap() = None;
             ui.set_progress(0.0);
-            ui.set_status_text("测试压缩包需要密码".into());
+            ui.set_status_text(crate::i18n::tr("测试压缩包需要密码").into());
             show_password_dialog(
                 ui,
                 state,
                 Pending::Test { path },
-                "这个压缩包需要密码",
+                crate::i18n::tr("这个压缩包需要密码"),
                 "",
                 "",
             );
@@ -5080,13 +5070,13 @@ fn handle_test_result(
             ui.set_test_busy(false);
             let prefill = state.password.lock().unwrap().take().unwrap_or_default();
             ui.set_progress(0.0);
-            ui.set_status_text("密码不对，请重新输入".into());
+            ui.set_status_text(crate::i18n::tr("密码不对，请重新输入").into());
             show_password_dialog(
                 ui,
                 state,
                 Pending::Test { path },
-                "这个压缩包需要密码",
-                "密码不对，请重新输入",
+                crate::i18n::tr("这个压缩包需要密码"),
+                crate::i18n::tr("密码不对，请重新输入"),
                 &prefill,
             );
         }
@@ -5094,47 +5084,47 @@ fn handle_test_result(
             ui.set_test_visible(false);
             ui.set_test_busy(false);
             ui.set_progress(0.0);
-            ui.set_status_text("无法测试：这个 RAR 有密码".into());
-            show_unrar_needed(ui, "无法测试加密的 RAR");
+            ui.set_status_text(crate::i18n::tr("无法测试：这个 RAR 有密码").into());
+            show_unrar_needed(ui, crate::i18n::tr("无法测试加密的 RAR"));
         }
         Err(UnzipError::Cancelled) => {
             ui.set_progress(0.0);
-            ui.set_status_text("已取消测试".into());
+            ui.set_status_text(crate::i18n::tr("已取消测试").into());
             ui.set_test_busy(false);
             ui.set_test_visible(true);
-            ui.set_test_title("已取消测试".into());
-            ui.set_test_status("已取消测试，没有继续检查剩下的内容。".into());
+            ui.set_test_title(crate::i18n::tr("已取消测试").into());
+            ui.set_test_status(crate::i18n::tr("已取消测试，没有继续检查剩下的内容。").into());
             ui.set_test_detail(path_text.into());
             ui.set_test_files_text(test_files_text(&last_p).into());
             ui.set_test_bytes_text(test_bytes_text(&last_p).into());
             ui.set_test_speed_text(
-                format!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
+                crate::trf!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
-            ui.set_test_eta_text("剩余：—".into());
+            ui.set_test_eta_text(crate::i18n::tr("剩余：—").into());
             ui.set_test_ratio_text(test_ratio_text(packed_bytes, last_p.bytes_total).into());
-            ui.set_test_errors_text("错误数：0".into());
+            ui.set_test_errors_text(crate::i18n::tr("错误数：0").into());
             ui.set_test_error("".into());
             ui.set_test_dialog_height(332.0);
             ui.set_test_progress(test_progress_fraction(&last_p));
         }
         Err(other) => {
             ui.set_progress(0.0);
-            ui.set_status_text(format!("测试未通过：{other}").into());
+            ui.set_status_text(crate::trf!("测试未通过：{other}").into());
             ui.set_test_busy(false);
             ui.set_test_visible(true);
-            ui.set_test_title("测试未通过".into());
-            ui.set_test_status("压缩包没有通过完整性校验，可能已损坏或内容不完整。".into());
+            ui.set_test_title(crate::i18n::tr("测试未通过").into());
+            ui.set_test_status(crate::i18n::tr("压缩包没有通过完整性校验，可能已损坏或内容不完整。").into());
             ui.set_test_detail(path_text.into());
             ui.set_test_files_text(test_files_text(&last_p).into());
             ui.set_test_bytes_text(test_bytes_text(&last_p).into());
             ui.set_test_speed_text(
-                format!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
+                crate::trf!("速度：{}", format_speed_text(last_p.bytes_done, elapsed_secs)).into(),
             );
             ui.set_test_time_text(time_txt.into());
-            ui.set_test_eta_text("剩余：—".into());
+            ui.set_test_eta_text(crate::i18n::tr("剩余：—").into());
             ui.set_test_ratio_text(test_ratio_text(packed_bytes, last_p.bytes_total).into());
-            ui.set_test_errors_text("错误数：1".into());
+            ui.set_test_errors_text(crate::i18n::tr("错误数：1").into());
             ui.set_test_error(other.to_string().into());
             ui.set_test_dialog_height(390.0);
             ui.set_test_progress(test_progress_fraction(&last_p));
@@ -5162,24 +5152,24 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
     }
     let total = paths.len();
     ui.set_busy(true);
-    ui.set_busy_label("取消测试".into());
+    ui.set_busy_label(crate::i18n::tr("取消测试").into());
     ui.set_progress(0.0);
-    ui.set_status_text(format!("正在批量测试 {total} 个压缩包…").into());
+    ui.set_status_text(crate::trf!("正在批量测试 {total} 个压缩包…").into());
     ui.set_test_visible(true);
     ui.set_test_busy(true);
     ui.set_test_dialog_height(332.0);
-    ui.set_test_title("正在批量测试压缩包".into());
-    ui.set_test_status(format!("准备测试 {total} 个压缩包…").into());
-    ui.set_test_detail("当前压缩包：准备中…".into());
-    ui.set_test_files_text("已检查：准备中…".into());
-    ui.set_test_bytes_text("已处理：—".into());
-    ui.set_test_speed_text("速度：—".into());
-    ui.set_test_time_text("用时：0.0 秒".into());
-    ui.set_test_eta_text("剩余：—".into());
-    ui.set_test_ratio_text("压缩率：—".into());
-    ui.set_test_errors_text("错误数：0".into());
+    ui.set_test_title(crate::i18n::tr("正在批量测试压缩包").into());
+    ui.set_test_status(crate::trf!("准备测试 {total} 个压缩包…").into());
+    ui.set_test_detail(crate::i18n::tr("当前压缩包：准备中…").into());
+    ui.set_test_files_text(crate::i18n::tr("已检查：准备中…").into());
+    ui.set_test_bytes_text(crate::i18n::tr("已处理：—").into());
+    ui.set_test_speed_text(crate::i18n::tr("速度：—").into());
+    ui.set_test_time_text(crate::i18n::tr("用时：0.0 秒").into());
+    ui.set_test_eta_text(crate::i18n::tr("剩余：—").into());
+    ui.set_test_ratio_text(crate::i18n::tr("压缩率：—").into());
+    ui.set_test_errors_text(crate::i18n::tr("错误数：0").into());
     ui.set_test_error("".into());
-    ui.set_test_error_title("错误详情".into());
+    ui.set_test_error_title(crate::i18n::tr("错误详情").into());
     ui.set_test_progress(0.0);
 
     let weak = ui.as_weak();
@@ -5190,7 +5180,7 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
     let encoding = *state.name_encoding.lock().unwrap();
     println!(
         "{}",
-        redact::log_line(&format!("开始批量测试压缩包（{total} 个）"), None)
+        redact::log_line(&crate::trf!("开始批量测试压缩包（{total} 个）"), None)
     );
 
     std::thread::spawn(move || {
@@ -5226,12 +5216,12 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
             };
             // 通知界面切换到当前压缩包
             {
-                let title = format!("正在批量测试（{} / {}）", i + 1, total);
-                let status = format!("正在测试「{name}」…");
-                let detail = format!("当前压缩包：{}", archive.display());
+                let title = crate::trf!("正在批量测试（{} / {}）", i + 1, total);
+                let status = crate::trf!("正在测试「{name}」…");
+                let detail = crate::trf!("当前压缩包：{}", archive.display());
                 let time_txt =
-                    format!("用时：{}", format_elapsed_short(batch_started.elapsed().as_secs_f64()));
-                let errors_txt = format!("错误数：{failed}");
+                    crate::trf!("用时：{}", format_elapsed_short(batch_started.elapsed().as_secs_f64()));
+                let errors_txt = crate::trf!("错误数：{failed}");
                 let overall = i as f32 / total as f32;
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -5239,12 +5229,12 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
                         ui.set_test_title(title.into());
                         ui.set_test_status(status.into());
                         ui.set_test_detail(detail.into());
-                        ui.set_test_files_text("已检查：准备中…".into());
-                        ui.set_test_bytes_text("已处理：—".into());
-                        ui.set_test_speed_text("速度：—".into());
+                        ui.set_test_files_text(crate::i18n::tr("已检查：准备中…").into());
+                        ui.set_test_bytes_text(crate::i18n::tr("已处理：—").into());
+                        ui.set_test_speed_text(crate::i18n::tr("速度：—").into());
                         ui.set_test_time_text(time_txt.into());
-                        ui.set_test_eta_text("剩余：—".into());
-                        ui.set_test_ratio_text("压缩率：—".into());
+                        ui.set_test_eta_text(crate::i18n::tr("剩余：—").into());
+                        ui.set_test_ratio_text(crate::i18n::tr("压缩率：—").into());
                         ui.set_test_errors_text(errors_txt.into());
                         ui.set_test_progress(overall);
                     }
@@ -5281,20 +5271,20 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
                         let frac = test_progress_fraction(p);
                         let overall = ((i as f32 + frac) / total as f32).clamp(0.0, 1.0);
                         let detail_txt = if p.current_name.is_empty() {
-                            format!("当前压缩包：{}", archive.display())
+                            crate::trf!("当前压缩包：{}", archive.display())
                         } else {
-                            format!("当前文件：{}", p.current_name)
+                            crate::trf!("当前文件：{}", p.current_name)
                         };
                         let files_txt = test_files_text(p);
                         let bytes_txt = test_bytes_text(p);
                         let speed_txt =
-                            format!("速度：{}", format_speed_text(p.bytes_done, elapsed));
+                            crate::trf!("速度：{}", format_speed_text(p.bytes_done, elapsed));
                         let time_txt =
-                            format!("用时：{}", format_elapsed_short(total_elapsed));
+                            crate::trf!("用时：{}", format_elapsed_short(total_elapsed));
                         let eta_txt = test_eta_text(p, elapsed);
                         let ratio_txt = test_ratio_text(packed_size, p.bytes_total);
-                        let errors_txt = format!("错误数：{failed}");
-                        let batch_status = format!("正在批量测试：{name}");
+                        let errors_txt = crate::trf!("错误数：{failed}");
+                        let batch_status = crate::trf!("正在批量测试：{name}");
                         let w = weak_progress.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = w.upgrade() {
@@ -5352,11 +5342,11 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
                 }
                 Err(UnzipError::PasswordRequired | UnzipError::WrongPassword) => {
                     skipped_password += 1;
-                    skipped_lines.push(format!("{name}（需要密码）"));
+                    skipped_lines.push(crate::trf!("{name}（需要密码）"));
                 }
                 Err(UnzipError::RarEncrypted) => {
                     skipped_other += 1;
-                    skipped_lines.push(format!("{name}（加密 RAR，暂不支持测试）"));
+                    skipped_lines.push(crate::trf!("{name}（加密 RAR，暂不支持测试）"));
                 }
                 Err(e) => {
                     failed += 1;
@@ -5372,47 +5362,45 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
             *state2.password.lock().unwrap() = None;
         }
         let title = if cancelled {
-            format!("已取消批量测试（{completed} / {total}）")
+            crate::trf!("已取消批量测试（{completed} / {total}）")
         } else if failed > 0 {
-            "批量测试未通过".to_string()
+            crate::i18n::tr("批量测试未通过").to_string()
         } else if skipped > 0 {
-            "批量测试完成".to_string()
+            crate::i18n::tr("批量测试完成").to_string()
         } else {
-            "批量测试通过".to_string()
+            crate::i18n::tr("批量测试通过").to_string()
         };
         let status = if cancelled {
-            format!(
-                "已取消：已完成 {completed} / {total} 个（通过 {passed}，未通过 {failed}，跳过 {skipped}）"
+            crate::trf!("已取消：已完成 {completed} / {total} 个（通过 {passed}，未通过 {failed}，跳过 {skipped}）"
             )
         } else {
-            format!("共 {total} 个压缩包：通过 {passed}，未通过 {failed}，跳过 {skipped}")
+            crate::trf!("共 {total} 个压缩包：通过 {passed}，未通过 {failed}，跳过 {skipped}")
         };
         let detail = if cancelled {
-            format!("已停止，还有 {} 个压缩包未测试", total.saturating_sub(completed))
+            crate::trf!("已停止，还有 {} 个压缩包未测试", total.saturating_sub(completed))
         } else {
-            format!("已测试 {completed} / {total} 个压缩包")
+            crate::trf!("已测试 {completed} / {total} 个压缩包")
         };
-        let files_txt = format!("通过：{passed} / {total} 个压缩包");
-        let bytes_txt = format!(
-            "已处理：{}（{processed_files} 个文件）",
+        let files_txt = crate::trf!("通过：{passed} / {total} 个压缩包");
+        let bytes_txt = crate::trf!("已处理：{}（{processed_files} 个文件）",
             format_size(processed_bytes)
         );
-        let speed_txt = format!("速度：{}", format_speed_text(processed_bytes, elapsed));
-        let time_txt = format!("用时：{}", format_elapsed_short(elapsed));
+        let speed_txt = crate::trf!("速度：{}", format_speed_text(processed_bytes, elapsed));
+        let time_txt = crate::trf!("用时：{}", format_elapsed_short(elapsed));
         let eta_txt = if cancelled || failed > 0 || skipped > 0 {
-            "剩余：—".to_string()
+            crate::i18n::tr("剩余：—").to_string()
         } else {
-            "剩余：0 秒".to_string()
+            crate::i18n::tr("剩余：0 秒").to_string()
         };
         let ratio_txt = test_ratio_text(packed_passed, processed_bytes);
-        let errors_txt = format!("错误数：{failed}");
+        let errors_txt = crate::trf!("错误数：{failed}");
         let detail_error = batch_error_details(&failed_lines, &skipped_lines);
         let error_title = if skipped > 0 && failed > 0 {
-            "未通过 / 跳过详情"
+            crate::i18n::tr("未通过 / 跳过详情")
         } else if skipped > 0 {
-            "跳过详情"
+            crate::i18n::tr("跳过详情")
         } else {
-            "错误详情"
+            crate::i18n::tr("错误详情")
         };
         let progress = if cancelled {
             (completed as f32 / total as f32).clamp(0.0, 1.0)
@@ -5420,20 +5408,19 @@ fn start_test_batch(ui: &AppWindow, state: &AppState, archives: Vec<PathBuf>) {
             1.0
         };
         let status_bar = if cancelled {
-            "已取消批量测试".to_string()
+            crate::i18n::tr("已取消批量测试").to_string()
         } else if failed > 0 {
-            format!(
-                "批量测试未通过：通过 {passed} 个，未通过 {failed} 个，跳过 {skipped} 个"
+            crate::trf!("批量测试未通过：通过 {passed} 个，未通过 {failed} 个，跳过 {skipped} 个"
             )
         } else if skipped > 0 {
-            format!("批量测试完成：通过 {passed} 个，跳过 {skipped} 个")
+            crate::trf!("批量测试完成：通过 {passed} 个，跳过 {skipped} 个")
         } else {
-            format!("批量测试通过：{passed} 个压缩包均完整")
+            crate::trf!("批量测试通过：{passed} 个压缩包均完整")
         };
         println!(
             "{}",
             redact::log_line(
-                &format!("批量测试结束：通过 {passed}，未通过 {failed}，跳过 {skipped}"),
+                &crate::trf!("批量测试结束：通过 {passed}，未通过 {failed}，跳过 {skipped}"),
                 None
             )
         );
@@ -5474,8 +5461,7 @@ fn handle_extract_result(
         Ok(s) => {
             ui.set_progress(1.0);
             ui.set_status_text(
-                format!(
-                    "解压完成：写入 {} 个文件（{}），跳过 {} 个 → {}",
+                crate::trf!("解压完成：写入 {} 个文件（{}），跳过 {} 个 → {}",
                     s.files_written,
                     format_size(s.bytes_written),
                     s.files_skipped,
@@ -5483,26 +5469,25 @@ fn handle_extract_result(
                 )
                 .into(),
             );
-            let mut msg = format!(
-                "已解压 {} 个文件，共 {}。\n\n保存位置：\n{}",
+            let mut msg = crate::trf!("已解压 {} 个文件，共 {}。\n\n保存位置：\n{}",
                 s.files_written,
                 format_size(s.bytes_written),
                 dest.display()
             );
             if s.files_skipped > 0 {
-                msg.push_str(&format!("\n\n另有 {} 个条目被跳过。", s.files_skipped));
+                msg.push_str(&crate::trf!("\n\n另有 {} 个条目被跳过。", s.files_skipped));
             }
             refresh_destination_menu(ui, state);
             if *state.auto_open_folder.lock().unwrap() {
                 open_folder_in_explorer(&dest);
             } else {
-                show_info_with_folder(ui, state, "解压完成", &msg, &dest);
+                show_info_with_folder(ui, state, crate::i18n::tr("解压完成"), &msg, &dest);
             }
         }
         Err(UnzipError::PasswordRequired) => {
             *state.password.lock().unwrap() = None;
             ui.set_progress(0.0);
-            ui.set_status_text("这个压缩包需要密码".into());
+            ui.set_status_text(crate::i18n::tr("这个压缩包需要密码").into());
             show_password_dialog(
                 ui,
                 state,
@@ -5511,7 +5496,7 @@ fn handle_extract_result(
                     dest,
                     selected,
                 },
-                "这个压缩包需要密码",
+                crate::i18n::tr("这个压缩包需要密码"),
                 "",
                 "",
             );
@@ -5519,7 +5504,7 @@ fn handle_extract_result(
         Err(UnzipError::WrongPassword) => {
             let prefill = state.password.lock().unwrap().take().unwrap_or_default();
             ui.set_progress(0.0);
-            ui.set_status_text("密码不对，请重新输入".into());
+            ui.set_status_text(crate::i18n::tr("密码不对，请重新输入").into());
             show_password_dialog(
                 ui,
                 state,
@@ -5528,22 +5513,22 @@ fn handle_extract_result(
                     dest,
                     selected,
                 },
-                "这个压缩包需要密码",
-                "密码不对，请重新输入",
+                crate::i18n::tr("这个压缩包需要密码"),
+                crate::i18n::tr("密码不对，请重新输入"),
                 &prefill,
             );
         }
         Err(UnzipError::RarEncrypted) => {
-            ui.set_status_text("无法解压：这个 RAR 有密码".into());
-            show_unrar_needed(ui, "无法解压加密的 RAR");
+            ui.set_status_text(crate::i18n::tr("无法解压：这个 RAR 有密码").into());
+            show_unrar_needed(ui, crate::i18n::tr("无法解压加密的 RAR"));
         }
         Err(UnzipError::Cancelled) => {
             ui.set_progress(0.0);
-            ui.set_status_text("已取消解压".into());
+            ui.set_status_text(crate::i18n::tr("已取消解压").into());
         }
         Err(other) => {
-            ui.set_status_text(format!("解压失败：{other}").into());
-            show_info(ui, "解压失败", &format!("{other}"));
+            ui.set_status_text(crate::trf!("解压失败：{other}").into());
+            show_info(ui, crate::i18n::tr("解压失败"), &format!("{other}"));
         }
     }
 }
@@ -5575,7 +5560,7 @@ fn ask_batch_password(
     let posted = slint::invoke_from_event_loop(move || {
         if let Some(ui) = w.upgrade() {
             *slot.lock().unwrap() = Some(tx);
-            ui.set_password_title(format!("「{label}」需要密码").into());
+            ui.set_password_title(crate::trf!("「{label}」需要密码").into());
             ui.set_password_error(error.into());
             ui.set_password_input(prefill.clone().into());
             ui.set_password_show(false);
@@ -5607,13 +5592,13 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
     }
     let total = items.len();
     ui.set_busy(true);
-    ui.set_busy_label("取消解压".into());
+    ui.set_busy_label(crate::i18n::tr("取消解压").into());
     ui.set_progress(0.0);
     ui.set_info_visible(false);
     ui.set_password_visible(false);
     set_window_ime(ui, true);
     ui.set_conflict_visible(false);
-    ui.set_status_text(format!("正在批量解压（共 {total} 个压缩包）…").into());
+    ui.set_status_text(crate::trf!("正在批量解压（共 {total} 个压缩包）…").into());
 
     let weak = ui.as_weak();
     let state2 = state.clone();
@@ -5672,12 +5657,12 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
                         ui.set_status_text(
-                            format!("正在批量解压 ({}/{})：{}", idx + 1, total, label).into(),
+                            crate::trf!("正在批量解压 ({}/{})：{}", idx + 1, total, label).into(),
                         );
                     }
                 });
             }
-            println!("{}", redact::log_line("开始批量解压", Some(&item.archive)));
+            println!("{}", redact::log_line(crate::i18n::tr("开始批量解压"), Some(&item.archive)));
 
             let dest_existed = item.dest.exists();
             let candidates = vault_candidates(&state2);
@@ -5732,15 +5717,13 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             if let Some(ui) = w.upgrade() {
                                 ui.set_progress(overall);
                                 let text = if eta.is_empty() {
-                                    format!(
-                                        "正在批量解压 ({}/{})：{}（{pct}%）",
+                                    crate::trf!("正在批量解压 ({}/{})：{}（{pct}%）",
                                         idx + 1,
                                         total,
                                         cur
                                     )
                                 } else {
-                                    format!(
-                                        "正在批量解压 ({}/{})：{}（{pct}% · {eta}）",
+                                    crate::trf!("正在批量解压 ({}/{})：{}（{pct}% · {eta}）",
                                         idx + 1,
                                         total,
                                         cur
@@ -5780,8 +5763,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     if !auto_notified {
                         auto_notified = true;
                         let w = weak.clone();
-                        let status = format!(
-                            "正在批量解压 ({}/{})：{}（正在用密码库自动尝试…）",
+                        let status = crate::trf!("正在批量解压 ({}/{})：{}（正在用密码库自动尝试…）",
                             idx + 1,
                             total,
                             name
@@ -5801,9 +5783,9 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     }
                 }
                 let password_error = if password_from_manual && wrong {
-                    "密码不对，请重新输入".to_string()
+                    crate::i18n::tr("密码不对，请重新输入").to_string()
                 } else if !candidates.is_empty() {
-                    "密码库里的密码都不对，请手动输入密码".to_string()
+                    crate::i18n::tr("密码库里的密码都不对，请手动输入密码").to_string()
                 } else {
                     String::new()
                 };
@@ -5846,7 +5828,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     println!(
                         "{}",
                         redact::log_line(
-                            &format!("批量解压完成一个，写入 {} 个文件", s.files_written),
+                            &crate::trf!("批量解压完成一个，写入 {} 个文件", s.files_written),
                             None
                         )
                     );
@@ -5859,9 +5841,9 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     if password_skipped {
                         println!(
                             "{}",
-                            redact::log_line("批量解压跳过：需要密码", Some(&item.archive))
+                            redact::log_line(crate::i18n::tr("批量解压跳过：需要密码"), Some(&item.archive))
                         );
-                        fail_items.push((name, "需要密码，已跳过".to_string()));
+                        fail_items.push((name, crate::i18n::tr("需要密码，已跳过").to_string()));
                     } else {
                         cancelled = true;
                         break;
@@ -5873,17 +5855,17 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     }
                     println!(
                         "{}",
-                        redact::log_line(&format!("批量解压跳过：{e}"), Some(&item.archive))
+                        redact::log_line(&crate::trf!("批量解压跳过：{e}"), Some(&item.archive))
                     );
                     let reason = match e {
                         UnzipError::PasswordRequired | UnzipError::WrongPassword => {
-                            "密码不正确，已跳过".to_string()
+                            crate::i18n::tr("密码不正确，已跳过").to_string()
                         }
                         UnzipError::RarEncrypted => {
-                            "加密的 RAR 需要先在右上角「帮助」→「关于 UnzipLite」里下载 UnRAR 模块"
+                            crate::i18n::tr("加密的 RAR 需要先在右上角「帮助」→「关于 UnzipLite」里下载 UnRAR 模块")
                                 .to_string()
                         }
-                        UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
+                        UnzipError::Conflict(_) => crate::i18n::tr("有同名文件未处理").to_string(),
                         other => other.to_string(),
                     };
                     fail_items.push((name, reason));
@@ -5905,46 +5887,43 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
             let mut msg = String::new();
             let title = if cancelled {
-                msg.push_str(&format!(
-                    "已取消批量解压：成功 {} 个，失败 {} 个",
+                msg.push_str(&crate::trf!("已取消批量解压：成功 {} 个，失败 {} 个",
                     ok_n, fail_n
                 ));
                 if remaining > 0 {
-                    msg.push_str(&format!("，还有 {} 个未处理。", remaining));
+                    msg.push_str(&crate::trf!("，还有 {} 个未处理。", remaining));
                 } else {
                     msg.push('.');
                 }
                 if fail_n > 0 {
                     push_fail_list(&mut msg, &fail_items);
                 }
-                ui.set_status_text(format!("已取消批量解压：完成 {ok_n} 个").into());
-                "已取消批量解压"
+                ui.set_status_text(crate::trf!("已取消批量解压：完成 {ok_n} 个").into());
+                crate::i18n::tr("已取消批量解压")
             } else if fail_n == 0 {
-                msg.push_str(&format!(
-                    "已成功解压 {} 个压缩包，共写入 {} 个文件。\n\n每个压缩包都放在各自的同名文件夹里。",
+                msg.push_str(&crate::trf!("已成功解压 {} 个压缩包，共写入 {} 个文件。\n\n每个压缩包都放在各自的同名文件夹里。",
                     ok_n, files_total
                 ));
                 // 显示共同的保存位置（同一目录下的多个压缩包）
                 if let Some(root) = common_parent_dir(&items) {
-                    msg.push_str(&format!("\n\n保存位置：\n{}", root.display()));
+                    msg.push_str(&crate::trf!("\n\n保存位置：\n{}", root.display()));
                 }
                 ui.set_status_text(
-                    format!("批量解压完成：成功 {ok_n} 个，共写入 {files_total} 个文件").into(),
+                    crate::trf!("批量解压完成：成功 {ok_n} 个，共写入 {files_total} 个文件").into(),
                 );
-                "批量解压完成"
+                crate::i18n::tr("批量解压完成")
             } else {
-                msg.push_str(&format!(
-                    "成功 {} 个，失败 {} 个（成功写入 {} 个文件）。",
+                msg.push_str(&crate::trf!("成功 {} 个，失败 {} 个（成功写入 {} 个文件）。",
                     ok_n, fail_n, files_total
                 ));
                 push_fail_list(&mut msg, &fail_items);
                 if ok_n > 0 {
-                    msg.push_str("\n\n成功的压缩包已放在各自的同名文件夹里。");
+                    msg.push_str(crate::i18n::tr("\n\n成功的压缩包已放在各自的同名文件夹里。"));
                 }
                 ui.set_status_text(
-                    format!("批量解压完成：成功 {ok_n} 个，失败 {fail_n} 个").into(),
+                    crate::trf!("批量解压完成：成功 {ok_n} 个，失败 {fail_n} 个").into(),
                 );
-                "批量解压完成"
+                crate::i18n::tr("批量解压完成")
             };
             if !cancelled && fail_n == 0 {
                 ui.set_progress(1.0);
@@ -5964,12 +5943,12 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
 /// 批量汇总里最多列出 4 个失败原因，避免提示弹窗装不下。
 fn push_fail_list(msg: &mut String, fail_items: &[(String, String)]) {
-    msg.push_str("\n\n失败的项目：");
+    msg.push_str(crate::i18n::tr("\n\n失败的项目："));
     for (name, reason) in fail_items.iter().take(4) {
         msg.push_str(&format!("\n{name}：{reason}"));
     }
     if fail_items.len() > 4 {
-        msg.push_str(&format!("\n…另有 {} 个失败", fail_items.len() - 4));
+        msg.push_str(&crate::trf!("\n…另有 {} 个失败", fail_items.len() - 4));
     }
 }
 
@@ -6004,7 +5983,7 @@ fn choose_and_batch_extract_paths(
     let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
         PathBuf::from(dir)
     } else {
-        let mut dlg = rfd::FileDialog::new().set_title("选择解压到的位置");
+        let mut dlg = rfd::FileDialog::new().set_title(crate::i18n::tr("选择解压到的位置"));
         if let Some(last) = state.last_extract_dir.lock().unwrap().clone() {
             if last.is_dir() {
                 dlg = dlg.set_directory(last);
@@ -6031,7 +6010,7 @@ fn choose_and_batch_extract_paths(
 fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
     let selected = state.multi_selected.lock().unwrap().clone();
     let archives: Vec<PathBuf> = selected.iter().map(PathBuf::from).collect();
-    choose_and_batch_extract_paths(ui, state, archives, "请先选中要解压的压缩包");
+    choose_and_batch_extract_paths(ui, state, archives, crate::i18n::tr("请先选中要解压的压缩包"));
 }
 
 fn state_cancel(state: &AppState) -> Arc<AtomicBool> {
@@ -6066,6 +6045,9 @@ fn parse_args() -> StartMode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--lang" => {
+                i += 2;
+            }
             "--batch-here" | "--batch-folder" => {
                 let subfolder = args[i] == "--batch-folder";
                 let items: Vec<BatchItem> = args[i + 1..]
@@ -6123,8 +6105,61 @@ fn parse_args() -> StartMode {
     StartMode::Normal
 }
 
+fn detect_english() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--lang" {
+            if let Some(v) = args.get(i + 1) {
+                if v.eq_ignore_ascii_case("en") || v.to_ascii_lowercase().starts_with("en") {
+                    return true;
+                }
+                if v.eq_ignore_ascii_case("zh") || v.starts_with("zh") {
+                    return false;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = args[i].strip_prefix("--lang=") {
+            if v.to_ascii_lowercase().starts_with("en") {
+                return true;
+            }
+            if v.starts_with("zh") {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    if let Ok(v) = std::env::var("UNZIPLITE_LANG") {
+        if v.to_ascii_lowercase().starts_with("en") {
+            return true;
+        }
+        if v.starts_with("zh") {
+            return false;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(text) = std::fs::read_to_string(dir.join("language.txt")) {
+                let v = text.trim().to_ascii_lowercase();
+                if v.starts_with("en") {
+                    return true;
+                }
+                if v.starts_with("zh") {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    let english = detect_english();
+    set_english(english);
     let ui = AppWindow::new()?;
+    ui.global::<Lang>().set_english(english);
     let state = AppState::new();
     cleanup_old_previews();
     let start_mode = parse_args();
@@ -6158,11 +6193,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     save_settings_file(&state);
                     refresh_destination_menu(&ui, &state);
                     let label = match key {
-                        "rename" => "自动保留两份",
-                        "skip" => "自动跳过同名文件",
-                        _ => "每次询问",
+                        "rename" => crate::i18n::tr("自动保留两份"),
+                        "skip" => crate::i18n::tr("自动跳过同名文件"),
+                        _ => crate::i18n::tr("每次询问"),
                     };
-                    ui.set_status_text(format!("同名文件默认处理：{label}").into());
+                    ui.set_status_text(crate::trf!("同名文件默认处理：{label}").into());
                 }
                 "toggle-autoopen" => {
                     let next = {
@@ -6174,9 +6209,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     refresh_destination_menu(&ui, &state);
                     ui.set_status_text(
                         if next {
-                            "解压完成后会自动打开文件夹"
+                            crate::i18n::tr("解压完成后会自动打开文件夹")
                         } else {
-                            "解压完成后不再自动打开文件夹"
+                            crate::i18n::tr("解压完成后不再自动打开文件夹")
                         }
                         .into(),
                     );
@@ -6190,7 +6225,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         return;
                     };
                     let Some(base) = resolve_dest_base(action.as_str(), &state, &archive) else {
-                        ui.set_status_text("这个位置现在不可用，请选择其他位置".into());
+                        ui.set_status_text(crate::i18n::tr("这个位置现在不可用，请选择其他位置").into());
                         refresh_destination_menu(&ui, &state);
                         return;
                     };
@@ -6259,9 +6294,9 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_av_scan_enabled(next);
             ui.set_status_text(
                 if next {
-                    "已启用本机杀毒扫描：本机文件/文件夹右键菜单会显示「用安全中心扫描」"
+                    crate::i18n::tr("已启用本机杀毒扫描：本机文件/文件夹右键菜单会显示「用安全中心扫描」")
                 } else {
-                    "已关闭本机杀毒扫描入口"
+                    crate::i18n::tr("已关闭本机杀毒扫描入口")
                 }
                 .into(),
             );
@@ -6274,8 +6309,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_open_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let mut dlg = rfd::FileDialog::new().set_title("选择压缩包").add_filter(
-                "压缩包",
+            let mut dlg = rfd::FileDialog::new().set_title(crate::i18n::tr("选择压缩包")).add_filter(
+                crate::i18n::tr("压缩包"),
                 &[
                     "zip", "z01", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz",
                     "txz", "zst", "tzst", "001",
@@ -6344,7 +6379,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_today_visible(false);
             if !p.is_file() {
                 show_today_tab(&ui, &state, ui.get_today_tab());
-                show_info(&ui, "文件不存在", "这个压缩包已经不在原来的位置了，请回到「最近压缩包」刷新后再试。");
+                show_info(&ui, crate::i18n::tr("文件不存在"), crate::i18n::tr("这个压缩包已经不在原来的位置了，请回到「最近压缩包」刷新后再试。"));
                 return;
             }
             record_location(&state);
@@ -6429,9 +6464,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 restore_local_after_open_failure(&ui, &state);
             }
             if matches!(pending, Some(Pending::Test { .. })) {
-                ui.set_status_text("已取消测试".into());
+                ui.set_status_text(crate::i18n::tr("已取消测试").into());
             } else {
-                ui.set_status_text("已取消输入密码".into());
+                ui.set_status_text(crate::i18n::tr("已取消输入密码").into());
             }
         });
     }
@@ -6536,18 +6571,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let pw = pw.to_string();
             if pw.is_empty() {
-                ui.set_status_text("请输入要保存的密码".into());
+                ui.set_status_text(crate::i18n::tr("请输入要保存的密码").into());
                 return;
             }
             let snapshot = {
                 let mut list = state.saved_passwords.lock().unwrap();
                 if list.iter().any(|e| e.password == pw) {
-                    ui.set_status_text("这个密码已经在密码库里".into());
+                    ui.set_status_text(crate::i18n::tr("这个密码已经在密码库里").into());
                     return;
                 }
                 list.push(vault::VaultEntry {
                     password: pw.clone(),
-                    source: "手动添加".to_string(),
+                    source: crate::i18n::tr("手动添加").to_string(),
                 });
                 list.clone()
             };
@@ -6556,12 +6591,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     refresh_vault_ui(&ui, &state);
                     ui.set_vault_new_password("".into());
                     ui.set_vault_confirm_clear(false);
-                    ui.set_status_text("已添加到密码库".into());
+                    ui.set_status_text(crate::i18n::tr("已添加到密码库").into());
                 }
                 Err(e) => {
                     state.saved_passwords.lock().unwrap().pop();
                     refresh_vault_ui(&ui, &state);
-                    ui.set_status_text(format!("密码库保存失败：{e}").into());
+                    ui.set_status_text(crate::trf!("密码库保存失败：{e}").into());
                 }
             }
         });
@@ -6592,7 +6627,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Err(e) = vault::save(&snapshot) {
                     println!(
                         "{}",
-                        redact::log_line(&format!("密码库保存失败：{e}"), None)
+                        redact::log_line(&crate::trf!("密码库保存失败：{e}"), None)
                     );
                 }
             }
@@ -6609,10 +6644,10 @@ fn main() -> Result<(), slint::PlatformError> {
             match vault::save(&[]) {
                 Ok(()) => {
                     state.saved_passwords.lock().unwrap().clear();
-                    ui.set_status_text("已清空密码库".into());
+                    ui.set_status_text(crate::i18n::tr("已清空密码库").into());
                 }
                 Err(e) => {
-                    ui.set_status_text(format!("清空密码库失败：{e}").into());
+                    ui.set_status_text(crate::trf!("清空密码库失败：{e}").into());
                 }
             }
             refresh_vault_ui(&ui, &state);
@@ -6633,9 +6668,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_vault_copy_password(move |pw| {
             let Some(ui) = ui_weak.upgrade() else { return };
             if copy_to_clipboard(pw.as_str()) {
-                ui.set_status_text("已复制密码".into());
+                ui.set_status_text(crate::i18n::tr("已复制密码").into());
             } else {
-                ui.set_status_text("复制密码失败".into());
+                ui.set_status_text(crate::i18n::tr("复制密码失败").into());
             }
         });
     }
@@ -6768,24 +6803,24 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut items: Vec<CtxItem> = Vec::new();
             if raw.is_empty() {
                 *state.ctx_target.lock().unwrap() = None;
-                items.push(ctx_row("刷新", "refresh", true));
+                items.push(ctx_row(crate::i18n::tr("刷新"), "refresh", true));
                 let can_up = if local {
                     state.local_dir.lock().unwrap().is_some()
                 } else {
                     true
                 };
-                items.push(ctx_row("返回上一级", "go-up", can_up));
+                items.push(ctx_row(crate::i18n::tr("返回上一级"), "go-up", can_up));
                 items.push(ctx_row(
-                    "全选",
+                    crate::i18n::tr("全选"),
                     "select-all",
                     !visible_rows(&state).is_empty(),
                 ));
                 items.push(ctx_sep());
                 let has_target = current_target_path(&state).is_some();
-                items.push(ctx_row("打开位置", "open-location", has_target));
-                items.push(ctx_row("复制路径", "copy-path", has_target));
+                items.push(ctx_row(crate::i18n::tr("打开位置"), "open-location", has_target));
+                items.push(ctx_row(crate::i18n::tr("复制路径"), "copy-path", has_target));
                 items.push(ctx_sep());
-                items.push(ctx_row("信息", "info", true));
+                items.push(ctx_row(crate::i18n::tr("信息"), "info", true));
             } else {
                 // 右键点在已选中的多选项上时保留多选；点在未选中项上时改为单选该项
                 let already = state
@@ -6820,37 +6855,37 @@ fn main() -> Result<(), slint::PlatformError> {
                 } else {
                     0
                 };
-                items.push(ctx_row("打开", "open", is_dir || archive_here));
+                items.push(ctx_row(crate::i18n::tr("打开"), "open", is_dir || archive_here));
                 items.push(ctx_sep());
                 if local_archives_selected >= 2 {
-                    items.push(ctx_row("批量解压所选…", "batch-extract", true));
-                    items.push(ctx_row("批量测试所选", "batch-test", true));
+                    items.push(ctx_row(crate::i18n::tr("批量解压所选…"), "batch-extract", true));
+                    items.push(ctx_row(crate::i18n::tr("批量测试所选"), "batch-test", true));
                 }
                 if !local {
                     items.push(ctx_row(
-                        "解压所选…",
+                        crate::i18n::tr("解压所选…"),
                         "extract-selected",
                         can_extract_selected,
                     ));
                 }
-                items.push(ctx_row("解压到这里", "extract-here", can_extract));
-                items.push(ctx_row("全部解压…", "extract-all", can_extract));
+                items.push(ctx_row(crate::i18n::tr("解压到这里"), "extract-here", can_extract));
+                items.push(ctx_row(crate::i18n::tr("全部解压…"), "extract-all", can_extract));
                 if local && archive_here && local_archives_selected <= 1 {
-                    items.push(ctx_row("测试压缩包", "test", true));
+                    items.push(ctx_row(crate::i18n::tr("测试压缩包"), "test", true));
                 }
                 items.push(ctx_sep());
-                items.push(ctx_row("复制文件", "copy-files", true));
-                items.push(ctx_row("复制路径", "copy-path", true));
+                items.push(ctx_row(crate::i18n::tr("复制文件"), "copy-files", true));
+                items.push(ctx_row(crate::i18n::tr("复制路径"), "copy-path", true));
                 if local {
-                    items.push(ctx_row("打开位置", "open-location", true));
+                    items.push(ctx_row(crate::i18n::tr("打开位置"), "open-location", true));
                 }
-                items.push(ctx_row("信息", "info", true));
+                items.push(ctx_row(crate::i18n::tr("信息"), "info", true));
                 if local {
                     if *state.av_scan_enabled.lock().unwrap() {
-                        items.push(ctx_row("用安全中心扫描", "av-scan", true));
+                        items.push(ctx_row(crate::i18n::tr("用安全中心扫描"), "av-scan", true));
                     }
                     items.push(ctx_sep());
-                    items.push(ctx_row("删除到回收站", "delete", true));
+                    items.push(ctx_row(crate::i18n::tr("删除到回收站"), "delete", true));
                 }
             }
             let n = items.len() as f32;
@@ -6875,24 +6910,24 @@ fn main() -> Result<(), slint::PlatformError> {
             let local = *state.local_mode.lock().unwrap();
             *state.ctx_target.lock().unwrap() = Some((raw.clone(), true, true));
             let mut items: Vec<CtxItem> = Vec::new();
-            items.push(ctx_row("打开", "open", true));
+            items.push(ctx_row(crate::i18n::tr("打开"), "open", true));
             if !local {
                 items.push(ctx_sep());
-                items.push(ctx_row("解压到这里", "extract-here", true));
-                items.push(ctx_row("全部解压…", "extract-all", true));
+                items.push(ctx_row(crate::i18n::tr("解压到这里"), "extract-here", true));
+                items.push(ctx_row(crate::i18n::tr("全部解压…"), "extract-all", true));
             }
             items.push(ctx_sep());
             if local {
-                items.push(ctx_row("打开位置", "open-location", true));
-                items.push(ctx_row("复制路径", "copy-path", true));
+                items.push(ctx_row(crate::i18n::tr("打开位置"), "open-location", true));
+                items.push(ctx_row(crate::i18n::tr("复制路径"), "copy-path", true));
                 if *state.av_scan_enabled.lock().unwrap() {
-                    items.push(ctx_row("用安全中心扫描", "av-scan", true));
+                    items.push(ctx_row(crate::i18n::tr("用安全中心扫描"), "av-scan", true));
                 }
             }
-            items.push(ctx_row("刷新", "refresh", true));
+            items.push(ctx_row(crate::i18n::tr("刷新"), "refresh", true));
             if local && Path::new(&raw).parent().is_some() {
                 items.push(ctx_sep());
-                items.push(ctx_row("删除到回收站", "delete", true));
+                items.push(ctx_row(crate::i18n::tr("删除到回收站"), "delete", true));
             }
             let n = items.len() as f32;
             ui.set_ctx_items(ModelRc::new(VecModel::from(items)));
@@ -6987,9 +7022,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 "copy-path" => {
                     if let Some((p, _, true)) = tgt {
                         if copy_to_clipboard(&p) {
-                            ui.set_status_text(format!("已复制路径：{p}").into());
+                            ui.set_status_text(crate::trf!("已复制路径：{p}").into());
                         } else {
-                            ui.set_status_text("复制路径失败".into());
+                            ui.set_status_text(crate::i18n::tr("复制路径失败").into());
                         }
                     } else {
                         ui.invoke_copy_path_requested();
@@ -7164,8 +7199,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             if ui.get_test_busy() {
                 state_cancel(&state).store(true, Ordering::Relaxed);
-                ui.set_test_status("正在取消测试…".into());
-                ui.set_status_text("正在取消测试…".into());
+                ui.set_test_status(crate::i18n::tr("正在取消测试…").into());
+                ui.set_status_text(crate::i18n::tr("正在取消测试…").into());
             } else {
                 ui.set_test_visible(false);
             }
@@ -7246,12 +7281,12 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(p) = current_target_path(&state) {
                 let s = p.to_string_lossy().into_owned();
                 if copy_to_clipboard(&s) {
-                    ui.set_status_text(format!("已复制路径：{s}").into());
+                    ui.set_status_text(crate::trf!("已复制路径：{s}").into());
                 } else {
-                    ui.set_status_text("复制路径失败".into());
+                    ui.set_status_text(crate::i18n::tr("复制路径失败").into());
                 }
             } else {
-                ui.set_status_text("没有可复制的路径".into());
+                ui.set_status_text(crate::i18n::tr("没有可复制的路径").into());
             }
         });
     }
@@ -7268,7 +7303,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     reveal_in_explorer(&p);
                 }
             } else {
-                ui.set_status_text("没有可打开的位置".into());
+                ui.set_status_text(crate::i18n::tr("没有可打开的位置").into());
             }
         });
     }
@@ -7283,30 +7318,28 @@ fn main() -> Result<(), slint::PlatformError> {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let mut msg = format!("名称：{name}\n位置：{}", path.display());
+                let mut msg = crate::trf!("名称：{name}\n位置：{}", path.display());
                 if let Some((total, parts)) = z01_split_total_size(&path) {
-                    msg.push_str(&format!(
-                        "\n大小：{}（{parts} 个分卷合计）",
+                    msg.push_str(&crate::trf!("\n大小：{}（{parts} 个分卷合计）",
                         format_size(total)
                     ));
                 } else if let Ok(md) = std::fs::metadata(&path) {
-                    msg.push_str(&format!("\n大小：{}", format_size(md.len())));
+                    msg.push_str(&crate::trf!("\n大小：{}", format_size(md.len())));
                 }
                 let fmt = formats::detect_format(&path)
                     .map(|f| f.label())
-                    .unwrap_or("未知");
-                msg.push_str(&format!("\n格式：{fmt}"));
+                    .unwrap_or(crate::i18n::tr("未知"));
+                msg.push_str(&crate::trf!("\n格式：{fmt}"));
                 if !*state.local_mode.lock().unwrap() {
                     let entries = state.entries_all.lock().unwrap();
                     let files = entries.iter().filter(|e| !e.is_dir).count();
                     let dirs = archive_dir_count(&entries);
                     let enc = entries.iter().filter(|e| !e.is_dir && e.encrypted).count();
-                    msg.push_str(&format!(
-                        "\n文件：{} 个（{} 个加密）\n文件夹：{} 个",
+                    msg.push_str(&crate::trf!("\n文件：{} 个（{} 个加密）\n文件夹：{} 个",
                         files, enc, dirs
                     ));
                 }
-                show_info(&ui, "压缩包信息", &msg);
+                show_info(&ui, crate::i18n::tr("压缩包信息"), &msg);
                 return;
             }
             let sel = state.selected.lock().unwrap().clone();
@@ -7317,19 +7350,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| sel.clone());
                 let kind = if p.is_dir() {
-                    "文件夹"
+                    crate::i18n::tr("文件夹")
                 } else if is_archive_file(&p) {
-                    "压缩包"
+                    crate::i18n::tr("压缩包")
                 } else {
-                    "文件"
+                    crate::i18n::tr("文件")
                 };
-                let mut msg = format!("名称：{name}\n位置：{sel}\n类型：{kind}");
+                let mut msg = crate::trf!("名称：{name}\n位置：{sel}\n类型：{kind}");
                 if let Ok(md) = std::fs::metadata(&p) {
                     if !p.is_dir() {
-                        msg.push_str(&format!("\n大小：{}", format_size(md.len())));
+                        msg.push_str(&crate::trf!("\n大小：{}", format_size(md.len())));
                     }
                 }
-                show_info(&ui, "所选项目信息", &msg);
+                show_info(&ui, crate::i18n::tr("所选项目信息"), &msg);
                 return;
             }
             open_about_dialog(&ui);
@@ -7366,8 +7399,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             show_info(
                 &ui,
-                "UnzipLite 使用说明",
-                "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包；本机隐藏/系统文件默认不显示。\n\
+                crate::i18n::tr("UnzipLite 使用说明"),
+                crate::i18n::tr("1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包；本机隐藏/系统文件默认不显示。\n\
                  2. 顶部路径栏的每一段都可以点击，直接跳到那一级；工具栏可「打开位置」「复制路径」。\n\
                  3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置，或点「解压到这里」直接解到压缩包旁边。\n\
                  4. 双击压缩包里的普通文件，会先解到临时目录再用系统默认程序打开；本机普通文件同样双击即可打开。\n\
@@ -7380,7 +7413,7 @@ fn main() -> Result<(), slint::PlatformError> {
                  11. 拖出/复制文件：压缩包里的条目或本机列表里的文件可以直接拖到资源管理器；选中后按 Ctrl+C（或右键「复制文件」）可复制到剪贴板再粘贴。点击表头「文件名」「大小」可切换排序。本机列表里的文件或文件夹可按 Delete（或右键「删除到回收站」）移到回收站。\n\
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
                  13. 最近压缩包：工具栏点「最近压缩包」可查看最近打开的记录，以及今天新进入电脑的压缩包（桌面、下载、文档等），支持打开、所在位置和刷新。\n\
-                 14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消；结果会显示剩余时间、压缩率和错误数。本机多选 2 个及以上压缩包时，可右键「批量测试所选」或直接点工具栏「测试压缩包」一次检查多个。",
+                 14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消；结果会显示剩余时间、压缩率和错误数。本机多选 2 个及以上压缩包时，可右键「批量测试所选」或直接点工具栏「测试压缩包」一次检查多个。"),
             );
             ui.set_info_tall(true);
         });
@@ -7409,9 +7442,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             ui.set_about_unrar_busy(true);
-            ui.set_about_unrar_button("正在下载…".into());
-            ui.set_about_unrar_message("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…".into());
-            ui.set_status_text("正在下载 UnRAR 可选模块…".into());
+            ui.set_about_unrar_button(crate::i18n::tr("正在下载…").into());
+            ui.set_about_unrar_message(crate::i18n::tr("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…").into());
+            ui.set_status_text(crate::i18n::tr("正在下载 UnRAR 可选模块…").into());
             let weak2 = ui.as_weak();
             std::thread::spawn(move || {
                 let res = unrar::download_and_install();
@@ -7419,12 +7452,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     let Some(ui) = weak2.upgrade() else { return };
                     match res {
                         Ok(_) => {
-                            update_about_ui(&ui, "UnRAR 安装完成，现在可以解压加密 RAR 了。");
-                            ui.set_status_text("UnRAR 可选模块已安装".into());
+                            update_about_ui(&ui, crate::i18n::tr("UnRAR 安装完成，现在可以解压加密 RAR 了。"));
+                            ui.set_status_text(crate::i18n::tr("UnRAR 可选模块已安装").into());
                         }
                         Err(e) => {
-                            update_about_ui(&ui, &format!("安装失败：{e}"));
-                            ui.set_status_text("UnRAR 下载失败".into());
+                            update_about_ui(&ui, &crate::trf!("安装失败：{e}"));
+                            ui.set_status_text(crate::i18n::tr("UnRAR 下载失败").into());
                         }
                     }
                 });
@@ -7521,7 +7554,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Some(hwnd) => {
                     win_drop::install(hwnd, install_tx);
                     win_drop::set_window_icon(hwnd);
-                    println!("[UnzipLite] 拖放钩子已安装");
+                    println!("{}", crate::i18n::tr("[UnzipLite] 拖放钩子已安装"));
                     // 自测：通过环境变量模拟一次资源管理器拖放；多个路径用 | 分隔
                     if let Ok(raw) = std::env::var("UNZIPLITE_SELFTEST_DROP") {
                         let items: Vec<String> = raw
@@ -7536,7 +7569,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                 }
-                None => println!("[UnzipLite] 未取得 HWND，拖放钩子未安装"),
+                None => println!("{}", crate::i18n::tr("[UnzipLite] 未取得 HWND，拖放钩子未安装")),
             }
         });
     }
@@ -7580,20 +7613,20 @@ fn main() -> Result<(), slint::PlatformError> {
                         if let Some(ui) = ui_weak.upgrade() {
                             println!(
                                 "{}",
-                                redact::log_line("收到批量拖放压缩包", Some(&archives[0]))
+                                redact::log_line(crate::i18n::tr("收到批量拖放压缩包"), Some(&archives[0]))
                             );
                             choose_and_batch_extract_paths(
                                 &ui,
                                 &state,
                                 archives,
-                                "拖入的文件里没有可解压的压缩包",
+                                crate::i18n::tr("拖入的文件里没有可解压的压缩包"),
                             );
                         }
                         continue;
                     }
                     if let Some(first) = paths.first() {
                         let path = PathBuf::from(first);
-                        println!("{}", redact::log_line("收到拖放文件", Some(&path)));
+                        println!("{}", redact::log_line(crate::i18n::tr("收到拖放文件"), Some(&path)));
                         if let Some(ui) = ui_weak.upgrade() {
                             record_location(&state);
                             *state.password.lock().unwrap() = None;
@@ -7695,21 +7728,19 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut rows = Vec::with_capacity(5000);
             for i in 0..5000 {
                 rows.push(EntryRow {
-                    name: format!(
-                        "测试目录_{:02}/很长的中文文件名_测试文件_{:05}.bin",
+                    name: crate::trf!("测试目录_{:02}/很长的中文文件名_测试文件_{:05}.bin",
                         i % 20,
                         i
                     )
                     .into(),
                     size_text: format_size((i as u64 + 1) * 1024).into(),
                     note: if i % 97 == 0 {
-                        "已加密".into()
+                        crate::i18n::tr("已加密").into()
                     } else {
                         "".into()
                     },
                     encrypted: i % 97 == 0,
-                    path: format!(
-                        "测试目录_{:02}/很长的中文文件名_测试文件_{:05}.bin",
+                    path: crate::trf!("测试目录_{:02}/很长的中文文件名_测试文件_{:05}.bin",
                         i % 20,
                         i
                     )
@@ -7721,19 +7752,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     modified_text: "2026-12-29 12:00".into(),
                     crc_text: format!("{:08X}", (i as u32).wrapping_mul(2654435761)).into(),
                     method_text: "Deflate".into(),
-                    encrypted_text: if i % 97 == 0 { "是".into() } else { "否".into() },
+                    encrypted_text: if i % 97 == 0 { crate::i18n::tr("是").into() } else { crate::i18n::tr("否").into() },
                     note_detail: "".into(),
                 });
             }
             let t0 = Instant::now();
             ui.set_entries(ModelRc::new(VecModel::from(rows)));
-            ui.set_archive_name("性能测试_5000个条目.zip".into());
-            ui.set_archive_meta("5000 个条目（性能预测试数据）".into());
+            ui.set_archive_name(crate::i18n::tr("性能测试_5000个条目.zip").into());
+            ui.set_archive_meta(crate::i18n::tr("5000 个条目（性能预测试数据）").into());
             ui.set_has_archive(true);
-            ui.set_status_text("5000 条目列表性能测试：设置模型完成".into());
+            ui.set_status_text(crate::i18n::tr("5000 条目列表性能测试：设置模型完成").into());
             println!("PERF: set_entries(5000) = {:?}", t0.elapsed());
             slint::Timer::single_shot(Duration::from_millis(2500), move || {
-                println!("PERF: 列表渲染 2.5 秒无崩溃，退出");
+                println!("{}", crate::i18n::tr("PERF: 列表渲染 2.5 秒无崩溃，退出"));
                 std::process::exit(0);
             });
         });
@@ -7743,7 +7774,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(ms) = std::env::var("UNZIPLITE_SELFTEST_EXIT_MS") {
         if let Ok(ms) = ms.parse::<u64>() {
             slint::Timer::single_shot(Duration::from_millis(ms), move || {
-                println!("[UnzipLite] 自测结束，退出");
+                println!("{}", crate::i18n::tr("[UnzipLite] 自测结束，退出"));
                 std::process::exit(0);
             });
         }

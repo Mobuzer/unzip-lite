@@ -46,7 +46,7 @@ impl IDropSource_Impl for DropSource_Impl {
 /// 把给定路径作为文件拖到资源管理器等 OLE 拖放目标。
 pub fn start_drag(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
-        return Err("没有可拖出的文件".to_string());
+        return Err(crate::i18n::tr("没有可拖出的文件").to_string());
     }
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -69,7 +69,7 @@ unsafe fn parse_pidl(path: &std::path::Path) -> Result<*mut ITEMIDLIST, String> 
     };
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None)
-        .map_err(|e| format!("无法识别要拖动的文件：{e}"))?;
+        .map_err(|e| crate::trf!("无法识别要拖动的文件：{e}"))?;
     Ok(pidl)
 }
 
@@ -79,10 +79,10 @@ unsafe fn start_drag_inner(paths: &[PathBuf]) -> Result<(), String> {
     let parent_dir = paths
         .first()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .ok_or_else(|| "没有可拖出的文件".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("没有可拖出的文件").to_string())?;
     for p in paths {
         if p.parent() != Some(parent_dir.as_path()) {
-            return Err("一次只能拖动同一个文件夹里的文件".to_string());
+            return Err(crate::i18n::tr("一次只能拖动同一个文件夹里的文件").to_string());
         }
     }
 
@@ -120,7 +120,7 @@ unsafe fn start_drag_inner(paths: &[PathBuf]) -> Result<(), String> {
         Ok(d) => d,
         Err(e) => {
             cleanup(&mut parsed);
-            return Err(format!("无法创建拖动数据：{e}"));
+            return Err(crate::trf!("无法创建拖动数据：{e}"));
         }
     };
     let source: IDropSource = DropSource.into();
@@ -139,7 +139,7 @@ unsafe fn start_drag_inner(paths: &[PathBuf]) -> Result<(), String> {
     if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL || hr.is_ok() {
         Ok(())
     } else {
-        Err(format!("拖动没有完成（0x{:08X}）", hr.0 as u32))
+        Err(crate::trf!("拖动没有完成（0x{:08X}）", hr.0 as u32))
     }
 }
 

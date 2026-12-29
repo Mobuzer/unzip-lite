@@ -54,7 +54,7 @@ pub fn download_and_install() -> Result<PathBuf, String> {
         std::process::id(),
         stamp
     ));
-    fs::create_dir_all(&work).map_err(|e| format!("无法创建临时目录：{e}"))?;
+    fs::create_dir_all(&work).map_err(|e| crate::trf!("无法创建临时目录：{e}"))?;
     let result = download_and_install_inner(&work);
     let _ = fs::remove_dir_all(&work);
     result
@@ -95,30 +95,30 @@ fn download_and_install_inner(work: &Path) -> Result<PathBuf, String> {
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("无法启动下载程序 curl：{e}"))?;
+        .map_err(|e| crate::trf!("无法启动下载程序 curl：{e}"))?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr);
         let detail = detail.trim();
         return Err(if detail.is_empty() {
-            "下载 UnRAR 失败：网络错误".to_string()
+            crate::i18n::tr("下载 UnRAR 失败：网络错误").to_string()
         } else {
-            format!("下载 UnRAR 失败：{detail}")
+            crate::trf!("下载 UnRAR 失败：{detail}")
         });
     }
 
-    let bytes = fs::read(&sfx_path).map_err(|e| format!("读取下载文件失败：{e}"))?;
+    let bytes = fs::read(&sfx_path).map_err(|e| crate::trf!("读取下载文件失败：{e}"))?;
     if bytes.len() < 200_000 || &bytes[..2] != b"MZ" {
-        return Err("下载到的 UnRAR 安装包不完整，请稍后重试".to_string());
+        return Err(crate::i18n::tr("下载到的 UnRAR 安装包不完整，请稍后重试").to_string());
     }
     let offset = find_subslice(&bytes, RAR5_SIG)
         .or_else(|| find_subslice(&bytes, RAR4_SIG))
-        .ok_or_else(|| "下载到的 UnRAR 安装包里没有找到程序数据".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("下载到的 UnRAR 安装包里没有找到程序数据").to_string())?;
     let payload = work.join("payload.rar");
-    fs::write(&payload, &bytes[offset..]).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    fs::write(&payload, &bytes[offset..]).map_err(|e| crate::trf!("写入临时文件失败：{e}"))?;
 
     // 用内置纯 Rust RAR 读取器解出自解压包里自带的 UnRAR.exe 与 license.txt
     let entries = formats::list(&payload, None)
-        .map_err(|e| format!("解析 UnRAR 安装包失败：{e}"))?;
+        .map_err(|e| crate::trf!("解析 UnRAR 安装包失败：{e}"))?;
     let has_unrar = entries
         .iter()
         .any(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with("unrar.exe"));
@@ -126,34 +126,34 @@ fn download_and_install_inner(work: &Path) -> Result<PathBuf, String> {
         .iter()
         .any(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with("license.txt"));
     if !has_unrar || !has_license {
-        return Err("UnRAR 安装包结构与预期不一致，已取消安装".to_string());
+        return Err(crate::i18n::tr("UnRAR 安装包结构与预期不一致，已取消安装").to_string());
     }
     let extracted = work.join("extracted");
-    fs::create_dir_all(&extracted).map_err(|e| format!("无法创建解压目录：{e}"))?;
+    fs::create_dir_all(&extracted).map_err(|e| crate::trf!("无法创建解压目录：{e}"))?;
     let mut opts = ExtractOptions::new(&extracted);
     opts.overwrite = OverwritePolicy::Overwrite;
     formats::extract(&payload, &opts, None)
-        .map_err(|e| format!("解出 UnRAR 程序失败：{e}"))?;
+        .map_err(|e| crate::trf!("解出 UnRAR 程序失败：{e}"))?;
 
     let exe_src = find_file_recursive(&extracted, "unrar.exe")
-        .ok_or_else(|| "UnRAR 安装包里没有找到 UnRAR.exe".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("UnRAR 安装包里没有找到 UnRAR.exe").to_string())?;
     let license_src = find_file_recursive(&extracted, "license.txt")
-        .ok_or_else(|| "UnRAR 安装包里没有找到 license.txt".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("UnRAR 安装包里没有找到 license.txt").to_string())?;
     let meta = fs::metadata(&exe_src).map_err(|e| e.to_string())?;
     if meta.len() < 100_000 {
-        return Err("解出的 UnRAR.exe 不完整，已取消安装".to_string());
+        return Err(crate::i18n::tr("解出的 UnRAR.exe 不完整，已取消安装").to_string());
     }
 
     let dir = install_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建 UnRAR 目录：{e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| crate::trf!("无法创建 UnRAR 目录：{e}"))?;
     let target = dir.join("UnRAR.exe");
     let tmp_target = dir.join("UnRAR.tmp");
-    fs::copy(&exe_src, &tmp_target).map_err(|e| format!("安装 UnRAR.exe 失败：{e}"))?;
+    fs::copy(&exe_src, &tmp_target).map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
     fs::rename(&tmp_target, &target).or_else(|_| {
         let _ = fs::remove_file(&target);
         fs::rename(&tmp_target, &target)
     })
-    .map_err(|e| format!("安装 UnRAR.exe 失败：{e}"))?;
+    .map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
     let _ = fs::copy(&license_src, dir.join("license.txt"));
     Ok(target)
 }
@@ -238,8 +238,7 @@ fn resolve_rar_split(path: &Path) -> Result<SplitGuard, UnzipError> {
     }
     if n == 1 {
         let _ = fs::remove_file(&temp);
-        return Err(UnzipError::Other(format!(
-            "找不到分卷文件：缺少 {base_name}.002"
+        return Err(UnzipError::Other(crate::trf!("找不到分卷文件：缺少 {base_name}.002"
         )));
     }
     Ok(SplitGuard {
@@ -279,7 +278,7 @@ fn run_unrar(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<std::pro
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.output().map_err(|e| UnzipError::Other(format!("无法启动 UnRAR：{e}")))
+    cmd.output().map_err(|e| UnzipError::Other(crate::trf!("无法启动 UnRAR：{e}")))
 }
 
 fn map_exit(code: Option<i32>, had_password: bool, output: &str) -> UnzipError {
@@ -306,16 +305,16 @@ fn map_exit(code: Option<i32>, had_password: bool, output: &str) -> UnzipError {
                 UnzipError::PasswordRequired
             }
         }
-        Some(3) => UnzipError::Corrupt("RAR 数据校验失败".to_string()),
-        Some(2) => UnzipError::Corrupt("RAR 文件损坏或不是有效的 RAR".to_string()),
+        Some(3) => UnzipError::Corrupt(crate::i18n::tr("RAR 数据校验失败").to_string()),
+        Some(2) => UnzipError::Corrupt(crate::i18n::tr("RAR 文件损坏或不是有效的 RAR").to_string()),
         Some(5) | Some(6) | Some(9) => {
-            UnzipError::Other(format!("无法写入解压文件：{}", first_error_line(output)))
+            UnzipError::Other(crate::trf!("无法写入解压文件：{}", first_error_line(output)))
         }
-        Some(4) => UnzipError::Other("RAR 被占用或已锁定".to_string()),
-        Some(7) => UnzipError::Other("UnRAR 不接受当前参数".to_string()),
-        Some(8) => UnzipError::Other("内存不足，UnRAR 无法继续".to_string()),
-        Some(c) => UnzipError::Other(format!("UnRAR 解压失败（退出码 {c}）：{}", first_error_line(output))),
-        None => UnzipError::Other("UnRAR 异常退出".to_string()),
+        Some(4) => UnzipError::Other(crate::i18n::tr("RAR 被占用或已锁定").to_string()),
+        Some(7) => UnzipError::Other(crate::i18n::tr("UnRAR 不接受当前参数").to_string()),
+        Some(8) => UnzipError::Other(crate::i18n::tr("内存不足，UnRAR 无法继续").to_string()),
+        Some(c) => UnzipError::Other(crate::trf!("UnRAR 解压失败（退出码 {c}）：{}", first_error_line(output))),
+        None => UnzipError::Other(crate::i18n::tr("UnRAR 异常退出").to_string()),
     }
 }
 
@@ -324,7 +323,7 @@ fn first_error_line(output: &str) -> String {
         .lines()
         .map(|l| l.trim())
         .find(|l| !l.is_empty() && !l.starts_with("UNRAR "))
-        .unwrap_or("未知错误")
+        .unwrap_or(crate::i18n::tr("未知错误"))
         .to_string()
 }
 
@@ -400,7 +399,7 @@ fn parse_lt(text: &str) -> Vec<EntryInfo> {
                     .map(|t| t.to_ascii_lowercase().contains("link"))
                     .unwrap_or(false)
                 {
-                    Some("链接条目（解压时跳过）".to_string())
+                    Some(crate::i18n::tr("链接条目（解压时跳过）").to_string())
                 } else {
                     None
                 },
@@ -549,7 +548,7 @@ pub fn extract_archive(
             continue;
         }
         group_idx += 1;
-        p.current_name = format!("解压中（第 {group_idx}/{total_groups} 批）");
+        p.current_name = crate::trf!("解压中（第 {group_idx}/{total_groups} 批）");
         if let Some(cb) = progress.as_deref_mut() {
             if !cb(&p) {
                 return Err(UnzipError::Cancelled);

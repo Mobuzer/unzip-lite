@@ -136,7 +136,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         )
     };
     if ok == 0 || output.pb_data.is_null() {
-        return Err("系统加密失败".to_string());
+        return Err(crate::i18n::tr("系统加密失败").to_string());
     }
     let out =
         unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
@@ -169,7 +169,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         )
     };
     if ok == 0 || output.pb_data.is_null() {
-        return Err("系统解密失败".to_string());
+        return Err(crate::i18n::tr("系统解密失败").to_string());
     }
     let out =
         unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize).to_vec() };
@@ -204,25 +204,25 @@ pub fn load() -> Vec<VaultEntry> {
 
 pub fn save(entries: &[VaultEntry]) -> Result<(), String> {
     let Some(path) = vault_path() else {
-        return Err("找不到保存位置".to_string());
+        return Err(crate::i18n::tr("找不到保存位置").to_string());
     };
     if entries.is_empty() {
         if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| format!("无法删除密码库文件：{e}"))?;
+            std::fs::remove_file(&path).map_err(|e| crate::trf!("无法删除密码库文件：{e}"))?;
         }
         return Ok(());
     }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("无法创建密码库目录：{e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("无法创建密码库目录：{e}"))?;
     }
     let plain = encode(entries);
     let cipher = protect(&plain)?;
     // 先写同目录临时文件再改名，避免写入中途出错时把密码库文件截断成损坏文件。
     let tmp = path.with_extension("dat.tmp");
-    std::fs::write(&tmp, &cipher).map_err(|e| format!("无法写入密码库：{e}"))?;
+    std::fs::write(&tmp, &cipher).map_err(|e| crate::trf!("无法写入密码库：{e}"))?;
     if std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&path, cipher).map_err(|e| format!("无法写入密码库：{e}"))?;
+        std::fs::write(&path, cipher).map_err(|e| crate::trf!("无法写入密码库：{e}"))?;
     }
     Ok(())
 }

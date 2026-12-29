@@ -29,7 +29,7 @@ fn make_shell_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> 
         .collect();
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     if init.is_err() {
-        return Err("无法初始化系统缩略图组件".to_string());
+        return Err(crate::i18n::tr("无法初始化系统缩略图组件").to_string());
     }
     let result = (|| -> Result<(), String> {
         unsafe {
@@ -50,7 +50,7 @@ fn make_shell_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> 
             );
             if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
                 let _ = DeleteObject(HGDIOBJ(hbm.0));
-                return Err("系统没有返回缩略图".to_string());
+                return Err(crate::i18n::tr("系统没有返回缩略图").to_string());
             }
             let w = bm.bmWidth;
             let h = bm.bmHeight;
@@ -80,7 +80,7 @@ fn make_shell_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> 
             ReleaseDC(None, hdc);
             let _ = DeleteObject(HGDIOBJ(hbm.0));
             if lines == 0 {
-                return Err("无法读取缩略图".to_string());
+                return Err(crate::i18n::tr("无法读取缩略图").to_string());
             }
             let mut rgba = vec![0u8; bgra.len()];
             for (src, dst) in bgra
@@ -148,7 +148,7 @@ where
 #[cfg(windows)]
 fn bmp_to_rgba(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if data.len() < 54 || &data[0..2] != b"BM" {
-        return Err("BMP 数据无效".to_string());
+        return Err(crate::i18n::tr("BMP 数据无效").to_string());
     }
     let off = u32::from_le_bytes([data[10], data[11], data[12], data[13]]) as usize;
     let w = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
@@ -156,7 +156,7 @@ fn bmp_to_rgba(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let bpp = u16::from_le_bytes([data[28], data[29]]);
     let comp = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
     if comp != 0 || (bpp != 24 && bpp != 32) || w <= 0 || h_raw == 0 {
-        return Err("BMP 格式不支持".to_string());
+        return Err(crate::i18n::tr("BMP 格式不支持").to_string());
     }
     let wu = w as u32;
     let hu = h_raw.unsigned_abs();
@@ -164,7 +164,7 @@ fn bmp_to_rgba(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let step = bpp as usize / 8;
     let stride = (wu as usize * bpp as usize).div_ceil(32) * 4;
     if off.saturating_add(stride.saturating_mul(hu as usize)) > data.len() {
-        return Err("BMP 数据不完整".to_string());
+        return Err(crate::i18n::tr("BMP 数据不完整").to_string());
     }
     let mut rgba = vec![0u8; wu as usize * hu as usize * 4];
     for y in 0..hu as usize {
@@ -193,7 +193,7 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
 
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if init.is_err() {
-        return Err("无法初始化系统 PDF 组件".to_string());
+        return Err(crate::i18n::tr("无法初始化系统 PDF 组件").to_string());
     }
     let result = (|| -> Result<(), String> {
         let path_str = source.to_string_lossy().into_owned();
@@ -208,12 +208,12 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
         .map_err(|e| e.to_string())?;
         let count = doc.PageCount().map_err(|e| e.to_string())?;
         if count == 0 {
-            return Err("PDF 没有页面".to_string());
+            return Err(crate::i18n::tr("PDF 没有页面").to_string());
         }
         let page = doc.GetPage(0).map_err(|e| e.to_string())?;
         let size = page.Size().map_err(|e| e.to_string())?;
         if !(size.Width > 0.0 && size.Height > 0.0) {
-            return Err("PDF 页面尺寸无效".to_string());
+            return Err(crate::i18n::tr("PDF 页面尺寸无效").to_string());
         }
         let max = max_px.max(64) as f32;
         let scale = (max / size.Width).min(max / size.Height);
@@ -229,7 +229,7 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
         .map_err(|e| e.to_string())?;
         let len = stream.Size().map_err(|e| e.to_string())?;
         if len == 0 || len > 32 * 1024 * 1024 {
-            return Err("PDF 渲染结果异常".to_string());
+            return Err(crate::i18n::tr("PDF 渲染结果异常").to_string());
         }
         let input = stream.GetInputStreamAt(0).map_err(|e| e.to_string())?;
         let reader = DataReader::CreateDataReader(&input).map_err(|e| e.to_string())?;
@@ -248,8 +248,7 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
             let (w, h, rgba) = bmp_to_rgba(&bytes)?;
             write_rgba_png(out, w, h, &rgba)
         } else {
-            Err(format!(
-                "PDF 渲染输出格式不支持（{:?}）",
+            Err(crate::trf!("PDF 渲染输出格式不支持（{:?}）",
                 &bytes[..bytes.len().min(4)]
             ))
         }
@@ -377,7 +376,7 @@ fn docx_plain_text(source: &Path) -> Result<String, String> {
                 .find(|n| n.to_ascii_lowercase().ends_with("document.xml"))
         })
         .cloned()
-        .ok_or_else(|| "不是有效的 Word 文档".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("不是有效的 Word 文档").to_string())?;
     let mut bytes = Vec::new();
     {
         let mut entry = archive.by_name(&target).map_err(|e| e.to_string())?;
@@ -386,7 +385,7 @@ fn docx_plain_text(source: &Path) -> Result<String, String> {
     let xml = String::from_utf8_lossy(&bytes);
     let text = extract_docx_text(&xml);
     if text.trim().is_empty() {
-        return Err("文档里没有可预览的文字".to_string());
+        return Err(crate::i18n::tr("文档里没有可预览的文字").to_string());
     }
     Ok(text)
 }
@@ -408,7 +407,7 @@ fn render_text_page_png(text: &str, out: &Path, w: u32, h: u32) -> Result<(), St
     let wi = w as i32;
     let hi = h as i32;
     if wi < 8 || hi < 8 {
-        return Err("页面尺寸无效".to_string());
+        return Err(crate::i18n::tr("页面尺寸无效").to_string());
     }
     unsafe {
         let screen = GetDC(None);
@@ -435,7 +434,7 @@ fn render_text_page_png(text: &str, out: &Path, w: u32, h: u32) -> Result<(), St
         if bits.is_null() {
             let _ = DeleteObject(HGDIOBJ(hbm.0));
             ReleaseDC(None, screen);
-            return Err("无法创建绘图页面".to_string());
+            return Err(crate::i18n::tr("无法创建绘图页面").to_string());
         }
         let hdc = CreateCompatibleDC(Some(screen));
         let old_bm = SelectObject(hdc, HGDIOBJ(hbm.0));
@@ -532,5 +531,5 @@ pub fn make_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Re
 
 #[cfg(not(windows))]
 pub fn make_document_thumbnail_png(_source: &Path, _out: &Path, _max_px: i32) -> Result<(), String> {
-    Err("文档缩略图目前只支持 Windows".to_string())
+    Err(crate::i18n::tr("文档缩略图目前只支持 Windows").to_string())
 }
