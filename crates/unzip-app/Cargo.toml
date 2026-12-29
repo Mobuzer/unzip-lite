@@ -1,0 +1,31 @@
+[package]
+name = "unzip-lite"
+description = "UnzipLite：简单好用的开源 Windows 解压软件（Rust + Slint）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+default-run = "unzip-lite"
+
+[[bin]]
+name = "unzip-lite"
+path = "src/main.rs"
+
+[dependencies]
+unzip-core = { path = "../unzip-core" }
+slint = { version = "1.19", features = ["unstable-winit-030"] }
+rfd = "0.18"
+log = "0.4"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+raw-window-handle = "0.6"

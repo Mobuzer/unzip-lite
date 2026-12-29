@@ -1,0 +1,111 @@
+//! Windows 系统文件拖放：Slint 1.19 的 winit 后端不处理资源管理器拖进来的文件，
+//! 这里对窗口过程安装 WM_DROPFILES 钩子（DragAcceptFiles + 子类化），收到路径后通过通道送回主线程。
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_DROPFILES, WNDPROC,
+};
+
+static CHANNEL: OnceLock<Sender<Vec<String>>> = OnceLock::new();
+static PREV_PROC: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn hook(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_DROPFILES {
+        let hdrop = wparam as HDROP;
+        let mut paths: Vec<String> = Vec::new();
+        unsafe {
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, buf.as_mut_ptr(), (len + 1) as u32);
+                paths.push(String::from_utf16_lossy(&buf[..len]));
+            }
+            DragFinish(hdrop);
+        }
+        if let Some(tx) = CHANNEL.get() {
+            let _ = tx.send(paths);
+        }
+        return 0;
+    }
+    let prev = PREV_PROC.load(Ordering::SeqCst);
+    if prev != 0 {
+        let proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(prev) };
+        unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// 给窗口安装拖放钩子（hwnd 为整数值）。
+pub fn install(hwnd: isize, tx: Sender<Vec<String>>) {
+    let _ = CHANNEL.set(tx);
+    let hwnd = hwnd as HWND;
+    unsafe {
+        DragAcceptFiles(hwnd, 1);
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook as *const () as usize as isize);
+        PREV_PROC.store(prev, Ordering::SeqCst);
+    }
+}
+
+/// 从 Slint 窗口取 Win32 HWND。
+pub fn hwnd_of(window: &slint::Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+
+    window
+        .with_winit_window(|w| {
+            w.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+                _ => None,
+            })
+        })
+        .flatten()
+}
+
+/// M0 自测辅助：构造一个 HDROP 并向窗口发送 WM_DROPFILES，等价于资源管理器拖进一个文件。
+pub fn simulate_drop(hwnd: isize, path: &str) {
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+    let header = std::mem::size_of::<DropFiles>();
+    let size = header + wide.len() * 2;
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
+        if hglobal.is_null() {
+            return;
+        }
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            return;
+        }
+        let df = ptr as *mut DropFiles;
+        (*df).p_files = header as u32;
+        (*df).f_wide = 1;
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(header), wide.len() * 2);
+        GlobalUnlock(hglobal);
+        SendMessageW(hwnd as HWND, WM_DROPFILES, hglobal as usize, 0);
+    }
+}

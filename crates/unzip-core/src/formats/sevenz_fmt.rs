@@ -1,0 +1,170 @@
+//! 7Z 适配器：使用 sevenz-rust2（Apache-2.0，纯 Rust，支持 AES-256 解密）。
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use sevenz_rust2::{ArchiveReader, Error as SzError, Password};
+
+use super::{
+    corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
+};
+use crate::error::UnzipError;
+
+fn map_err(e: SzError) -> UnzipError {
+    match e {
+        SzError::PasswordRequired => UnzipError::PasswordRequired,
+        SzError::MaybeBadPassword(_) => UnzipError::WrongPassword,
+        SzError::Io(io, _) => UnzipError::Io(io),
+        SzError::FileOpen(io, _) => UnzipError::Io(io),
+        SzError::BadSignature(_) => UnzipError::Corrupt("不是有效的 7Z 文件".to_string()),
+        SzError::UnsupportedCompressionMethod(m) => {
+            UnzipError::Other(format!("不支持的 7Z 压缩算法：{m}"))
+        }
+        other => corrupt(other),
+    }
+}
+
+fn open(path: &Path, password: Option<&str>) -> Result<ArchiveReader<std::fs::File>, UnzipError> {
+    let pw = Password::new(password.unwrap_or(""));
+    ArchiveReader::open(path, pw).map_err(map_err)
+}
+
+pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<EntryInfo>, UnzipError> {
+    let reader = open(path, password)?;
+    let archive = reader.archive();
+    let mut out = Vec::with_capacity(archive.files.len());
+    for (i, f) in archive.files.iter().enumerate() {
+        out.push(EntryInfo {
+            index: i,
+            name: f.name.replace('\\', "/"),
+            size: f.size,
+            compressed_size: Some(f.compressed_size),
+            is_dir: f.is_directory,
+            encrypted: archive.is_file_encrypted(i),
+            note: None,
+        });
+    }
+    Ok(out)
+}
+
+/// 单个条目的元数据（用于按名字定位，因为 for_each_entries 的回调不携带索引，
+/// 且回调只遍历有数据的条目，目录可能不在其中）。
+struct Meta {
+    encrypted: bool,
+    is_dir: bool,
+}
+
+pub fn extract(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: ProgressCallback,
+) -> Result<ExtractSummary, UnzipError> {
+    let mut reader = open(path, opts.password)?;
+
+    // 用元数据算好进度总量，并建立“名字 → 元数据”映射。
+    let mut metas: HashMap<String, Meta> = HashMap::new();
+    let mut selected_names: Option<HashSet<String>> = opts.selected.map(|_| HashSet::new());
+    let (mut files_total, mut bytes_total) = (0usize, 0u64);
+    let mut any_encrypted = false;
+    {
+        let archive = reader.archive();
+        for (i, f) in archive.files.iter().enumerate() {
+            let encrypted = archive.is_file_encrypted(i);
+            any_encrypted |= encrypted;
+            let chosen = opts.selected.map_or(true, |sel| sel.contains(&i));
+            if chosen {
+                if let Some(set) = selected_names.as_mut() {
+                    set.insert(f.name.clone());
+                }
+                if !f.is_directory {
+                    files_total += 1;
+                    bytes_total += f.size;
+                }
+            }
+            metas.insert(
+                f.name.clone(),
+                Meta {
+                    encrypted,
+                    is_dir: f.is_directory,
+                },
+            );
+        }
+    }
+
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut p = Progress {
+        files_done: 0,
+        files_total,
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+    let mut abort_err: Option<UnzipError> = None;
+
+    let result = reader.for_each_entries(|entry, data| {
+        if let Some(set) = &selected_names {
+            if !set.contains(&entry.name) {
+                return Ok(true);
+            }
+        }
+        if !progress(&p) {
+            abort_err = Some(UnzipError::Cancelled);
+            return Err(SzError::Other("cancelled".into()));
+        }
+        p.current_name = entry.name.clone();
+        let meta = metas.get(&entry.name);
+        let encrypted = meta.map(|m| m.encrypted).unwrap_or(false);
+
+        if entry.is_directory || meta.map(|m| m.is_dir).unwrap_or(false) {
+            if let Err(e) = sink.create_dir(&entry.name) {
+                abort_err = Some(e);
+                return Err(SzError::Other("abort".into()));
+            }
+            return Ok(true);
+        }
+        if !entry.has_stream {
+            return Ok(true);
+        }
+        if encrypted && opts.password.is_none() {
+            abort_err = Some(UnzipError::PasswordRequired);
+            return Err(SzError::Other("abort".into()));
+        }
+        match sink.write_file(&entry.name, data, progress, &mut p) {
+            Ok(_) => {
+                p.files_done += 1;
+                progress(&p);
+                Ok(true)
+            }
+            Err(e) => {
+                // 加密条目在密码错误时，sevenz-rust2 常表现为读取/校验失败（IO 错误）
+                let mapped = match (&e, encrypted, opts.password) {
+                    (UnzipError::Io(_), true, Some(_)) => UnzipError::WrongPassword,
+                    (UnzipError::Io(_), true, None) => UnzipError::PasswordRequired,
+                    _ => e,
+                };
+                abort_err = Some(mapped);
+                Err(SzError::Other("abort".into()))
+            }
+        }
+    });
+
+    if let Some(e) = abort_err {
+        return Err(e);
+    }
+    match result {
+        Ok(()) => Ok(sink.summary),
+        Err(e) => {
+            // 密码错误时，7z 解码层也可能在进入回调前就报错
+            if any_encrypted {
+                if let SzError::Io(_, _) = &e {
+                    return Err(if opts.password.is_some() {
+                        UnzipError::WrongPassword
+                    } else {
+                        UnzipError::PasswordRequired
+                    });
+                }
+            }
+            Err(map_err(e))
+        }
+    }
+}

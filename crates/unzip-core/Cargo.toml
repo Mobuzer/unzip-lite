@@ -1,0 +1,39 @@
+[package]
+name = "unzip-core"
+description = "UnzipLite 核心：格式适配、路径安全、编码识别、解压任务"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "unzip_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "m0_probe"
+path = "src/bin/m0_probe.rs"
+
+[dependencies]
+zip = { version = "9.10", default-features = false, features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "time",
+    "xz",
+    "zstd",
+] }
+sevenz-rust2 = "0.30"
+rar-reader = "0.1"
+tar = "0.4"
+flate2 = "1"
+bzip2 = "0.6"
+xz2 = "0.1"
+zstd = "0.14"
+encoding_rs = "0.8"
+thiserror = "2"
+log = "0.4"

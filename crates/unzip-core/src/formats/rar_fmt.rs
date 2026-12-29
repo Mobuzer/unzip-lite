@@ -1,0 +1,171 @@
+//! RAR 适配器：使用 rar-reader（BSD-2-Clause，纯 Rust，移植自 libarchive 的 RAR4/RAR5 读取器）。
+//!
+//! 能力边界（libarchive 本身如此）：
+//! - 支持 RAR 1.5~4.x、RAR 5 的普通解压（含多卷、固实、过滤器、校验和）；
+//! - 加密的 RAR（数据加密或文件名加密）只能识别并提示，不能解密——交给可选的 UnRAR 外置模块。
+
+use std::io::Write;
+use std::path::Path;
+
+use rar_reader::{Archive, Error as RarError, Limits};
+
+use super::{
+    corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
+};
+use crate::error::UnzipError;
+
+fn map_err(e: RarError) -> UnzipError {
+    match e {
+        RarError::Io(io) | RarError::Output(io) => UnzipError::Io(io),
+        RarError::NotRar => UnzipError::Corrupt("不是有效的 RAR 文件".to_string()),
+        RarError::Corrupt(d) => UnzipError::Corrupt(format!("RAR 数据损坏：{d}")),
+        RarError::Truncated => UnzipError::Corrupt("RAR 文件不完整".to_string()),
+        RarError::ChecksumMismatch => UnzipError::Corrupt("RAR 文件校验和不匹配".to_string()),
+        RarError::Unsupported(u) => match u {
+            rar_reader::Unsupported::EncryptedData | rar_reader::Unsupported::EncryptedHeaders => {
+                UnzipError::RarEncrypted
+            }
+            other => UnzipError::Other(format!("该 RAR 使用了暂不支持的特性：{other:?}")),
+        },
+        RarError::Limit(_) => UnzipError::Other("RAR 超出安全限制（可能已损坏或异常）".to_string()),
+        RarError::MissingVolume(n) => UnzipError::Other(format!("缺少 RAR 分卷：第 {n} 卷")),
+        RarError::WrongVolume { expected, found } => UnzipError::Other(format!(
+            "RAR 分卷顺序不对：需要第 {expected} 卷，实际是第 {found} 卷"
+        )),
+        RarError::NotFirstVolume => {
+            UnzipError::Other("请选择第一卷（.part1.rar）再解压".to_string())
+        }
+        RarError::NoSuchEntry(i) => UnzipError::Other(format!("RAR 条目不存在：{i}")),
+        RarError::NotAFile => UnzipError::Other("该目录或链接条目没有数据".to_string()),
+        other => corrupt(format!("{other}")),
+    }
+}
+
+pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
+    let archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
+    let mut out = Vec::with_capacity(archive.entries().len());
+    for (i, e) in archive.entries().iter().enumerate() {
+        let mut note = None;
+        if e.is_link() {
+            note = Some("链接条目（首版不创建链接）".to_string());
+        }
+        if e.solid {
+            note = Some("固实压缩".to_string());
+        }
+        out.push(EntryInfo {
+            index: i,
+            name: e.name.replace('\\', "/"),
+            size: e.size,
+            compressed_size: Some(e.packed_size),
+            is_dir: e.is_dir(),
+            encrypted: e.encrypted,
+            note,
+        });
+    }
+    Ok(out)
+}
+
+/// 把写入包装成可中断、可报进度的 Writer，供 rar-reader 一次性写出条目内容。
+struct ProgressWriter<'a> {
+    file: &'a mut std::fs::File,
+    p: &'a mut Progress,
+    progress: &'a mut dyn FnMut(&Progress) -> bool,
+    cancelled: bool,
+}
+
+impl Write for ProgressWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.p.bytes_done += buf.len() as u64;
+        if !(self.progress)(self.p) {
+            self.cancelled = true;
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "cancelled"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn extract(
+    path: &Path,
+    opts: &ExtractOptions,
+    progress: ProgressCallback,
+) -> Result<ExtractSummary, UnzipError> {
+    let mut archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
+
+    let files_total = archive
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| e.is_file() && opts.selected.map_or(true, |sel| sel.contains(i)))
+        .count();
+    let bytes_total: u64 = archive
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| e.is_file() && opts.selected.map_or(true, |sel| sel.contains(i)))
+        .map(|(_, e)| e.size)
+        .sum();
+
+    let mut sink = ExtractSink::new(opts.dest, opts.overwrite);
+    let mut p = Progress {
+        files_done: 0,
+        files_total,
+        current_name: String::new(),
+        bytes_done: 0,
+        bytes_total,
+    };
+
+    for i in 0..archive.entries().len() {
+        if let Some(sel) = opts.selected {
+            if !sel.contains(&i) {
+                continue;
+            }
+        }
+        let entry = &archive.entries()[i];
+        if !progress(&p) {
+            return Err(UnzipError::Cancelled);
+        }
+        p.current_name = entry.name.clone();
+
+        if entry.is_dir() {
+            sink.create_dir(&entry.name)?;
+            continue;
+        }
+        if entry.is_link() {
+            sink.skip();
+            continue;
+        }
+        if entry.encrypted {
+            return Err(UnzipError::RarEncrypted);
+        }
+        let Some(mut out) = sink.open_target(&entry.name)? else {
+            continue;
+        };
+        let mut writer = ProgressWriter {
+            file: &mut out,
+            p: &mut p,
+            progress,
+            cancelled: false,
+        };
+        let res = archive.extract(i, &mut writer);
+        let cancelled = writer.cancelled;
+        drop(writer);
+        if cancelled {
+            return Err(UnzipError::Cancelled);
+        }
+        match res {
+            Ok(bytes) => {
+                sink.finish_file(bytes);
+                p.files_done += 1;
+                progress(&p);
+            }
+            Err(e) => return Err(map_err(e)),
+        }
+    }
+
+    Ok(sink.summary)
+}

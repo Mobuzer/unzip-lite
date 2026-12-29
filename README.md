@@ -1,0 +1,85 @@
+# UnzipLite
+
+简单、干净、离线可用的开源 Windows 解压工具。使用 **Rust + Slint** 原生实现，不依赖浏览器内核（无 Electron / WebView / Tauri），核心解压不调用 7-Zip、WinRAR、PowerShell 等外部程序。
+
+> 当前状态：**M0、M1 已完成**（可行性验证 + 基础可用版）。首版只解压、不创建压缩包。
+> 许可证：**GPL-3.0-only**（与 Slint 的开源许可选项一致）。
+
+## 特性（M0 / M1 已验证）
+
+- 原生 Windows 11 x64 单程序，中文界面，离线无遥测，面向新手尽量少操作。
+- 打开压缩包或直接拖入窗口；列出条目（名称 / 备注 / 大小，加密条目有标记）。
+- 加密压缩包（ZIP AES / 7Z 数据或头加密）自动弹密码框，密码错误有中文提示并可重试；密码只在内存中，不写日志、不落盘。
+- 点「全部解压」选位置即可；默认勾选「解压到单独的文件夹」，文件不会散落一地。
+- 完成后弹出中文提示，写明解压了几个文件、保存在哪里。
+- 支持格式：
+
+| 格式 | 说明 |
+|---|---|
+| ZIP | 普通、ZipCrypto 加密、AES-256 加密；Deflate/Deflate64/BZip2/LZMA/PPMd/XZ/Zstd；中文文件名自动识别 UTF-8 / GBK |
+| 7Z | 普通、AES-256 数据加密、头加密（-mhe=on） |
+| TAR / TAR.GZ / TGZ / TAR.BZ2 / TAR.XZ / TAR.ZST | 归档与单层压缩 |
+| GZ / BZ2 / XZ / ZST | 单文件流解压（输出名去掉压缩后缀） |
+| RAR / RAR5 | **仅普通（非加密）压缩包**，基于 BSD-2-Clause 的 libarchive 移植 `rar-reader`；不支持 RAR 1.5/2.x 压缩、RAR4 固实后续文件；链接条目会跳过 |
+
+- **加密 RAR 说明**：主程序不包含 UnRAR 源码或绑定。加密 RAR 目前只识别并提示；计划以「外置可选 UnRAR 模块（用户自备、运行时加载、仅解压、源码不入主仓库）」提供，详见 [docs/m0-report.md](docs/m0-report.md)。
+- 安全：路径穿越 / 绝对路径 / Windows 保留名一律拦截；同名文件默认改名，不静默覆盖；密码仅用于内存参数，不写入日志、不落盘；损坏归档不崩溃。
+
+## 构建
+
+前置：Rust（MSVC 工具链，已验证 1.101.0 + VS Build Tools 14.44）。
+
+```powershell
+cargo build --release -p unzip-lite
+# 产物：target\release\unzip-lite.exe
+```
+
+开发调试：
+
+```powershell
+cargo build -p unzip-lite
+cargo test -p unzip-core
+```
+
+## 验证与自测
+
+生成测试样本（需要本机 7-Zip 26.06；RAR 样本手工从 `rar-reader` 测试集复制，zst 样本由 Rust 生成）：
+
+```powershell
+python scripts\make_fixtures.py
+cargo run -p unzip-core --bin make_zst_fixtures
+cargo run -p unzip-core --bin m0_probe -- m0_fixtures m0_out
+```
+
+- 探针 59 项全部通过，明细见 [docs/m0_results.md](docs/m0_results.md)。
+- 核心库测试：单元测试 8 项 + 集成测试 2 项（取消响应 <1s、不静默覆盖）。
+- 桌面程序自测环境变量（仅开发验证用）：`UNZIPLITE_PERF_TEST=1`（5000 条目列表）、`UNZIPLITE_SELFTEST_DROP=<压缩包路径>`（模拟资源管理器拖入）、`UNZIPLITE_SELFTEST_EXIT_MS=<毫秒>`（定时退出）。
+
+## 文档
+
+- [docs/m0-report.md](docs/m0-report.md) — M0 验证报告与结论（含 RAR/libarchive 结论）
+- [docs/m1-report.md](docs/m1-report.md) — M1 进展与验收记录
+- [docs/architecture.md](docs/architecture.md) — 架构说明（≤3 页）
+- [docs/third-party-licenses.md](docs/third-party-licenses.md) — 第三方组件与许可证清单
+- [docs/risks.md](docs/risks.md) — 风险清单
+- [docs/m0_results.md](docs/m0_results.md) — 探针逐项结果
+
+## 目录结构
+
+```
+crates/unzip-core    核心库（格式适配、路径安全、编码、脱敏、错误）+ 探针程序
+crates/unzip-app     Slint 桌面程序（ui/app.slint、拖放、密码弹窗、线程与进度）
+scripts              测试样本生成脚本
+docs                 文档
+LICENSE              GPL-3.0 全文
+```
+
+## 后续（M2）
+
+- 外置可选 UnRAR 模块（用户自备、运行时加载、仅解压；源码不入主仓库）
+- 同名冲突询问对话框、部分条目选择解压、中文编码手动切换
+- 无 Rust 环境的干净机器独立运行验证、应用图标与版本信息
+
+## 许可
+
+GPL-3.0-only，详见 [LICENSE](LICENSE) 与 [docs/third-party-licenses.md](docs/third-party-licenses.md)。
