@@ -75,8 +75,8 @@ def _folder_path():
     """文件夹外轮廓：左侧圆角、顶部标签缺口、右侧圆弧转角（256 坐标系）。"""
     pts = []
     pts += _arc(56, 203, 18, 90, 180, 14)
-    pts += [(38, 98)]
-    pts += _arc(51, 98, 13, 180, 270, 14)
+    pts += [(38, 101)]
+    pts += _arc(54, 101, 16, 180, 270, 14)
     pts += [(103, 85)]
     pts += _bezier((103, 85), (111, 85), (115, 90), (120, 96), 10)
     pts += _bezier((120, 96), (124, 101), (129, 104), (137, 104), 10)
@@ -154,6 +154,11 @@ def render_icon(size: int) -> Image.Image:
         back_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         back_draw = ImageDraw.Draw(back_layer)
         _stroke(back_draw, scale, back, width, closed=True)
+        # 后页也加上正文线，露出的左侧不再是一张空白纸。
+        back_line_width = max(width * 0.74, 1.0)
+        for x0, x1, y in ((11, 36, 21), (12, 34, 32), (11, 30, 43)):
+            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 12, 135.5, 45.5)]
+            _stroke(back_draw, scale, segment, back_line_width)
         back_draw.polygon(front_polygon, fill=(0, 0, 0, 0))
         back_draw.polygon(folder_polygon, fill=(0, 0, 0, 0))
         paper.alpha_composite(back_layer)
@@ -175,13 +180,13 @@ def render_icon(size: int) -> Image.Image:
 
     # 中间的拉链缝与拉链头
     _stroke(draw, scale, [fit((122, 115)), fit((122, 168))], width)
-    a, b = fit((112, 168)), fit((132, 188))
+    a, b = fit((111, 168)), fit((133, 186))
     _rrect(draw, scale, a[0], a[1], b[0], b[1], 6.5 * zoom, width)
-    a, b = fit((116, 188)), fit((128, 213))
-    _rrect(draw, scale, a[0], a[1], b[0], b[1], 6 * zoom, width)
+    a, b = fit((116.5, 186)), fit((127.5, 212))
+    _rrect(draw, scale, a[0], a[1], b[0], b[1], 5.5 * zoom, width)
 
     if size >= 32:
-        _stroke(draw, scale, [fit((122, 198)), fit((122, 207))], max(width * 0.8, 1.05))
+        _stroke(draw, scale, [fit((122, 196)), fit((122, 205.5))], max(width * 0.8, 1.05))
 
     return canvas.resize((size, size), Image.LANCZOS)
 
