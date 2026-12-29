@@ -1,12 +1,13 @@
 """生成 UnzipLite 的图标资源。
 
-设计含义：
-- 带拉链的压缩包：UnzipLite 处理的压缩归档；
-- 从拉链开口露出的文件：压缩包里被解出来的内容。
-不使用箭头等通用下载符号，也不加入文件夹，让画面只表达「压缩包 + 文件」。
+设计含义（延续原图标的文件夹 + 拉链 + 文件构图）：
+- 文件夹与拉链：UnzipLite 的压缩包浏览和解压功能；
+- 从右上角探出的文件：压缩包里被解出来的内容；
+- 不使用箭头或下载符号，保留最初版最容易辨认的外形。
 
-图标使用透明底、近方形构图、细描边。16–32 像素的窗口/任务栏小图标放大文件、
-省略拉链细节，避免小尺寸下糊成一团；48 像素起显示完整拉链与滑块。
+这次整理把轮廓改成更干净的矢量几何：统一细线宽、统一圆角；
+小尺寸（16–32 像素）自动放大主体，并省略背面文件、文字行和拉链孔，
+避免任务栏和标题栏里糊成一团。
 运行：python scripts/make_icon.py
 依赖：Pillow
 """
@@ -36,6 +37,20 @@ def _arc(cx: float, cy: float, radius: float, a0: float, a1: float, steps: int =
     ]
 
 
+def _bezier(p0, p1, p2, p3, steps: int = 14):
+    points = []
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1 - t
+        points.append(
+            (
+                u**3 * p0[0] + 3 * u**2 * t * p1[0] + 3 * u * t**2 * p2[0] + t**3 * p3[0],
+                u**3 * p0[1] + 3 * u**2 * t * p1[1] + 3 * u * t**2 * p2[1] + t**3 * p3[1],
+            )
+        )
+    return points
+
+
 def _stroke(draw, scale, points, width, closed=False):
     pts = [(x * scale, y * scale) for x, y in points]
     w = max(1, round(width * scale))
@@ -56,26 +71,34 @@ def _rrect(draw, scale, x0, y0, x1, y1, radius, width):
     )
 
 
-def _package_outline(x0, x1, y0, y1, radius, gap0, gap1):
-    """压缩包外轮廓，顶部留出拉链开口 gap0..gap1。"""
-    left = _arc(x0 + radius, y0 + radius, radius, 180, 270) + [(gap0, y0)]
-    right = (
-        [(gap1, y0), (x1 - radius, y0)]
-        + _arc(x1 - radius, y0 + radius, radius, 270, 360)
-        + [(x1, y1 - radius)]
-        + _arc(x1 - radius, y1 - radius, radius, 0, 90)
-        + [(x0 + radius, y1)]
-        + _arc(x0 + radius, y1 - radius, radius, 90, 180)
-        + [(x0, y0 + radius)]
-    )
-    return left, right
-
-
-def _document_outline(x0, y0, x1, y1, fold, corner=8):
-    """右上角折角的文件轮廓。"""
-    pts = [(x0 + corner, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1), (x0, y0 + corner)]
-    pts += _arc(x0 + corner, y0 + corner, corner, 180, 270, 8)
+def _folder_path():
+    """文件夹外轮廓：左侧圆角、顶部标签缺口、右侧圆弧转角（256 坐标系）。"""
+    pts = []
+    pts += _arc(56, 203, 18, 90, 180, 14)
+    pts += [(38, 99)]
+    pts += _arc(51, 98, 13, 180, 270, 14)
+    pts += [(105, 85), (120, 97)]
+    pts += _bezier((120, 97), (124, 102), (129, 104), (136, 104))
+    pts += [(186, 104)]
+    pts += _arc(186, 123, 19, 270, 360, 16)
+    pts += [(205, 203)]
+    pts += _arc(187, 203, 18, 0, 90, 14)
     return pts
+
+
+def _sheet_paths(width=58, height=100, radius=7, fold=13.5):
+    """文件轮廓：左上圆角，右上折角外侧带小圆角；另返回折角内部折线。"""
+    outline = [(0, radius)] + _arc(radius, radius, radius, 180, 270, 10) + [(width - fold, 0)]
+    outline += _bezier((width - fold, 0), (width, fold), (width, fold), (width, fold + 3), 12)
+    outline += [(width, height), (0, height), (0, radius)]
+    flap = [(width - fold, 0), (width - fold, fold), (width - 3.0, fold)]
+    return outline, flap
+
+
+def _transform(points, degrees, tx, ty):
+    rad = math.radians(degrees)
+    c, s = math.cos(rad), math.sin(rad)
+    return [(tx + x * c - y * s, ty + x * s + y * c) for x, y in points]
 
 
 def render_icon(size: int) -> Image.Image:
@@ -84,57 +107,66 @@ def render_icon(size: int) -> Image.Image:
     draw = ImageDraw.Draw(canvas)
     scale = canvas.width / 256.0
 
-    # 大尺寸用细线（256 时约 4.9 像素）；小尺寸保证至少约 1 像素，避免发虚。
+    # 线宽：256 时约 4.2 像素（保持细线）；小尺寸保证至少约 1 像素清晰可见。
     if size <= 16:
-        stroke_px = 1.0
+        stroke_px = 1.05
     elif size <= 20:
-        stroke_px = 1.1
+        stroke_px = 1.15
     elif size <= 24:
-        stroke_px = 1.25
-    elif size <= 32:
-        stroke_px = 1.55
+        stroke_px = 1.3
     elif size <= 64:
         stroke_px = 1.5
     else:
-        stroke_px = size * 0.019
+        stroke_px = size * 0.0165
     width = stroke_px / (size / 256.0)
 
-    if size <= 32:
-        # 小图标：放大文件、简化包体，不画拉链和滑块，避免糊成一团。
-        x0, x1, y0, y1, radius = 38, 218, 100, 232, 30
-        gap0, gap1 = 82, 174
-        sx0, sx1, sy0, sy1, fold = 90, 166, 16, 120, 22
-        show_file_lines = size >= 32
-        show_zipper = False
-    else:
-        # 大图标：完整拉链压缩包 + 从中露出的文件。
-        x0, x1, y0, y1, radius = 42, 214, 90, 232, 28
-        gap0, gap1 = 92, 164
-        sx0, sx1, sy0, sy1, fold = 98, 158, 22, 112, 16
-        show_file_lines = True
-        show_zipper = True
+    # 小尺寸整体放大 7%，让文件夹和文件在窗口标题栏/任务栏里更醒目。
+    zoom = 1.0 if size >= 48 else 1.07
 
-    left, right = _package_outline(x0, x1, y0, y1, radius, gap0, gap1)
-    _stroke(draw, scale, left, width)
-    _stroke(draw, scale, right, width)
+    def fit(point):
+        return (128 + (point[0] - 128) * zoom, 128 + (point[1] - 128) * zoom)
 
-    _stroke(draw, scale, _document_outline(sx0, sy0, sx1, sy1, fold), width, closed=True)
-    _stroke(draw, scale, [(sx1 - fold, sy0), (sx1 - fold, sy0 + fold), (sx1, sy0 + fold)], width)
-    if show_file_lines:
+    folder = [fit(p) for p in _folder_path()]
+    outline, flap = _sheet_paths()
+
+    front = [fit(p) for p in _transform(outline, 18, 162, 36)]
+    front_flap = [fit(p) for p in _transform(flap, 18, 162, 36)]
+    back_edge = [(36, 0)] + _arc(7, 7, 7, 270, 180, 10) + [(0, 52)]
+    back_edge = [fit(p) for p in _transform(back_edge, 15, 160, 34.5)]
+
+    # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
+    paper = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    paper_draw = ImageDraw.Draw(paper)
+
+    if size >= 32:
+        # 露出后面一张纸的顶边和左边，暗示压缩包里不止一页内容。
+        _stroke(paper_draw, scale, back_edge, width)
+
+    _stroke(paper_draw, scale, front, width, closed=True)
+    _stroke(paper_draw, scale, front_flap, width)
+
+    if size >= 32:
         line_width = max(width * 0.85, 1.0)
-        _stroke(draw, scale, [(sx0 + 14, 66), (sx1 - 16, 66)], line_width)
-        _stroke(draw, scale, [(sx0 + 14, 82), (sx1 - 24, 82)], line_width)
+        for x0, x1, y in ((12, 53, 37), (12, 51, 55), (12, 42, 73)):
+            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 162, 36)]
+            _stroke(paper_draw, scale, segment, line_width)
 
-    if show_zipper:
-        zx = 128
-        _rrect(draw, scale, zx - 16, 110, zx + 16, 128, 5, width)
-        _rrect(draw, scale, zx - 6, 128, zx + 6, 150, 4, width)
-        tooth_width = max(width * 0.85, 1.15 / (size / 256.0))
-        for i, y in enumerate((164, 178, 192, 206)):
-            if i % 2 == 0:
-                _stroke(draw, scale, [(zx - 12, y), (zx, y)], tooth_width)
-            else:
-                _stroke(draw, scale, [(zx, y), (zx + 12, y)], tooth_width)
+    folder_polygon = [(x * scale, y * scale) for x, y in folder]
+    paper_draw.polygon(folder_polygon, fill=(0, 0, 0, 0))
+    canvas.alpha_composite(paper)
+    draw = ImageDraw.Draw(canvas)
+
+    _stroke(draw, scale, folder, width, closed=True)
+
+    # 中间的拉链缝与拉链头
+    _stroke(draw, scale, [fit((122, 115)), fit((122, 171))], width)
+    a, b = fit((112, 171)), fit((132, 192))
+    _rrect(draw, scale, a[0], a[1], b[0], b[1], 6.5 * zoom, width)
+    a, b = fit((116, 192)), fit((128, 219))
+    _rrect(draw, scale, a[0], a[1], b[0], b[1], 6 * zoom, width)
+
+    if size >= 32:
+        _stroke(draw, scale, [fit((122, 205)), fit((122, 214))], max(width * 0.8, 1.05))
 
     return canvas.resize((size, size), Image.LANCZOS)
 
