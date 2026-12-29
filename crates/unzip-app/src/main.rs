@@ -91,6 +91,7 @@ fn make_row(e: &formats::EntryInfo, display: String, path: String) -> EntryRow {
         encrypted: e.encrypted,
         path: path.into(),
         is_dir: e.is_dir,
+        clickable: e.is_dir,
     }
 }
 
@@ -190,6 +191,7 @@ fn rows_for_dir(entries: &[formats::EntryInfo], dir: &str) -> Vec<EntryRow> {
             encrypted: false,
             path: path.into(),
             is_dir: true,
+            clickable: true,
         });
     }
     files.sort_by(|a, b| normalize_entry_name(&a.name).cmp(&normalize_entry_name(&b.name)));
@@ -229,6 +231,130 @@ fn breadcrumb_for(dir: &str) -> String {
     s
 }
 
+/// 判断一个本地文件是否是支持的压缩包（用于本机浏览时点击直接打开）。
+fn is_archive_file(p: &Path) -> bool {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "tbz2"
+            | "tbz"
+            | "xz"
+            | "txz"
+            | "zst"
+            | "tzst"
+    )
+}
+
+/// 列出本机存在的盘符，例如 [(‘C’, “C盘”), (‘D’, “D盘”)]。
+fn available_drives() -> Vec<(char, String)> {
+    ('A'..='Z')
+        .filter_map(|c| {
+            let root = format!("{c}:\\");
+            if Path::new(&root).exists() {
+                Some((c, format!("{c}盘")))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn local_breadcrumb(dir: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return "此电脑".into();
+    };
+    let s = dir.to_string_lossy();
+    let mut parts = s.split(['\\', '/']).filter(|x| !x.is_empty());
+    let root = parts.next().unwrap_or("");
+    let letter = root.trim_end_matches(':').to_ascii_uppercase();
+    let mut out = if letter.len() == 1 {
+        format!("{letter}盘")
+    } else {
+        root.to_string()
+    };
+    for p in parts {
+        out.push_str(" / ");
+        out.push_str(p);
+    }
+    out
+}
+
+/// 本机浏览：`dir` 为 None 时显示磁盘列表（此电脑），否则显示该文件夹内容。
+fn local_rows(dir: Option<&Path>) -> Vec<EntryRow> {
+    let Some(dir) = dir else {
+        return available_drives()
+            .into_iter()
+            .map(|(c, label)| EntryRow {
+                name: label.into(),
+                size_text: "磁盘".into(),
+                note: "".into(),
+                encrypted: false,
+                path: format!("{c}:\\").into(),
+                is_dir: true,
+                clickable: true,
+            })
+            .collect();
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            dirs.push((name, path));
+        } else {
+            files.push((name, path));
+        }
+    }
+    dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let mut out: Vec<EntryRow> = Vec::new();
+    for (name, path) in dirs {
+        out.push(EntryRow {
+            name: format!("{name}/").into(),
+            size_text: "文件夹".into(),
+            note: "".into(),
+            encrypted: false,
+            path: path.to_string_lossy().into_owned().into(),
+            is_dir: true,
+            clickable: true,
+        });
+    }
+    for (name, path) in files {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let arc = is_archive_file(&path);
+        out.push(EntryRow {
+            name: name.into(),
+            size_text: format_size(size).into(),
+            note: if arc {
+                "压缩包 · 点击打开".into()
+            } else {
+                "".into()
+            },
+            encrypted: false,
+            path: path.to_string_lossy().into_owned().into(),
+            is_dir: false,
+            clickable: arc,
+        });
+    }
+    out
+}
+
 /// 正在等待用户输入密码之后要做的事。
 #[derive(Clone)]
 enum Pending {
@@ -251,6 +377,10 @@ struct AppState {
     current_dir: Arc<Mutex<String>>,
     /// 当前搜索关键词（为空表示普通目录浏览）。
     search: Arc<Mutex<String>>,
+    /// true = 本机磁盘浏览模式（未打开压缩包时默认）；false = 压缩包浏览模式。
+    local_mode: Arc<Mutex<bool>>,
+    /// 本机浏览的当前目录；None 表示“此电脑”（显示磁盘列表）。
+    local_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AppState {
@@ -264,7 +394,54 @@ impl AppState {
             entries_all: Arc::new(Mutex::new(Vec::new())),
             current_dir: Arc::new(Mutex::new(String::new())),
             search: Arc::new(Mutex::new(String::new())),
+            local_mode: Arc::new(Mutex::new(true)),
+            local_dir: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+/// 本机磁盘浏览模式下的界面刷新：左侧盘符列表 + 右侧当前目录内容。
+fn refresh_local_view(ui: &AppWindow, state: &AppState) {
+    let dir = state.local_dir.lock().unwrap().clone();
+    let query = state.search.lock().unwrap().trim().to_string();
+    let drives = available_drives();
+    let tree: Vec<TreeRow> = drives
+        .iter()
+        .map(|(c, label)| {
+            let active = dir
+                .as_ref()
+                .map(|d| {
+                    d.to_string_lossy()
+                        .to_ascii_uppercase()
+                        .starts_with(&format!("{c}:"))
+                })
+                .unwrap_or(false);
+            TreeRow {
+                path: format!("{c}:\\").into(),
+                label: label.clone().into(),
+                active,
+            }
+        })
+        .collect();
+    let crumb = local_breadcrumb(dir.as_deref());
+    ui.set_tree(ModelRc::new(VecModel::from(tree)));
+    ui.set_breadcrumb(crumb.clone().into());
+    ui.set_can_go_up(dir.is_some());
+    ui.set_has_archive(false);
+
+    let mut rows = local_rows(dir.as_deref());
+    if !query.is_empty() {
+        let q = query.to_lowercase();
+        rows.retain(|r| r.name.trim_end_matches('/').to_lowercase().contains(&q));
+        let count = rows.len();
+        ui.set_empty_text("没有找到匹配的文件".into());
+        ui.set_entries(ModelRc::new(VecModel::from(rows)));
+        ui.set_status_text(format!("搜索「{query}」：找到 {count} 项").into());
+    } else {
+        let count = rows.len();
+        ui.set_empty_text("这个文件夹是空的".into());
+        ui.set_entries(ModelRc::new(VecModel::from(rows)));
+        ui.set_status_text(format!("{crumb}：{count} 项").into());
     }
 }
 
@@ -342,6 +519,7 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str) {
 
 /// 打开一个压缩包：后台线程读列表，完成后回主线程刷新界面；需要密码时弹窗并重试。
 fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
+    *state.local_mode.lock().unwrap() = false;
     let file_name = redact::file_label(&path);
     ui.set_archive_name(file_name.clone().into());
     ui.set_archive_meta("正在读取…".into());
@@ -658,8 +836,6 @@ fn parse_args() -> StartMode {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
-    ui.set_breadcrumb("未打开压缩包".into());
     let state = AppState::new();
     let start_mode = parse_args();
 
@@ -733,24 +909,50 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // 进入文件夹（左侧目录树或右侧文件夹行）
+    // 进入文件夹 / 打开本机压缩包（左侧目录树或右侧行）
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_enter_folder(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            *state.current_dir.lock().unwrap() = path.to_string();
+            let raw = path.to_string();
+            if *state.local_mode.lock().unwrap() {
+                let p = PathBuf::from(&raw);
+                if p.is_dir() {
+                    *state.local_dir.lock().unwrap() = Some(p);
+                    *state.search.lock().unwrap() = String::new();
+                    ui.set_search_text("".into());
+                    refresh_local_view(&ui, &state);
+                } else if is_archive_file(&p) {
+                    *state.password.lock().unwrap() = None;
+                    *state.auto_dest.lock().unwrap() = None;
+                    *state.archive.lock().unwrap() = Some(p.clone());
+                    open_archive(&ui, &state, p);
+                }
+                return;
+            }
+            *state.current_dir.lock().unwrap() = raw;
             *state.search.lock().unwrap() = String::new();
             ui.set_search_text("".into());
             refresh_view(&ui, &state);
         });
     }
-    // 返回上一级文件夹
+    // 返回上一级
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_go_up(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if *state.local_mode.lock().unwrap() {
+                let cur = state.local_dir.lock().unwrap().clone();
+                if let Some(d) = cur {
+                    *state.local_dir.lock().unwrap() = d.parent().map(|p| p.to_path_buf());
+                    *state.search.lock().unwrap() = String::new();
+                    ui.set_search_text("".into());
+                    refresh_local_view(&ui, &state);
+                }
+                return;
+            }
             let cur = state.current_dir.lock().unwrap().clone();
             let parent = match cur.rfind('/') {
                 Some(p) => cur[..p].to_string(),
@@ -769,9 +971,16 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_search_changed(move |text| {
             let Some(ui) = ui_weak.upgrade() else { return };
             *state.search.lock().unwrap() = text.to_string();
-            refresh_view(&ui, &state);
+            if *state.local_mode.lock().unwrap() {
+                refresh_local_view(&ui, &state);
+            } else {
+                refresh_view(&ui, &state);
+            }
         });
     }
+
+    // 启动默认进入本机磁盘浏览（此电脑：C盘、D盘…）
+    refresh_local_view(&ui, &state);
 
     ui.show()?;
 
@@ -914,6 +1123,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     )
                     .into(),
                     is_dir: false,
+                    clickable: false,
                 });
             }
             let t0 = Instant::now();
