@@ -676,6 +676,25 @@ fn save_password(state: &AppState, archive: &Path, pw: &str) {
     }
 }
 
+/// 从“用过/已保存”两个列表里取出自动尝试的密码候选（去重，用过的最新优先，其次已保存）。
+fn merge_vault_candidates(used: &[vault::VaultEntry], saved: &[vault::VaultEntry]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for e in used.iter().chain(saved.iter()) {
+        if !e.password.is_empty() && seen.insert(e.password.clone()) {
+            out.push(e.password.clone());
+        }
+    }
+    out
+}
+
+/// 当前密码库里可以自动尝试的密码快照。
+fn vault_candidates(state: &AppState) -> Vec<String> {
+    let used = state.used_passwords.lock().unwrap().clone();
+    let saved = state.saved_passwords.lock().unwrap().clone();
+    merge_vault_candidates(&used, &saved)
+}
+
 /// 把当前内存/磁盘里的密码数据刷新到密码库弹窗的列表模型。
 fn refresh_vault_ui(ui: &AppWindow, state: &AppState) {
     let used: Vec<VaultRow> = state
@@ -870,7 +889,8 @@ fn show_password_dialog(
     ui.set_password_title(title.into());
     ui.set_password_error(error.into());
     ui.set_password_input("".into());
-    ui.set_password_remember(false);
+    // 手动输入的新密码默认勾选“保存到密码库”，验证成功后便于以后自动尝试；用户可取消勾选。
+    ui.set_password_remember(true);
     ui.set_password_visible(true);
     ui.set_info_visible(false);
     ui.set_vault_visible(false);
@@ -944,22 +964,70 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
 
     let weak = ui.as_weak();
     let state2 = state.clone();
-    let pw = state.password.lock().unwrap().clone();
+    let manual_pw = state.password.lock().unwrap().clone();
     let remember = *state.password_remember.lock().unwrap();
     *state.password_remember.lock().unwrap() = false;
+    let candidates = vault_candidates(state);
     println!("{}", redact::log_line("正在读取", Some(&path)));
     std::thread::spawn(move || {
-        let result = formats::list(&path, pw.as_deref());
+        let mut used_pw = manual_pw.clone();
+        let mut from_manual = manual_pw.is_some();
+        let mut result = formats::list(&path, manual_pw.as_deref());
+        // 需要密码 / 密码不对时，先把密码库里的密码自动试一遍
+        if matches!(
+            result,
+            Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword)
+        ) {
+            let w = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.set_status_text("正在用密码库里的密码自动尝试…".into());
+                }
+            });
+            let mut still_password_error = true;
+            for cand in candidates {
+                if manual_pw.as_deref() == Some(cand.as_str()) {
+                    continue;
+                }
+                match formats::list(&path, Some(&cand)) {
+                    Ok(entries) => {
+                        result = Ok(entries);
+                        used_pw = Some(cand);
+                        from_manual = false;
+                        still_password_error = false;
+                        break;
+                    }
+                    Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword) => {
+                        continue;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        still_password_error = false;
+                        break;
+                    }
+                }
+            }
+            if still_password_error {
+                // 密码库全部不匹配：没手动输过就提示“需要密码”，输过错误密码则提示“密码不对”
+                if manual_pw.is_none() {
+                    result = Err(UnzipError::PasswordRequired);
+                }
+                used_pw = None;
+            }
+        }
+        if result.is_err() {
+            used_pw = None;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
             match result {
                 Ok(entries) => {
-                    // 用密码成功打开后，记入“本次用过的密码”；勾选保存的写进密码库
-                    if let Some(ref pw_used) = pw {
+                    // 用密码成功打开后，记入“本次用过的密码”；手动输入且勾选保存的写进密码库
+                    if let Some(ref pw_used) = used_pw {
                         if !pw_used.is_empty() {
                             record_used_password(&state2, &path, pw_used);
-                            if remember {
+                            if from_manual && remember {
                                 save_password(&state2, &path, pw_used);
                             }
                         }
@@ -1521,9 +1589,10 @@ fn start_extract(
     *state.conflict_reply.lock().unwrap() = None;
     *state.batch_password_reply.lock().unwrap() = None;
     ui.set_conflict_visible(false);
-    let pw = state.password.lock().unwrap().clone();
+    let manual_pw = state.password.lock().unwrap().clone();
     let remember_pw = *state.password_remember.lock().unwrap();
     *state.password_remember.lock().unwrap() = false;
+    let candidates = vault_candidates(state);
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
@@ -1532,48 +1601,102 @@ fn start_extract(
             state2.conflict_reply.clone(),
             state2.conflict_remember.clone(),
         );
-        let mut opts = ExtractOptions::new(&dest);
-        opts.overwrite = OverwritePolicy::Ask;
-        opts.password = pw.as_deref();
-        opts.conflict_resolver = Some(&conflict_resolver);
-        if let Some(sel) = selected.as_deref() {
-            opts.selected = Some(sel);
-        }
-        let mut last_update = Instant::now() - Duration::from_secs(1);
-        let weak_progress = weak.clone();
-        let cancel_cb = cancel.clone();
-        let mut cb = |p: &formats::Progress| -> bool {
-            if cancel_cb.load(Ordering::Relaxed) {
-                return false;
+        // 第一次尝试：用户手动输入的密码（或空密码）；若报密码错误，再依次自动尝试密码库里的密码
+        let mut tries: Vec<(Option<String>, bool)> = vec![(manual_pw.clone(), manual_pw.is_some())];
+        for cand in candidates {
+            if manual_pw.as_deref() != Some(cand.as_str()) && !cand.is_empty() {
+                tries.push((Some(cand), false));
             }
-            if last_update.elapsed() >= Duration::from_millis(100) {
-                last_update = Instant::now();
-                let frac = if p.bytes_total > 0 {
-                    (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
-                } else if p.files_total > 0 {
-                    (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let name = p.current_name.clone();
-                let w = weak_progress.clone();
+        }
+        let mut used_pw: Option<String> = None;
+        let mut from_manual = false;
+        let mut auto_notified = false;
+        let mut result: Result<formats::ExtractSummary, UnzipError> = Err(UnzipError::Cancelled);
+        for (idx, (cand, is_manual)) in tries.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                result = Err(UnzipError::Cancelled);
+                used_pw = None;
+                break;
+            }
+            if idx > 0 && !auto_notified {
+                auto_notified = true;
+                let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
-                        ui.set_progress(frac);
-                        ui.set_status_text(format!("正在解压：{name}").into());
+                        ui.set_status_text("正在用密码库里的密码自动尝试…".into());
                     }
                 });
             }
-            true
-        };
-        let result = formats::extract(&archive, &opts, Some(&mut cb));
+            let mut opts = ExtractOptions::new(&dest);
+            opts.overwrite = OverwritePolicy::Ask;
+            opts.password = cand.as_deref();
+            opts.conflict_resolver = Some(&conflict_resolver);
+            if let Some(sel) = selected.as_deref() {
+                opts.selected = Some(sel);
+            }
+            let mut last_update = Instant::now() - Duration::from_secs(1);
+            let weak_progress = weak.clone();
+            let cancel_cb = cancel.clone();
+            let mut cb = |p: &formats::Progress| -> bool {
+                if cancel_cb.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if last_update.elapsed() >= Duration::from_millis(100) {
+                    last_update = Instant::now();
+                    let frac = if p.bytes_total > 0 {
+                        (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+                    } else if p.files_total > 0 {
+                        (p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let name = p.current_name.clone();
+                    let w = weak_progress.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            ui.set_progress(frac);
+                            ui.set_status_text(format!("正在解压：{name}").into());
+                        }
+                    });
+                }
+                true
+            };
+            let r = formats::extract(&archive, &opts, Some(&mut cb));
+            match r {
+                Ok(s) => {
+                    result = Ok(s);
+                    used_pw = cand.clone();
+                    from_manual = *is_manual;
+                    break;
+                }
+                Err(e @ UnzipError::PasswordRequired | e @ UnzipError::WrongPassword) => {
+                    used_pw = None;
+                    let is_last = idx + 1 == tries.len();
+                    if is_last {
+                        // 没手动输过密码就回到“需要密码”的干净提示，不让用户误以为自己输错了
+                        result = Err(if manual_pw.is_none() {
+                            UnzipError::PasswordRequired
+                        } else {
+                            e
+                        });
+                        break;
+                    }
+                    result = Err(e);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    used_pw = None;
+                    break;
+                }
+            }
+        }
         match &result {
             Ok(s) => {
-                // 解压成功说明密码正确：记入用过的密码，勾选了就保存到密码库
-                if let Some(ref pw_used) = pw {
+                // 解压成功说明密码正确：记入用过的密码；手动输入且勾选保存的才写入已保存密码库
+                if let Some(ref pw_used) = used_pw {
                     if !pw_used.is_empty() {
                         record_used_password(&state2, &archive, pw_used);
-                        if remember_pw {
+                        if from_manual && remember_pw {
                             save_password(&state2, &archive, pw_used);
                         }
                     }
@@ -1707,6 +1830,8 @@ fn ask_batch_password(
             ui.set_password_title(format!("「{label}」需要密码").into());
             ui.set_password_error(error.into());
             ui.set_password_input("".into());
+            // 手动输入的密码默认勾选保存，验证成功后写入密码库，下次自动尝试
+            ui.set_password_remember(true);
             ui.set_password_visible(true);
             ui.set_info_visible(false);
             ui.set_conflict_visible(false);
@@ -1777,10 +1902,14 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
             println!("{}", redact::log_line("开始批量解压", Some(&item.archive)));
 
             let dest_existed = item.dest.exists();
+            let candidates = vault_candidates(&state2);
             let mut password: Option<String> = None;
+            let mut password_from_manual = false;
             let mut batch_remember = false;
             let mut password_skipped = false;
-            let mut attempts = 0u32;
+            let mut auto_idx = 0usize;
+            let mut auto_notified = false;
+            let mut user_attempts = 0u32;
             let outcome: Result<formats::ExtractSummary, UnzipError> = loop {
                 if cancel.load(Ordering::Relaxed) {
                     break Err(UnzipError::Cancelled);
@@ -1828,12 +1957,38 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     break result;
                 }
                 let wrong = matches!(&result, Err(UnzipError::WrongPassword));
-                attempts += 1;
-                if attempts > 5 {
-                    break result;
+                // 需要密码 / 密码不对：先把密码库里的密码按顺序自动试一遍
+                if auto_idx < candidates.len() {
+                    password = Some(candidates[auto_idx].clone());
+                    auto_idx += 1;
+                    password_from_manual = false;
+                    if !auto_notified {
+                        auto_notified = true;
+                        let w = weak.clone();
+                        let status = format!(
+                            "正在批量解压 ({}/{})：{}（正在用密码库自动尝试…）",
+                            idx + 1,
+                            total,
+                            name
+                        );
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = w.upgrade() {
+                                ui.set_status_text(status.into());
+                            }
+                        });
+                    }
+                    continue;
                 }
-                let password_error = if wrong {
+                if password_from_manual && wrong {
+                    user_attempts += 1;
+                    if user_attempts > 5 {
+                        break result;
+                    }
+                }
+                let password_error = if password_from_manual && wrong {
                     "密码不对，请重新输入".to_string()
+                } else if !candidates.is_empty() {
+                    "密码库里的密码都不对，请手动输入密码".to_string()
                 } else {
                     String::new()
                 };
@@ -1845,6 +2000,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 ) {
                     Some(reply) => {
                         password = Some(reply.password);
+                        password_from_manual = true;
                         batch_remember = reply.remember;
                     }
                     None => {
@@ -1859,7 +2015,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     if let Some(ref pw_used) = password {
                         if !pw_used.is_empty() {
                             record_used_password(&state2, &item.archive, pw_used);
-                            if batch_remember {
+                            if password_from_manual && batch_remember {
                                 save_password(&state2, &item.archive, pw_used);
                             }
                         }
@@ -3104,5 +3260,23 @@ mod tests {
         // “中文”不是完整文件夹名，不能误匹配“中文资料/...”
         let sel = vec!["中文".to_string()];
         assert!(entry_indices_for_selection(&entries, &sel).is_empty());
+    }
+
+    #[test]
+    fn vault_candidates_merge_dedup_and_keep_order() {
+        let e = |pw: &str, src: &str| vault::VaultEntry {
+            password: pw.to_string(),
+            source: src.to_string(),
+        };
+        let used = vec![e("used1", "a.zip"), e("123456", "b.zip"), e("", "c.zip")];
+        let saved = vec![
+            e("123456", "b.zip"),
+            e("saved1", "d.zip"),
+            e("used1", "e.zip"),
+        ];
+        assert_eq!(
+            merge_vault_candidates(&used, &saved),
+            vec!["used1", "123456", "saved1"]
+        );
     }
 }
