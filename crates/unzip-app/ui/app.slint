@@ -11,6 +11,13 @@ export struct EntryRow {
     selected: bool,
 }
 
+export struct CtxItem {
+    label: string,
+    action: string,
+    enabled: bool,
+    sep: bool,
+}
+
 export struct TreeRow {
     path: string,
     label: string,
@@ -87,6 +94,44 @@ component MenuItem inherits Rectangle {
         clicked => { root.clicked(); }
     }
 }
+// 右键菜单项（sep 为 true 时画分隔线）
+component CtxMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <string> action;
+    in property <bool> enabled: true;
+    in property <bool> sep: false;
+
+    width: 100%;
+    height: 26px;
+    background: (!root.sep && root.enabled && hm.has-hover) ? #cce4f7 : transparent;
+
+    if root.sep : Rectangle {
+        x: 8px;
+        y: 12px;
+        width: parent.width - 16px;
+        height: 1px;
+        background: #e5e7eb;
+    }
+    if !root.sep : HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: root.enabled ? #1f2937 : #9ca3af;
+            vertical-alignment: center;
+        }
+    }
+    hm := TouchArea {
+        mouse-cursor: (!root.sep && root.enabled) ? pointer : default;
+        clicked => {
+            if (root.enabled && !root.sep) {
+                root.clicked(root.action);
+            }
+        }
+    }
+    callback clicked(string);
+}
 
 export component AppWindow inherits Window {
     title: "UnzipLite — 简单好用的开源解压工具";
@@ -129,6 +174,13 @@ export component AppWindow inherits Window {
     in-out property <bool> extract-subfolder: true;
     // 当前展开的菜单："", "file", "view", "help"
     in-out property <string> menu-open: "";
+    // 右键菜单
+    in property <[CtxItem]> ctx-items;
+    in-out property <bool> ctx-open: false;
+    in-out property <length> ctx-x: 0px;
+    in-out property <length> ctx-y: 0px;
+    callback ctx-menu-requested(string, bool, length, length);
+    callback ctx-action(string);
 
     callback open-requested();
     callback extract-requested(bool);
@@ -681,17 +733,28 @@ export component AppWindow inherits Window {
                 border-radius: 12px;
                 border-width: 1px;
                 border-color: #e5e7eb;
-                // 点击空白处取消选中
-                TouchArea {
+                // 点击空白处取消选中；右键空白处打开右键菜单
+                blank-ta := TouchArea {
                     x: 0;
                     y: 0;
                     width: 100%;
                     height: 100%;
                     clicked => {
                         keys.focus();
+                        root.ctx-open = false;
                         if (root.selected-path != "") {
                             root.selected-path = "";
                             root.clear-selection();
+                        }
+                    }
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                            keys.focus();
+                            if (root.selected-path != "") {
+                                root.selected-path = "";
+                                root.clear-selection();
+                            }
+                            root.ctx-menu-requested("", false, blank-ta.absolute-position.x + blank-ta.mouse-x, blank-ta.absolute-position.y + blank-ta.mouse-y);
                         }
                     }
                 }
@@ -761,17 +824,27 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            TouchArea {
+                            rta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
                                     keys.focus();
+                                    root.ctx-open = false;
                                     root.selected-path = row.path;
                                     root.select-row(row.path);
                                 }
                                 double-clicked => {
                                     keys.focus();
+                                    root.ctx-open = false;
                                     root.selected-path = row.path;
                                     root.open-row(row.path, row.is-dir);
+                                }
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                        keys.focus();
+                                        root.selected-path = row.path;
+                                        root.select-row(row.path);
+                                        root.ctx-menu-requested(row.path, row.is-dir, rta.absolute-position.x + rta.mouse-x, rta.absolute-position.y + rta.mouse-y);
+                                    }
                                 }
                             }
                         }
@@ -959,6 +1032,47 @@ export component AppWindow inherits Window {
         }
     }
 
+    // ---------- 右键菜单 ----------
+    if root.ctx-open : TouchArea {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        clicked => { root.ctx-open = false; }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up) {
+                root.ctx-open = false;
+            }
+        }
+    }
+    if root.ctx-open : Rectangle {
+        x: root.ctx-x;
+        y: root.ctx-y;
+        width: 190px;
+        height: 8px + root.ctx-items.length * 26px;
+        background: #ffffff;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: #cfd6de;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #55000000;
+        drop-shadow-offset-y: 3px;
+        VerticalLayout {
+            padding: 3px;
+            spacing: 0px;
+            for it in root.ctx-items : CtxMenuItem {
+                label: it.label;
+                action: it.action;
+                enabled: it.enabled;
+                sep: it.sep;
+                clicked(a) => {
+                    root.ctx-open = false;
+                    root.ctx-action(a);
+                }
+            }
+        }
+    }
+
     // 键盘操作：↑↓ 选择，→/Enter 打开，←/Backspace 上一级，F5 刷新，Esc 取消选中
     keys := FocusScope {
         x: 0;
@@ -991,6 +1105,10 @@ export component AppWindow inherits Window {
                 root.nav-key("refresh");
                 return accept;
             } else if (event.text == Key.Escape) {
+                if (root.ctx-open) {
+                    root.ctx-open = false;
+                    return accept;
+                }
                 root.nav-key("escape");
                 return accept;
             }

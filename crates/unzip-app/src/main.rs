@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::{ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 
 use unzip_core::formats::{self, ExtractOptions, OverwritePolicy};
 use unzip_core::redact;
@@ -892,6 +892,24 @@ fn current_archive(state: &AppState) -> Option<PathBuf> {
 }
 
 /// 当前界面显示的列表条目（本机或压缩包，含搜索过滤）。
+fn ctx_row(label: &str, action: &str, enabled: bool) -> CtxItem {
+    CtxItem {
+        label: label.into(),
+        action: action.into(),
+        enabled,
+        sep: false,
+    }
+}
+
+fn ctx_sep() -> CtxItem {
+    CtxItem {
+        label: "".into(),
+        action: "".into(),
+        enabled: false,
+        sep: true,
+    }
+}
+
 fn visible_rows(state: &AppState) -> Vec<EntryRow> {
     let query = state.search.lock().unwrap().trim().to_string();
     if *state.local_mode.lock().unwrap() {
@@ -1496,6 +1514,83 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_open_row(move |path, is_dir| {
             let Some(ui) = ui_weak.upgrade() else { return };
             open_entry(&ui, &state, path.as_str(), is_dir);
+        });
+    }
+    // 右键菜单：点中条目/空白处时组装并显示
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_ctx_menu_requested(move |path, is_dir, x, y| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = path.to_string();
+            let local = *state.local_mode.lock().unwrap();
+            let mut items: Vec<CtxItem> = Vec::new();
+            if raw.is_empty() {
+                items.push(ctx_row("刷新", "refresh", true));
+                let can_up = if local {
+                    state.local_dir.lock().unwrap().is_some()
+                } else {
+                    true
+                };
+                items.push(ctx_row("返回上一级", "go-up", can_up));
+                items.push(ctx_sep());
+                let has_target = current_target_path(&state).is_some();
+                items.push(ctx_row("打开位置", "open-location", has_target));
+                items.push(ctx_row("复制路径", "copy-path", has_target));
+                items.push(ctx_sep());
+                items.push(ctx_row("信息", "info", true));
+            } else {
+                let p = PathBuf::from(&raw);
+                let archive_here = local && p.is_file() && is_archive_file(&p);
+                let can_extract = current_archive(&state).is_some();
+                items.push(ctx_row("打开", "open", is_dir || archive_here));
+                items.push(ctx_sep());
+                items.push(ctx_row("解压到这里", "extract-here", can_extract));
+                items.push(ctx_row("全部解压…", "extract-all", can_extract));
+                items.push(ctx_sep());
+                items.push(ctx_row("复制路径", "copy-path", true));
+                if local {
+                    items.push(ctx_row("打开位置", "open-location", true));
+                }
+                items.push(ctx_row("信息", "info", true));
+            }
+            let n = items.len() as f32;
+            ui.set_ctx_items(ModelRc::new(VecModel::from(items)));
+            let h = 8.0 + n * 26.0;
+            let ws = ui.window().size();
+            let nx = x.max(0.0).min((ws.width as f32 - 196.0).max(0.0));
+            let ny = y.max(0.0).min((ws.height as f32 - h).max(0.0));
+            ui.set_ctx_x(nx);
+            ui.set_ctx_y(ny);
+            ui.set_ctx_open(true);
+        });
+    }
+    // 右键菜单动作：复用现有工具栏/菜单回调
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_ctx_action(move |action| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match action.as_str() {
+                "open" => {
+                    let rows = visible_rows(&state);
+                    let cur = state.selected.lock().unwrap().clone();
+                    if let Some(row) = cur.and_then(|s| rows.into_iter().find(|r| r.path == s)) {
+                        open_entry(&ui, &state, row.path.as_str(), row.is_dir);
+                    }
+                }
+                "extract-here" => ui.invoke_extract_here_requested(),
+                "extract-all" => {
+                    let sub = ui.get_extract_subfolder();
+                    ui.invoke_extract_requested(sub);
+                }
+                "copy-path" => ui.invoke_copy_path_requested(),
+                "open-location" => ui.invoke_open_location_requested(),
+                "info" => ui.invoke_info_requested(),
+                "refresh" => ui.invoke_refresh_requested(),
+                "go-up" => ui.invoke_go_up(),
+                _ => {}
+            }
         });
     }
     // 返回上一级
