@@ -2,7 +2,7 @@
 
 简单、干净、离线可用的开源 Windows 解压工具。使用 **Rust + Slint** 原生实现，不依赖浏览器内核（无 Electron / WebView / Tauri），核心解压不调用 7-Zip、WinRAR、PowerShell 等外部程序。
 
-> 当前状态：**M0、M1 已完成**（可行性验证 + 基础可用版）。首版只解压、不创建压缩包。
+> 当前状态：**M0、M1 已完成，v0.2.0 增加 Windows 右键解压与“打开方式”登记**。首版只解压、不创建压缩包。
 > 许可证：**GPL-3.0-only**（与 Slint 的开源许可选项一致）。
 
 ## 特性（M0 / M1 已验证）
@@ -24,6 +24,23 @@
 
 - **加密 RAR 说明**：主程序不包含 UnRAR 源码或绑定。加密 RAR 目前只识别并提示；计划以「外置可选 UnRAR 模块（用户自备、运行时加载、仅解压、源码不入主仓库）」提供，详见 [docs/m0-report.md](docs/m0-report.md)。
 - 安全：路径穿越 / 绝对路径 / Windows 保留名一律拦截；同名文件默认改名，不静默覆盖；密码仅用于内存参数，不写入日志、不落盘；损坏归档不崩溃。
+
+## 右键解压与“打开方式”（v0.2.0）
+
+不需要管理员权限，只写当前用户注册表（HKCU），不涉及 COM 扩展。双击运行脚本即可注册（或用 `-ExePath` 指定程序位置，`-Uninstall` 可完整移除）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-context-menu.ps1
+```
+
+注册后：
+
+- 在资源管理器中右键压缩包（`.zip/.7z/.rar/.tar/.gz/.tgz/.bz2/.tbz2/.tbz/.xz/.txz/.zst/.tzst`），Win11 点「显示更多选项」可见两项：
+  - 「解压到当前文件夹 (UnzipLite)」→ `UnzipLite.exe --extract-here "<压缩包>"`，解到压缩包所在目录，不建子文件夹；
+  - 「解压到单独文件夹 (UnzipLite)」→ `UnzipLite.exe --extract-folder "<压缩包>"`，解到同目录的同名文件夹。
+  - 解压过程复用主界面：有进度、有密码弹窗（加密包）、完成后有中文提示。
+- 右键压缩包 → 「打开方式」列表里会出现 UnzipLite；也可选「选择其他应用 → 在电脑上选择应用」指到 `UnzipLite.exe`，勾选“始终使用”即可把压缩包默认关联到它。直接给 `UnzipLite.exe "<压缩包>"` 传一个路径时，程序会打开该压缩包并列出内容。
+- 程序位置移动后重新运行一次脚本即可更新登记。
 
 ## 构建
 

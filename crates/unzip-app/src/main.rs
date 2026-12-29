@@ -95,6 +95,8 @@ struct AppState {
     /// 密码只保存在内存里，打开新压缩包时清空；不写日志、不落盘。
     password: Arc<Mutex<Option<String>>>,
     cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// 右键菜单启动时预设的解压目标；列表读取成功后自动开始解压并清空。
+    auto_dest: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AppState {
@@ -104,6 +106,7 @@ impl AppState {
             pending: Arc::new(Mutex::new(None)),
             password: Arc::new(Mutex::new(None)),
             cancel: Arc::new(Mutex::new(None)),
+            auto_dest: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -189,6 +192,11 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                         format!("已打开 {file_name}，共 {} 个条目", entries.len()).into(),
                     );
                     println!("{}", redact::log_line("已打开", Some(&path)));
+                    // 右键菜单启动：列表读好后自动解压到预设位置
+                    let auto = state2.auto_dest.lock().unwrap().take();
+                    if let Some(dest) = auto {
+                        start_extract(&ui, &state2, path, dest);
+                    }
                 }
                 Err(e) => {
                     handle_open_error(&ui, &state2, path, e);
@@ -405,9 +413,53 @@ fn state_cancel(state: &AppState) -> Arc<AtomicBool> {
     }
 }
 
+/// 启动方式：普通打开界面、直接打开某个压缩包、或右键菜单触发“自动解压到指定位置”。
+enum StartMode {
+    Normal,
+    Open { archive: PathBuf },
+    AutoExtract { archive: PathBuf, dest: PathBuf },
+}
+
+fn parse_args() -> StartMode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--extract-here" | "--extract-folder" => {
+                let Some(p) = args.get(i + 1) else {
+                    return StartMode::Normal;
+                };
+                let archive = PathBuf::from(p);
+                let parent = archive
+                    .parent()
+                    .filter(|x| !x.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let dest = if args[i] == "--extract-here" {
+                    parent
+                } else {
+                    parent.join(archive_stem(&archive))
+                };
+                return StartMode::AutoExtract { archive, dest };
+            }
+            other if other.starts_with("--") => {
+                i += 1;
+            }
+            _ => {
+                // 单个普通参数（例如“打开方式”传入的文件路径）：直接在界面里打开
+                return StartMode::Open {
+                    archive: PathBuf::from(&args[i]),
+                };
+            }
+        }
+    }
+    StartMode::Normal
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let state = AppState::new();
+    let start_mode = parse_args();
 
     // 打开压缩包（文件选择框）
     {
@@ -427,6 +479,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .pick_file()
             {
                 *state.password.lock().unwrap() = None;
+                *state.auto_dest.lock().unwrap() = None;
                 *state.archive.lock().unwrap() = Some(path.clone());
                 open_archive(&ui, &state, path);
             }
@@ -519,6 +572,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         println!("{}", redact::log_line("收到拖放文件", Some(&path)));
                         if let Some(ui) = ui_weak.upgrade() {
                             *state.password.lock().unwrap() = None;
+                            *state.auto_dest.lock().unwrap() = None;
                             *state.archive.lock().unwrap() = Some(path.clone());
                             open_archive(&ui, &state, path);
                         }
@@ -528,6 +582,33 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         // 定时器需要一直存活到程序退出
         std::mem::forget(timer);
+    }
+
+    // ---------- 命令行 / 右键菜单启动 ----------
+    match start_mode {
+        StartMode::Normal => {}
+        StartMode::Open { archive } => {
+            let ui_weak = ui.as_weak();
+            let state = state.clone();
+            slint::Timer::single_shot(Duration::from_millis(200), move || {
+                let Some(ui) = ui_weak.upgrade() else { return };
+                *state.password.lock().unwrap() = None;
+                *state.auto_dest.lock().unwrap() = None;
+                *state.archive.lock().unwrap() = Some(archive.clone());
+                open_archive(&ui, &state, archive);
+            });
+        }
+        StartMode::AutoExtract { archive, dest } => {
+            let ui_weak = ui.as_weak();
+            let state = state.clone();
+            slint::Timer::single_shot(Duration::from_millis(250), move || {
+                let Some(ui) = ui_weak.upgrade() else { return };
+                *state.password.lock().unwrap() = None;
+                *state.archive.lock().unwrap() = Some(archive.clone());
+                *state.auto_dest.lock().unwrap() = Some(dest);
+                open_archive(&ui, &state, archive);
+            });
+        }
     }
 
     // ---------- 自动化自测入口（仅环境变量开启时生效） ----------
