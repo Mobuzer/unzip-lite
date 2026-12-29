@@ -61,44 +61,6 @@ export component AppWindow inherits Window {
         padding: 14px;
         spacing: 10px;
 
-        // ---------- 顶栏（紧凑单行） ----------
-        HorizontalLayout {
-            spacing: 10px;
-            height: 32px;
-            Text {
-                text: "UnzipLite";
-                font-size: 20px;
-                font-weight: 700;
-                color: #111827;
-                vertical-alignment: center;
-            }
-            Text {
-                text: "简单、干净、离线可用的开源解压工具";
-                font-size: 12px;
-                color: #6b7280;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "打开压缩包";
-                height: 32px;
-                enabled: !root.busy;
-                clicked => { root.open-requested(); }
-            }
-            Button {
-                text: "全部解压";
-                height: 32px;
-                enabled: root.has-archive && !root.busy;
-                clicked => { root.extract-requested(root.extract-subfolder); }
-            }
-            Button {
-                text: "取消";
-                height: 32px;
-                visible: root.busy;
-                clicked => { root.cancel-requested(); }
-            }
-        }
-
         // ---------- 压缩包信息条 ----------
         if root.has-archive : Rectangle {
             background: white;
@@ -184,11 +146,30 @@ export component AppWindow inherits Window {
                     padding: 10px;
                     spacing: 6px;
 
-                    // 路径栏 + 搜索框
+                    // 路径栏 + 操作按钮 + 搜索框
                     HorizontalLayout {
                         spacing: 8px;
                         Button {
+                            text: "打开压缩包";
+                            height: 32px;
+                            enabled: !root.busy;
+                            clicked => { root.open-requested(); }
+                        }
+                        Button {
+                            text: "全部解压";
+                            height: 32px;
+                            enabled: root.has-archive && !root.busy;
+                            clicked => { root.extract-requested(root.extract-subfolder); }
+                        }
+                        Button {
+                            text: "取消";
+                            height: 32px;
+                            visible: root.busy;
+                            clicked => { root.cancel-requested(); }
+                        }
+                        Button {
                             text: "上一级";
+                            height: 32px;
                             enabled: root.can-go-up;
                             clicked => { root.go-up(); }
                         }
@@ -201,7 +182,7 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                         LineEdit {
-                            width: 220px;
+                            width: 200px;
                             height: 32px;
                             placeholder-text: "搜索文件名…";
                             text <=> root.search-text;
