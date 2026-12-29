@@ -2,7 +2,7 @@
 
 slint::include_modules!();
 
-use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +30,13 @@ fn shell_open(path: &Path) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let wide = |s: &str| -> Vec<u16> {
-            s.encode_utf16().chain(std::iter::once(0)).collect()
-        };
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
         let op = wide("open");
-        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let ret = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -110,9 +112,7 @@ fn cleanup_old_previews() {
     if let Ok(rd) = std::fs::read_dir(preview_root()) {
         for entry in rd.flatten() {
             let path = entry.path();
-            let old = newest_modified(&path)
-                .map(|t| t < cutoff)
-                .unwrap_or(false);
+            let old = newest_modified(&path).map(|t| t < cutoff).unwrap_or(false);
             if old {
                 if path.is_dir() {
                     let _ = std::fs::remove_dir_all(&path);
@@ -130,10 +130,7 @@ fn cleanup_old_previews() {
                 continue;
             }
             let path = entry.path();
-            if newest_modified(&path)
-                .map(|t| t < cutoff)
-                .unwrap_or(false)
-            {
+            if newest_modified(&path).map(|t| t < cutoff).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -171,7 +168,9 @@ fn z01_split_total_size(path: &Path) -> Option<(u64, usize)> {
             && lname.starts_with(stem)
             && lname.as_bytes().get(stem.len()) == Some(&b'.')
             && lname.as_bytes().get(stem.len() + 1) == Some(&b'z')
-            && lname.as_bytes()[stem.len() + 2..].iter().all(u8::is_ascii_digit);
+            && lname.as_bytes()[stem.len() + 2..]
+                .iter()
+                .all(u8::is_ascii_digit);
         if (is_zpart || lname == format!("{stem}.zip")) && entry.path().is_file() {
             if let Ok(md) = entry.metadata() {
                 total = total.saturating_add(md.len());
@@ -803,6 +802,25 @@ struct AppState {
     extract_subfolder: Arc<Mutex<bool>>,
     /// 上一次选择解压位置的父目录，下次打开文件夹选择框时从这里开始。
     last_extract_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// 上一次打开压缩包所在目录，下次「打开」对话框从这里开始。
+    last_open_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// 上次关闭时的窗口位置和大小，下次启动恢复。
+    window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+struct LoadedSettings {
+    subfolder: bool,
+    last_extract_dir: Option<PathBuf>,
+    last_open_dir: Option<PathBuf>,
+    window_geometry: Option<WindowGeometry>,
 }
 
 /// 本机简易设置：%APPDATA%\UnzipLite\settings.ini
@@ -812,24 +830,56 @@ fn settings_file_path() -> Option<PathBuf> {
         .map(|d| d.join("UnzipLite").join("settings.ini"))
 }
 
-fn load_settings_file() -> (bool, Option<PathBuf>) {
-    let mut subfolder = true;
-    let mut last_dir = None;
+fn load_settings_file() -> LoadedSettings {
+    let mut out = LoadedSettings {
+        subfolder: true,
+        last_extract_dir: None,
+        last_open_dir: None,
+        window_geometry: None,
+    };
+    let mut wx: Option<i32> = None;
+    let mut wy: Option<i32> = None;
+    let mut ww: Option<u32> = None;
+    let mut wh: Option<u32> = None;
     if let Some(path) = settings_file_path() {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("extract_subfolder=") {
-                    subfolder = v.trim() != "0";
+                    out.subfolder = v.trim() != "0";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
-                        last_dir = Some(PathBuf::from(v));
+                        out.last_extract_dir = Some(PathBuf::from(v));
                     }
+                } else if let Some(v) = line.strip_prefix("last_open_dir=") {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        out.last_open_dir = Some(PathBuf::from(v));
+                    }
+                } else if let Some(v) = line.strip_prefix("window_x=") {
+                    wx = v.trim().parse::<i32>().ok();
+                } else if let Some(v) = line.strip_prefix("window_y=") {
+                    wy = v.trim().parse::<i32>().ok();
+                } else if let Some(v) = line.strip_prefix("window_w=") {
+                    ww = v.trim().parse::<u32>().ok();
+                } else if let Some(v) = line.strip_prefix("window_h=") {
+                    wh = v.trim().parse::<u32>().ok();
                 }
             }
         }
     }
-    (subfolder, last_dir)
+    if let (Some(x), Some(y), Some(w), Some(h)) = (wx, wy, ww, wh) {
+        if w >= 520 && h >= 380 && w <= 10000 && h <= 10000 {
+            out.window_geometry = Some(WindowGeometry { x, y, w, h });
+        }
+    }
+    out
+}
+
+fn clean_setting_path(p: &Option<PathBuf>) -> String {
+    p.as_ref()
+        .map(|p| p.to_string_lossy().replace(['\r', '\n'], ""))
+        .unwrap_or_default()
 }
 
 fn save_settings_file(state: &AppState) {
@@ -840,20 +890,31 @@ fn save_settings_file(state: &AppState) {
         let _ = std::fs::create_dir_all(dir);
     }
     let sub = *state.extract_subfolder.lock().unwrap();
-    let last = state
-        .last_extract_dir
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|p| p.to_string_lossy().replace(['\r', '\n'], ""))
-        .unwrap_or_default();
-    let text = format!("extract_subfolder={}\nlast_extract_dir={}\n", if sub { 1 } else { 0 }, last);
+    let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
+    let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
+    let geom = *state.window_geometry.lock().unwrap();
+    let mut text = format!(
+        "extract_subfolder={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        if sub { 1 } else { 0 },
+        last,
+        last_open
+    );
+    if let Some(g) = geom {
+        text.push_str(&format!(
+            "window_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\n",
+            g.x, g.y, g.w, g.h
+        ));
+    }
     let _ = std::fs::write(path, text);
 }
 
 impl AppState {
     fn new() -> Self {
-        let (subfolder, last_dir) = load_settings_file();
+        let loaded = load_settings_file();
+        let subfolder = loaded.subfolder;
+        let last_dir = loaded.last_extract_dir;
+        let last_open_dir = loaded.last_open_dir;
+        let window_geometry = loaded.window_geometry;
         Self {
             archive: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
@@ -885,6 +946,8 @@ impl AppState {
             sort_desc: Arc::new(Mutex::new(false)),
             extract_subfolder: Arc::new(Mutex::new(subfolder)),
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
+            last_open_dir: Arc::new(Mutex::new(last_open_dir)),
+            window_geometry: Arc::new(Mutex::new(window_geometry)),
         }
     }
 }
@@ -1404,6 +1467,23 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
 
 /// 打开一个压缩包：后台线程读列表，完成后回主线程刷新界面；需要密码时弹窗并重试。
 fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let parent = parent.to_path_buf();
+            let changed = {
+                let mut guard = state.last_open_dir.lock().unwrap();
+                if guard.as_ref() != Some(&parent) {
+                    *guard = Some(parent);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                save_settings_file(state);
+            }
+        }
+    }
     *state.local_mode.lock().unwrap() = false;
     let file_name = redact::file_label(&path);
     ui.set_archive_name(file_name.clone().into());
@@ -1611,7 +1691,11 @@ fn extract_archive_entries_for_shell(
         let mut opts = ExtractOptions::new(dest);
         opts.overwrite = OverwritePolicy::Overwrite;
         opts.selected = Some(indices);
-        opts.password = if cand.is_empty() { None } else { Some(cand.as_str()) };
+        opts.password = if cand.is_empty() {
+            None
+        } else {
+            Some(cand.as_str())
+        };
         opts.name_encoding = encoding;
         match extract_archive_auto(archive, &opts, &entries, None) {
             Ok(_) => {
@@ -1673,13 +1757,7 @@ fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
         return;
     };
     let multi = state.multi_selected.lock().unwrap().clone();
-    let selected_names: Vec<String> = state
-        .selected
-        .lock()
-        .unwrap()
-        .clone()
-        .into_iter()
-        .collect();
+    let selected_names: Vec<String> = state.selected.lock().unwrap().clone().into_iter().collect();
     let entries = state.entries_all.lock().unwrap().clone();
     let row_is_selected =
         selected_names.iter().any(|s| s == path) || multi.iter().any(|s| s == path);
@@ -2207,7 +2285,9 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             // 本机普通文件：用系统默认程序打开
             match shell_open(&p) {
                 Ok(()) => {
-                    ui.set_status_text(format!("已用默认程序打开：{}", redact::file_label(&p)).into());
+                    ui.set_status_text(
+                        format!("已用默认程序打开：{}", redact::file_label(&p)).into(),
+                    );
                 }
                 Err(e) => {
                     ui.set_status_text("打不开这个文件".into());
@@ -2333,7 +2413,10 @@ fn start_open_archive_entry(
                         show_info(
                             &ui,
                             "打不开文件",
-                            &format!("文件已解到临时目录，但系统无法用默认程序打开：\n{}\n\n{e}", target.display()),
+                            &format!(
+                                "文件已解到临时目录，但系统无法用默认程序打开：\n{}\n\n{e}",
+                                target.display()
+                            ),
                         );
                     }
                 }
@@ -3109,8 +3192,9 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             "密码不正确，已跳过".to_string()
                         }
                         UnzipError::RarEncrypted => {
-                "加密的 RAR 需要先在「帮助 → 关于 UnzipLite」里下载 UnRAR 模块".to_string()
-            }
+                            "加密的 RAR 需要先在「帮助 → 关于 UnzipLite」里下载 UnRAR 模块"
+                                .to_string()
+                        }
                         UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
                         other => other.to_string(),
                     };
@@ -3121,7 +3205,8 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
         let handled = ok_items.len() + fail_items.len();
         let remaining = total.saturating_sub(handled);
-        let open_dir = common_parent_dir(&items).or_else(|| items.first().map(|it| it.dest.clone()));
+        let open_dir =
+            common_parent_dir(&items).or_else(|| items.first().map(|it| it.dest.clone()));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
@@ -3213,16 +3298,19 @@ fn common_parent_dir(items: &[BatchItem]) -> Option<PathBuf> {
     }
 }
 
-/// 软件内“批量解压所选…”：选一个目标文件夹，每个压缩包解到它下面的同名子文件夹。
-fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
-    let selected = state.multi_selected.lock().unwrap().clone();
-    let archives: Vec<PathBuf> = selected
-        .iter()
-        .map(PathBuf::from)
+/// 给一组压缩包选目标文件夹，每个解到它下面的同名子文件夹。
+fn choose_and_batch_extract_paths(
+    ui: &AppWindow,
+    state: &AppState,
+    archives: Vec<PathBuf>,
+    empty_msg: &str,
+) {
+    let archives: Vec<PathBuf> = archives
+        .into_iter()
         .filter(|p| p.is_file() && is_archive_file(p))
         .collect();
     if archives.is_empty() {
-        ui.set_status_text("请先选中要解压的压缩包".into());
+        ui.set_status_text(empty_msg.into());
         return;
     }
     let parent = if let Ok(dir) = std::env::var("UNZIPLITE_SELFTEST_DEST_DIR") {
@@ -3249,6 +3337,13 @@ fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
         })
         .collect();
     start_batch_extract(ui, state, items);
+}
+
+/// 软件内“批量解压所选…”：选一个目标文件夹，每个压缩包解到它下面的同名子文件夹。
+fn choose_and_batch_extract(ui: &AppWindow, state: &AppState) {
+    let selected = state.multi_selected.lock().unwrap().clone();
+    let archives: Vec<PathBuf> = selected.iter().map(PathBuf::from).collect();
+    choose_and_batch_extract_paths(ui, state, archives, "请先选中要解压的压缩包");
 }
 
 fn state_cancel(state: &AppState) -> Arc<AtomicBool> {
@@ -3360,17 +3455,19 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_open_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("选择压缩包")
-                .add_filter(
-                    "压缩包",
-                    &[
-                        "zip", "z01", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz", "txz",
-                        "zst", "tzst", "001",
-                    ],
-                )
-                .pick_file()
-            {
+            let mut dlg = rfd::FileDialog::new().set_title("选择压缩包").add_filter(
+                "压缩包",
+                &[
+                    "zip", "z01", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "tbz", "xz",
+                    "txz", "zst", "tzst", "001",
+                ],
+            );
+            if let Some(dir) = state.last_open_dir.lock().unwrap().clone() {
+                if dir.is_dir() {
+                    dlg = dlg.set_directory(dir);
+                }
+            }
+            if let Some(path) = dlg.pick_file() {
                 record_location(&state);
                 *state.password.lock().unwrap() = None;
                 *state.auto_dest.lock().unwrap() = None;
@@ -3728,7 +3825,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     true
                 };
                 items.push(ctx_row("返回上一级", "go-up", can_up));
-                items.push(ctx_row("全选", "select-all", !visible_rows(&state).is_empty()));
+                items.push(ctx_row(
+                    "全选",
+                    "select-all",
+                    !visible_rows(&state).is_empty(),
+                ));
                 items.push(ctx_sep());
                 let has_target = current_target_path(&state).is_some();
                 items.push(ctx_row("打开位置", "open-location", has_target));
@@ -4220,9 +4321,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             ui.set_about_unrar_busy(true);
             ui.set_about_unrar_button("正在下载…".into());
-            ui.set_about_unrar_message(
-                "正在从 RARLAB 官网下载并解包 UnRAR，请稍候…".into(),
-            );
+            ui.set_about_unrar_message("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…".into());
             ui.set_status_text("正在下载 UnRAR 可选模块…".into());
             let weak2 = ui.as_weak();
             std::thread::spawn(move || {
@@ -4231,10 +4330,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let Some(ui) = weak2.upgrade() else { return };
                     match res {
                         Ok(_) => {
-                            update_about_ui(
-                                &ui,
-                                "UnRAR 安装完成，现在可以解压加密 RAR 了。",
-                            );
+                            update_about_ui(&ui, "UnRAR 安装完成，现在可以解压加密 RAR 了。");
                             ui.set_status_text("UnRAR 可选模块已安装".into());
                         }
                         Err(e) => {
@@ -4254,6 +4350,57 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.show()?;
 
+    // 恢复上次窗口位置和大小（夹回当前屏幕范围，避免跑到屏幕外）
+    if let Some(g) = *state.window_geometry.lock().unwrap() {
+        let (x, y, w, h) = win_drop::clamp_window_rect(g.x, g.y, g.w, g.h);
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+        // 等首帧窗口创建完成后再调整大小，否则会被 Slint 初始 width/height 覆盖。
+        let ui_weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(120), move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.window().set_size(slint::PhysicalSize::new(w, h));
+            ui.window().set_position(slint::PhysicalPosition::new(x, y));
+        });
+    }
+
+    // 定时记住窗口位置和大小（窗口被最小化/尺寸异常时跳过）
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(700),
+            move || {
+                let Some(ui) = ui_weak.upgrade() else { return };
+                let pos = ui.window().position();
+                let sz = ui.window().size();
+                if sz.width < 520
+                    || sz.height < 380
+                    || sz.width > 10000
+                    || sz.height > 10000
+                    || pos.x < -10000
+                    || pos.y < -10000
+                {
+                    return;
+                }
+                let geom = WindowGeometry {
+                    x: pos.x,
+                    y: pos.y,
+                    w: sz.width,
+                    h: sz.height,
+                };
+                let mut guard = state.window_geometry.lock().unwrap();
+                if *guard != Some(geom) {
+                    *guard = Some(geom);
+                    drop(guard);
+                    save_settings_file(&state);
+                }
+            },
+        );
+        std::mem::forget(timer);
+    }
+
     // ---------- 系统文件拖放（Win32 WM_DROPFILES） ----------
     // Slint 1.19 的 winit 后端不处理资源管理器的文件拖放，这里对 HWND 安装 WM_DROPFILES 钩子。
     let (drop_tx, drop_rx): (mpsc::Sender<Vec<String>>, Receiver<Vec<String>>) = mpsc::channel();
@@ -4270,9 +4417,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     win_drop::install(hwnd, install_tx);
                     win_drop::set_window_icon(hwnd);
                     println!("[UnzipLite] 拖放钩子已安装");
-                    // 自测：通过环境变量模拟一次资源管理器拖放
-                    if let Ok(path) = std::env::var("UNZIPLITE_SELFTEST_DROP") {
-                        win_drop::simulate_drop(hwnd, &path);
+                    // 自测：通过环境变量模拟一次资源管理器拖放；多个路径用 | 分隔
+                    if let Ok(raw) = std::env::var("UNZIPLITE_SELFTEST_DROP") {
+                        let items: Vec<String> = raw
+                            .split('|')
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string())
+                            .collect();
+                        if items.len() > 1 {
+                            win_drop::simulate_drop_many(hwnd, &items);
+                        } else if let Some(first) = items.first() {
+                            win_drop::simulate_drop(hwnd, first);
+                        }
                     }
                 }
                 None => println!("[UnzipLite] 未取得 HWND，拖放钩子未安装"),
@@ -4290,6 +4446,46 @@ fn main() -> Result<(), slint::PlatformError> {
             Duration::from_millis(80),
             move || {
                 while let Ok(paths) = drop_rx.try_recv() {
+                    let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                    let file_set: HashSet<PathBuf> = files.iter().cloned().collect();
+                    let archives: Vec<PathBuf> = files
+                        .iter()
+                        .filter(|p| p.is_file() && is_archive_file(p))
+                        .filter(|p| {
+                            // 同时拖入同名分卷 .z01 和 .zip 时只保留主压缩包，避免当成两个包重复解压。
+                            let ext = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if ext == "z01" {
+                                if let (Some(parent), Some(stem)) = (p.parent(), p.file_stem()) {
+                                    let main =
+                                        parent.join(format!("{}.zip", stem.to_string_lossy()));
+                                    if file_set.contains(&main) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+                    if archives.len() >= 2 {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            println!(
+                                "{}",
+                                redact::log_line("收到批量拖放压缩包", Some(&archives[0]))
+                            );
+                            choose_and_batch_extract_paths(
+                                &ui,
+                                &state,
+                                archives,
+                                "拖入的文件里没有可解压的压缩包",
+                            );
+                        }
+                        continue;
+                    }
                     if let Some(first) = paths.first() {
                         let path = PathBuf::from(first);
                         println!("{}", redact::log_line("收到拖放文件", Some(&path)));

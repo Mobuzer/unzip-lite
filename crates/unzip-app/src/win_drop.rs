@@ -128,8 +128,39 @@ pub fn hwnd_of(window: &slint::Window) -> Option<isize> {
         .flatten()
 }
 
-/// M0 自测辅助：构造一个 HDROP 并向窗口发送 WM_DROPFILES，等价于资源管理器拖进一个文件。
+/// 把保存的窗口位置和大小夹回当前虚拟屏幕范围内，避免换显示器/分辨率后窗口跑到屏幕外。
+pub fn clamp_window_rect(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(76),
+            GetSystemMetrics(77),
+            GetSystemMetrics(78),
+            GetSystemMetrics(79),
+        )
+    };
+    if vw < 640 || vh < 480 {
+        return (x, y, w.max(640), h.max(480));
+    }
+    let max_w = (vw as u32).saturating_sub(40).max(640);
+    let max_h = (vh as u32).saturating_sub(80).max(480);
+    let w = w.clamp(640, max_w);
+    let h = h.clamp(480, max_h);
+    let min_x = vx;
+    let max_x = vx + vw - w as i32;
+    let min_y = vy;
+    let max_y = vy + vh - h as i32;
+    let x = x.clamp(min_x, max_x.max(min_x));
+    let y = y.clamp(min_y, max_y.max(min_y));
+    (x, y, w, h)
+}
+
+/// M0 自测辅助：构造一个 HDROP 并向窗口发送 WM_DROPFILES，等价于资源管理器拖进一个或多个文件。
 pub fn simulate_drop(hwnd: isize, path: &str) {
+    simulate_drop_many(hwnd, &[path.to_string()]);
+}
+
+pub fn simulate_drop_many(hwnd: isize, paths: &[String]) {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
@@ -144,8 +175,11 @@ pub fn simulate_drop(hwnd: isize, path: &str) {
         f_wide: i32,
     }
 
-    let mut wide: Vec<u16> = path.encode_utf16().collect();
-    wide.push(0);
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.encode_utf16());
+        wide.push(0);
+    }
     wide.push(0);
     let header = std::mem::size_of::<DropFiles>();
     let size = header + wide.len() * 2;
