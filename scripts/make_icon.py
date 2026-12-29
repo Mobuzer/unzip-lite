@@ -139,10 +139,10 @@ def render_icon(size: int) -> Image.Image:
     folder = [fit(p) for p in _folder_path()]
     outline, flap = _sheet_paths()
 
-    front = [fit(p) for p in _transform(outline, 18, 160, 36)]
-    front_flap = [fit(p) for p in _transform(flap, 18, 160, 36)]
+    front = [fit(p) for p in _transform(outline, 18, 160, 40)]
+    front_flap = [fit(p) for p in _transform(flap, 18, 160, 40)]
     # 后面一张纸稍微错开并倾一点角度，被前页遮挡后只露出顶边和左边的一小条。
-    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 138.5, 44.5)]
+    back = [fit(p) for p in _transform(_plain_sheet(60, 92, 7), 12, 135.5, 45.5)]
 
     # 文件先画在独立图层，再由文件夹轮廓遮挡住插入文件夹内的下半截。
     folder_polygon = [(x * scale, y * scale) for x, y in folder]
@@ -163,8 +163,8 @@ def render_icon(size: int) -> Image.Image:
 
     if size >= 32:
         line_width = max(width * 0.78, 1.0)
-        for x0, x1, y in ((14, 52, 35), (14, 47, 45), (14, 35, 55)):
-            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 36)]
+        for x0, x1, y in ((14, 52, 31), (14, 47, 41), (14, 35, 51)):
+            segment = [fit(p) for p in _transform([(x0, y), (x1, y)], 18, 160, 40)]
             _stroke(paper_draw, scale, segment, line_width)
 
     paper_draw.polygon(folder_polygon, fill=(0, 0, 0, 0))
@@ -231,6 +231,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
