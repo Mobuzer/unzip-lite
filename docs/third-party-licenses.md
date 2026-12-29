@@ -41,7 +41,7 @@ cargo tree
 
 传递依赖以宽松许可（MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0 等）为主。已知需注意的项：
 
-- **`unrar` / `unrar-sys` / `unrar-ng`：未引入**。UnzipLite 不使用 UnRAR 源码、不链接 UnRAR 二进制，不承担 UnRAR 许可证（禁止用其创建 RAR 等）带来的约束。
+- **`unrar` / `unrar-sys` / `unrar-ng`：未引入**。UnzipLite 源码不包含、不链接 UnRAR，主程序按 GPL-3.0-only 分发。加密 RAR 通过「关于」窗口可选下载 RARLAB 官方独立 `UnRAR.exe` 作为外置可选模块，运行时不链接、只调用进程解压（不创建 RAR），单独遵守 RARLAB 的 UnRAR 许可声明（随模块附带 `license.txt`）；未安装时主程序完全不调用它。
 - **Windows SDK / MSVC 运行库**：由 Rust MSVC 工具链静态链接系统库，不随项目再分发额外二进制。
 - **Slint 的渲染/后端依赖**：`i-slint-backend-winit`、`winit`、`femtovg`、`softbuffer` 等随 `slint` 以同一组三选一许可引入，本项目按 GPL-3.0-only 履行义务。
 

@@ -9,4 +9,5 @@ pub mod formats;
 pub mod redact;
 pub mod safety;
 
+pub use encoding::NameEncoding;
 pub use error::UnzipError;

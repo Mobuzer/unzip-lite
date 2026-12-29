@@ -80,6 +80,7 @@ component ToolButton inherits Rectangle {
 component MonoButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     width: 76px;
@@ -87,9 +88,10 @@ component MonoButton inherits Rectangle {
     border-radius: 4px;
     border-width: 1px;
     border-color: root.primary ? #111111 : #b5b5b5;
+    opacity: root.enabled ? 1 : 0.45;
     background: root.primary
-        ? (mta.pressed ? #000000 : (mta.has-hover ? #2c2c2c : #111111))
-        : (mta.pressed ? #d6d6d6 : (mta.has-hover ? #ededed : #ffffff));
+        ? (mta.pressed && root.enabled ? #000000 : (mta.has-hover && root.enabled ? #2c2c2c : #111111))
+        : (mta.pressed && root.enabled ? #d6d6d6 : (mta.has-hover && root.enabled ? #ededed : #ffffff));
 
     Text {
         text: root.text;
@@ -99,6 +101,7 @@ component MonoButton inherits Rectangle {
         vertical-alignment: center;
     }
     mta := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -315,6 +318,22 @@ export component AppWindow inherits Window {
     in property <string> password-error;
     in-out property <string> password-input;
     in-out property <bool> password-remember: false;
+    in-out property <bool> password-show: false;
+
+    // ZIP 文件名编码切换（仅 ZIP 显示）
+    in property <bool> zip-encoding-visible;
+    in property <string> zip-encoding-label;
+    callback encoding-cycle-requested();
+
+    // 关于弹窗
+    in property <bool> about-visible;
+    in property <string> about-version;
+    in property <string> about-unrar-status;
+    in property <string> about-unrar-message;
+    in property <string> about-unrar-button;
+    in property <bool> about-unrar-busy;
+    callback about-closed();
+    callback about-download-unrar();
 
     in property <bool> vault-visible;
     in property <[VaultRow]> vault-used;
@@ -333,6 +352,8 @@ export component AppWindow inherits Window {
     in property <bool> info-visible;
     in property <string> info-title;
     in property <string> info-message;
+    in property <bool> info-open-folder-visible;
+    callback info-open-folder();
     // 解压选项：默认解压到单独的文件夹，避免文件散落
     in-out property <bool> extract-subfolder: true;
     // 当前展开的菜单："", "file", "view", "help"
@@ -359,6 +380,7 @@ export component AppWindow inherits Window {
     callback toggle-tree(string);
     callback select-row(string, bool, bool);
     callback open-row(string, bool);
+    callback row-drag-requested(string);
     callback clear-selection();
     callback nav-key(string);
 
@@ -370,6 +392,7 @@ export component AppWindow inherits Window {
     callback quit-requested();
     callback refresh-requested();
     callback about-requested();
+    callback help-requested();
     callback extract-here-requested();
     callback info-requested();
     callback copy-path-requested();
@@ -652,6 +675,12 @@ export component AppWindow inherits Window {
                     Text { text: root.archive-name; font-size: 15px; font-weight: 600; color: #111111; overflow: elide; }
                     Text { text: root.archive-meta; font-size: 12px; color: #666666; overflow: elide; }
                 }
+                if root.zip-encoding-visible : MonoButton {
+                    width: 130px;
+                    text: root.zip-encoding-label;
+                    enabled: !root.busy;
+                    clicked => { root.encoding-cycle-requested(); }
+                }
                 MonoCheckBox {
                     text: "解压到单独的文件夹";
                     checked <=> root.extract-subfolder;
@@ -851,16 +880,33 @@ export component AppWindow inherits Window {
                             }
                             rta := TouchArea {
                                 mouse-cursor: pointer;
+                                property <length> drag-start-x: 0px;
+                                property <bool> dragging: false;
                                 double-clicked => {
                                     keys.focus();
                                     root.ctx-open = false;
                                     root.open-row(row.path, row.is-dir);
                                 }
                                 pointer-event(event) => {
-                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
-                                        keys.focus();
-                                        root.ctx-open = false;
-                                        root.select-row(row.path, event.modifiers.control, event.modifiers.shift);
+                                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                        rta.drag-start-x = rta.mouse-x;
+                                        rta.dragging = false;
+                                    } else if (event.kind == PointerEventKind.move) {
+                                        if (rta.pressed && !rta.dragging && !row.is-dir) {
+                                            if (rta.mouse-x - rta.drag-start-x > 8px || rta.drag-start-x - rta.mouse-x > 8px) {
+                                                rta.dragging = true;
+                                                keys.focus();
+                                                root.ctx-open = false;
+                                                root.row-drag-requested(row.path);
+                                            }
+                                        }
+                                    } else if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                                        if (!rta.dragging) {
+                                            keys.focus();
+                                            root.ctx-open = false;
+                                            root.select-row(row.path, event.modifiers.control, event.modifiers.shift);
+                                        }
+                                        rta.dragging = false;
                                     } else if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
                                         keys.focus();
                                         root.ctx-menu-requested(row.path, row.is-dir, rta.absolute-position.x + rta.mouse-x, rta.absolute-position.y + rta.mouse-y);
@@ -980,7 +1026,7 @@ export component AppWindow inherits Window {
         x: 118px;
         y: 26px;
         width: 170px;
-        height: 34px;
+        height: 60px;
         background: white;
         border-radius: 2px;
         border-width: 1px;
@@ -994,13 +1040,17 @@ export component AppWindow inherits Window {
             spacing: 1px;
             MenuItem {
                 label: "使用说明";
+                clicked => { root.menu-open = ""; root.help-requested(); }
+            }
+            MenuItem {
+                label: "关于 UnzipLite";
                 clicked => { root.menu-open = ""; root.about-requested(); }
             }
         }
     }
 
     // ---------- 遮罩：密码弹窗 / 同名冲突弹窗 / 提示弹窗 / 密码库 ----------
-    if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible : Rectangle {
+    if root.password-visible || root.info-visible || root.conflict-visible || root.vault-visible || root.about-visible : Rectangle {
         background: #00000077;
         width: 100%;
         height: 100%;
@@ -1024,15 +1074,24 @@ export component AppWindow inherits Window {
                 }
                 MonoLineEdit {
                     height: 36px;
-                    password: true;
+                    password: !root.password-show;
                     placeholder: "请输入密码";
                     text <=> root.password-input;
                     accepted(t) => { root.password-confirmed(t); }
                 }
-                MonoCheckBox {
-                    width: 220px;
-                    text: "保存到密码库";
-                    checked <=> root.password-remember;
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    MonoCheckBox {
+                        width: 96px;
+                        text: "显示密码";
+                        checked <=> root.password-show;
+                    }
+                    MonoCheckBox {
+                        width: 146px;
+                        text: "保存到密码库";
+                        checked <=> root.password-remember;
+                    }
                 }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
@@ -1128,11 +1187,71 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                 }
                 HorizontalLayout {
+                    spacing: 8px;
                     alignment: end;
+                    if root.info-open-folder-visible : MonoButton {
+                        width: 100px;
+                        text: "打开文件夹";
+                        clicked => { root.info-open-folder(); }
+                    }
                     MonoButton {
                         text: "知道了";
                         primary: true;
                         clicked => { root.info-closed(); }
+                    }
+                }
+            }
+        }
+
+        if root.about-visible : Rectangle {
+            width: 500px;
+            height: 360px;
+            background: white;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #e2e2e2;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text { text: "关于 UnzipLite"; font-size: 17px; font-weight: 600; color: #111111; }
+                Text { text: root.about-version; font-size: 12px; color: #555555; }
+                Text {
+                    text: "只解压，不创建压缩包。支持 ZIP、7Z、TAR、GZ、BZ2、XZ、ZST 和普通 RAR。";
+                    font-size: 13px;
+                    color: #333333;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: #ececec; }
+                Text { text: "加密 RAR 支持（可选）"; font-size: 14px; font-weight: 600; color: #111111; }
+                Text { text: root.about-unrar-status; font-size: 13px; color: #111111; wrap: word-wrap; }
+                Text {
+                    text: root.about-unrar-message;
+                    font-size: 12px;
+                    color: #555555;
+                    wrap: word-wrap;
+                    visible: root.about-unrar-message != "";
+                }
+                Text {
+                    text: "UnRAR 由 RARLAB 提供，只用于解压 RAR，按 UnRAR 许可使用；主程序不内置它。";
+                    font-size: 12px;
+                    color: #666666;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Rectangle { horizontal-stretch: 1; }
+                    MonoButton {
+                        width: 140px;
+                        text: root.about-unrar-button;
+                        primary: true;
+                        enabled: !root.about-unrar-busy;
+                        clicked => { root.about-download-unrar(); }
+                    }
+                    MonoButton {
+                        text: "关闭";
+                        clicked => { root.about-closed(); }
                     }
                 }
             }

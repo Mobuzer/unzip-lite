@@ -11,7 +11,7 @@ use zip::{ZipArchive, ZipReadOptions};
 use super::{
     corrupt, EntryInfo, ExtractOptions, ExtractSink, ExtractSummary, Progress, ProgressCallback,
 };
-use crate::encoding::{decode_zip_name, NameEncoding};
+use crate::encoding::{decode_zip_name_with, NameEncoding};
 use crate::error::UnzipError;
 
 fn map_zip_err(e: ZipError) -> UnzipError {
@@ -25,24 +25,27 @@ fn map_zip_err(e: ZipError) -> UnzipError {
     }
 }
 
-fn entry_name(raw: &[u8]) -> (String, Option<String>) {
-    let (name, enc) = decode_zip_name(raw);
+fn entry_name(raw: &[u8], forced: Option<NameEncoding>) -> (String, Option<String>) {
+    let (name, enc) = decode_zip_name_with(raw, forced);
     let name = name.replace('\\', "/");
-    let note = match enc {
-        NameEncoding::Gbk => Some("文件名按 GBK 解码".to_string()),
-        NameEncoding::Raw => Some("文件名编码无法识别".to_string()),
-        NameEncoding::Utf8 => None,
+    let note = match (forced, enc) {
+        (Some(NameEncoding::Gbk), _) => Some("文件名按 GBK 解码（手动）".to_string()),
+        (Some(NameEncoding::Utf8), _) => Some("文件名按 UTF-8 解码（手动）".to_string()),
+        (Some(NameEncoding::Raw), _) => Some("文件名按原始字节显示（手动）".to_string()),
+        (_, NameEncoding::Gbk) => Some("文件名按 GBK 解码".to_string()),
+        (_, NameEncoding::Raw) => Some("文件名编码无法识别".to_string()),
+        (_, NameEncoding::Utf8) => None,
     };
     (name, note)
 }
 
-pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
+pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<EntryInfo>, UnzipError> {
     let file = File::open(path)?;
     let zip = ZipArchive::new(file).map_err(map_zip_err)?;
     let mut out = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let entry = zip.by_index_data(i).map_err(map_zip_err)?;
-        let (name, note) = entry_name(entry.name_raw());
+        let (name, note) = entry_name(entry.name_raw(), name_encoding);
         out.push(EntryInfo {
             index: i,
             name,
@@ -74,7 +77,7 @@ pub fn extract(
             }
         }
         let entry = zip.by_index_data(i).map_err(map_zip_err)?;
-        let (name, _) = entry_name(entry.name_raw());
+        let (name, _) = entry_name(entry.name_raw(), opts.name_encoding);
         jobs.push((i, name, entry.is_dir()));
     }
     let files_total = jobs.iter().filter(|(_, _, is_dir)| !is_dir).count();

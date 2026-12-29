@@ -2,7 +2,8 @@
 
 slint::include_modules!();
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -13,11 +14,74 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use unzip_core::formats::{self, ConflictChoice, ExtractOptions, OverwritePolicy};
 use unzip_core::redact;
-use unzip_core::UnzipError;
+use unzip_core::{NameEncoding, UnzipError};
 
+mod unrar;
 mod vault;
 #[cfg(windows)]
+mod win_drag;
+#[cfg(windows)]
 mod win_drop;
+
+/// 用 Windows 默认关联程序打开文件（本地文件或已解压到临时目录的压缩包条目）。
+fn shell_open(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let op = wide("open");
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            Ok(())
+        } else {
+            Err("系统没有为这种文件关联默认程序，或文件无法打开".to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// 在资源管理器里打开一个文件夹。
+fn open_folder_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// 压缩包内文件预览用的临时目录：按压缩包路径稳定散列，避免每次换目录。
+fn preview_dir_for(archive: &Path) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    archive.hash(&mut h);
+    std::env::temp_dir()
+        .join("UnzipLite")
+        .join("preview")
+        .join(format!("{:016x}", h.finish()))
+}
 
 fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -240,6 +304,18 @@ fn breadcrumb_for(dir: &str) -> String {
 
 /// 判断一个本地文件是否是支持的压缩包（用于本机浏览时点击直接打开）。
 fn is_archive_file(p: &Path) -> bool {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    // 常见连续分卷：xxx.zip.001 / xxx.7z.001 / xxx.rar.001 等
+    if let Some(base) = name.strip_suffix(".001") {
+        const SPLIT_BASE: [&str; 17] = [
+            ".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz",
+            ".gz", ".bz2", ".xz", ".zst", ".tbz2", ".tbz", ".txz", ".tzst",
+        ];
+        return SPLIT_BASE.iter().any(|s| base.ends_with(s));
+    }
     let ext = p
         .extension()
         .and_then(|e| e.to_str())
@@ -568,6 +644,10 @@ enum Pending {
         dest: PathBuf,
         selected: Option<Vec<usize>>,
     },
+    OpenEntry {
+        archive: PathBuf,
+        entry: String,
+    },
 }
 
 /// 批量解压时密码弹窗回传的内容：密码 + 是否勾选了“保存到密码库”。
@@ -623,6 +703,10 @@ struct AppState {
     conflict_remember: Arc<Mutex<Option<ConflictChoice>>>,
     /// 批量解压时密码弹窗的回传通道（后台线程阻塞等待用户输入或取消）。
     batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
+    /// 提示弹窗里「打开文件夹」按钮对应的目录。
+    info_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// ZIP 文件名编码手动选择；None 表示自动识别。
+    name_encoding: Arc<Mutex<Option<NameEncoding>>>,
 }
 
 impl AppState {
@@ -652,6 +736,8 @@ impl AppState {
             conflict_reply: Arc::new(Mutex::new(None)),
             conflict_remember: Arc::new(Mutex::new(None)),
             batch_password_reply: Arc::new(Mutex::new(None)),
+            info_folder: Arc::new(Mutex::new(None)),
+            name_encoding: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -905,12 +991,131 @@ fn refresh_view(ui: &AppWindow, state: &AppState) {
     }
 }
 
+fn is_rar_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".rar") || name.ends_with(".rar.001")
+}
+
+/// 列出压缩包：RAR 且用户已安装可选 UnRAR 时走 UnRAR（支持加密 RAR），否则走内置引擎。
+fn list_archive_auto(
+    path: &Path,
+    password: Option<&str>,
+    encoding: Option<NameEncoding>,
+) -> Result<Vec<formats::EntryInfo>, UnzipError> {
+    if is_rar_path(path) {
+        if let Some(exe) = unrar::installed_path() {
+            return unrar::list_archive(&exe, path, password);
+        }
+    }
+    formats::list_with_encoding(path, password, encoding)
+}
+
+/// 解压压缩包：RAR 且用户已安装可选 UnRAR 时走 UnRAR，否则走内置引擎。
+fn extract_archive_auto(
+    path: &Path,
+    opts: &ExtractOptions,
+    entries: &[formats::EntryInfo],
+    progress: Option<&mut dyn FnMut(&formats::Progress) -> bool>,
+) -> Result<formats::ExtractSummary, UnzipError> {
+    if is_rar_path(path) {
+        if let Some(exe) = unrar::installed_path() {
+            return unrar::extract_archive(
+                &exe,
+                path,
+                opts.dest,
+                opts.password,
+                opts.overwrite,
+                opts.conflict_resolver,
+                opts.selected,
+                entries,
+                progress,
+            );
+        }
+    }
+    formats::extract(path, opts, progress)
+}
+
+fn is_zip_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".zip") || name.ends_with(".zip.001")
+}
+
+fn refresh_encoding_label(ui: &AppWindow, state: &AppState) {
+    let label = match *state.name_encoding.lock().unwrap() {
+        None => "文件名编码：自动",
+        Some(NameEncoding::Gbk) => "文件名编码：GBK",
+        Some(NameEncoding::Utf8) => "文件名编码：UTF-8",
+        Some(NameEncoding::Raw) => "文件名编码：原始",
+    };
+    ui.set_zip_encoding_label(label.into());
+}
+
 fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_title(title.into());
     ui.set_info_message(message.into());
+    ui.set_info_open_folder_visible(false);
     ui.set_info_visible(true);
     ui.set_password_visible(false);
     ui.set_vault_visible(false);
+    ui.set_about_visible(false);
+}
+
+fn show_info_with_folder(
+    ui: &AppWindow,
+    state: &AppState,
+    title: &str,
+    message: &str,
+    folder: &Path,
+) {
+    *state.info_folder.lock().unwrap() = Some(folder.to_path_buf());
+    show_info(ui, title, message);
+    ui.set_info_open_folder_visible(true);
+}
+
+/// 刷新「关于」窗口里的 UnRAR 状态与提示。
+fn update_about_ui(ui: &AppWindow, extra_message: &str) {
+    ui.set_about_version(
+        format!(
+            "版本 {} · GPL-3.0-only · 只解压，不创建压缩包",
+            env!("CARGO_PKG_VERSION")
+        )
+        .into(),
+    );
+    ui.set_about_unrar_busy(false);
+    match unrar::installed_path() {
+        Some(_) => {
+            ui.set_about_unrar_status("UnRAR 可选模块：已安装，可解压加密 RAR".into());
+            ui.set_about_unrar_button("重新下载".into());
+            ui.set_about_unrar_message(extra_message.into());
+        }
+        None => {
+            ui.set_about_unrar_status("UnRAR 可选模块：未安装".into());
+            ui.set_about_unrar_button("下载 UnRAR".into());
+            ui.set_about_unrar_message(
+                if extra_message.is_empty() {
+                    "加密的 RAR 需要这个可选模块。点击下方按钮从 RARLAB 官网下载并安装；不安装时程序不会调用它，普通压缩包照常使用。"
+                } else {
+                    extra_message
+                }
+                .into(),
+            );
+        }
+    }
+}
+
+fn open_about_dialog(ui: &AppWindow) {
+    update_about_ui(ui, "");
+    ui.set_info_visible(false);
+    ui.set_password_visible(false);
+    ui.set_conflict_visible(false);
+    ui.set_vault_visible(false);
+    ui.set_about_visible(true);
 }
 
 fn show_password_dialog(
@@ -924,11 +1129,13 @@ fn show_password_dialog(
     ui.set_password_title(title.into());
     ui.set_password_error(error.into());
     ui.set_password_input("".into());
+    ui.set_password_show(false);
     // 手动输入的新密码默认勾选“保存到密码库”，验证成功后便于以后自动尝试；用户可取消勾选。
     ui.set_password_remember(true);
     ui.set_password_visible(true);
     ui.set_info_visible(false);
     ui.set_vault_visible(false);
+    ui.set_about_visible(false);
 
     // 自动化自测：环境变量提供密码时直接代填，等价于用户输入后点“确定”。
     if let Ok(pw) = std::env::var("UNZIPLITE_SELFTEST_PASSWORD") {
@@ -965,6 +1172,9 @@ fn confirm_password(ui: &AppWindow, state: &AppState, pw: &str, remember: bool) 
             dest,
             selected,
         } => start_extract(ui, state, path, dest, selected),
+        Pending::OpenEntry { archive, entry } => {
+            start_open_archive_entry(ui, state, archive, entry)
+        }
     }
 }
 
@@ -978,6 +1188,8 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     ui.set_has_archive(true);
     ui.set_busy(true);
     ui.set_can_extract(false);
+    ui.set_zip_encoding_visible(is_zip_path(&path));
+    refresh_encoding_label(ui, state);
     ui.set_entries(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_tree(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_breadcrumb("正在读取…".into());
@@ -1003,11 +1215,12 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
     let remember = *state.password_remember.lock().unwrap();
     *state.password_remember.lock().unwrap() = false;
     let candidates = vault_candidates(state);
+    let manual_encoding = *state.name_encoding.lock().unwrap();
     println!("{}", redact::log_line("正在读取", Some(&path)));
     std::thread::spawn(move || {
         let mut used_pw = manual_pw.clone();
         let mut from_manual = manual_pw.is_some();
-        let mut result = formats::list(&path, manual_pw.as_deref());
+        let mut result = list_archive_auto(&path, manual_pw.as_deref(), manual_encoding);
         // 需要密码 / 密码不对时，先把密码库里的密码自动试一遍
         if matches!(
             result,
@@ -1024,7 +1237,7 @@ fn open_archive(ui: &AppWindow, state: &AppState, path: PathBuf) {
                 if manual_pw.as_deref() == Some(cand.as_str()) {
                     continue;
                 }
-                match formats::list(&path, Some(&cand)) {
+                match list_archive_auto(&path, Some(&cand), manual_encoding) {
                     Ok(entries) => {
                         result = Ok(entries);
                         used_pw = Some(cand);
@@ -1106,6 +1319,7 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
     ui.set_breadcrumb("未打开压缩包".into());
     ui.set_empty_text("点击右上角「打开压缩包」，或把压缩包拖进窗口".into());
     ui.set_can_go_up(false);
+    ui.set_zip_encoding_visible(false);
     match e {
         UnzipError::PasswordRequired => {
             ui.set_has_archive(false);
@@ -1129,7 +1343,7 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
             show_info(
                 ui,
                 "无法打开加密的 RAR",
-                "当前版本的内置开源引擎还不能解加密的 RAR 压缩包。\n\n可以先用其他解压软件解压它，后续版本会提供可选的 RAR 支持。",
+                "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：请点右上角「关于」→「下载 UnRAR」安装后再试；不安装时程序不会调用它。",
             );
         }
         other => {
@@ -1137,6 +1351,140 @@ fn handle_open_error(ui: &AppWindow, state: &AppState, path: PathBuf, e: UnzipEr
             ui.set_status_text(format!("打开失败：{other}").into());
             show_info(ui, "打开失败", &format!("{other}"));
         }
+    }
+}
+
+/// 把列表中的文件作为 CF_HDROP 拖到资源管理器。
+#[cfg(windows)]
+fn handle_row_drag(ui: &AppWindow, state: &AppState, path: &str) {
+    if *state.local_mode.lock().unwrap() {
+        let multi = state.multi_selected.lock().unwrap().clone();
+        let row_selected = multi.iter().any(|s| s == path);
+        let mut paths: Vec<PathBuf> = if row_selected {
+            multi
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect()
+        } else {
+            vec![PathBuf::from(path)]
+        };
+        paths.retain(|p| p.exists());
+        if paths.is_empty() {
+            return;
+        }
+        if let Err(e) = win_drag::start_drag(&paths) {
+            ui.set_status_text(format!("拖动失败：{e}").into());
+            show_info(ui, "拖动失败", &e);
+        }
+        return;
+    }
+
+    let Some(archive) = state.archive.lock().unwrap().clone() else {
+        return;
+    };
+    let multi = state.multi_selected.lock().unwrap().clone();
+    let selected_names: Vec<String> = state
+        .selected
+        .lock()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect();
+    let entries = state.entries_all.lock().unwrap().clone();
+    let row_is_selected =
+        selected_names.iter().any(|s| s == path) || multi.iter().any(|s| s == path);
+    let mut names: Vec<String> = if row_is_selected {
+        let mut list = multi;
+        if let Some(primary) = state.selected.lock().unwrap().clone() {
+            if !list.contains(&primary) {
+                list.push(primary);
+            }
+        }
+        list
+    } else {
+        vec![path.to_string()]
+    };
+    names.retain(|n| {
+        entries
+            .iter()
+            .any(|e| !e.is_dir && normalize_entry_name(&e.name) == *n)
+    });
+    if names.is_empty() {
+        return;
+    }
+    let indices: Vec<usize> = entries
+        .iter()
+        .filter(|e| !e.is_dir && names.iter().any(|n| normalize_entry_name(&e.name) == *n))
+        .map(|e| e.index)
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+
+    let dest = preview_dir_for(&archive);
+    if let Err(e) = std::fs::create_dir_all(&dest) {
+        show_info(ui, "拖动失败", &format!("无法创建临时目录：{e}"));
+        return;
+    }
+    let encoding = *state.name_encoding.lock().unwrap();
+    let manual = state.password.lock().unwrap().clone();
+    let mut candidates = vault_candidates(state);
+    if let Some(pw) = manual.clone() {
+        if !pw.is_empty() {
+            candidates.retain(|c| c != &pw);
+            candidates.insert(0, pw);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(String::new());
+    }
+    ui.set_busy(true);
+    ui.set_status_text("正在准备拖出的文件…".into());
+    let mut extracted = false;
+    let mut last_err: Option<UnzipError> = None;
+    for cand in &candidates {
+        let mut opts = ExtractOptions::new(&dest);
+        opts.overwrite = OverwritePolicy::Overwrite;
+        opts.selected = Some(&indices);
+        opts.password = if cand.is_empty() { None } else { Some(cand.as_str()) };
+        opts.name_encoding = encoding;
+        match extract_archive_auto(&archive, &opts, &entries, None) {
+            Ok(_) => {
+                extracted = true;
+                break;
+            }
+            Err(e @ UnzipError::PasswordRequired) | Err(e @ UnzipError::WrongPassword) => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    ui.set_busy(false);
+    ui.set_progress(0.0);
+    if !extracted {
+        ui.set_status_text("拖出失败".into());
+        match last_err {
+            Some(UnzipError::PasswordRequired) | Some(UnzipError::WrongPassword) => show_info(
+                ui,
+                "这个文件需要密码",
+                "请先双击这个文件并输入一次正确密码，再把它拖到资源管理器。",
+            ),
+            Some(e) => show_info(ui, "拖动失败", &format!("准备文件失败：{e}")),
+            None => {}
+        }
+        return;
+    }
+    let paths: Vec<PathBuf> = names.iter().map(|n| dest.join(n)).collect();
+    ui.set_status_text("松开鼠标即可放到资源管理器".into());
+    if let Err(e) = win_drag::start_drag(&paths) {
+        ui.set_status_text(format!("拖动失败：{e}").into());
+        show_info(ui, "拖动失败", &e);
+    } else {
+        ui.set_status_text("已拖出文件".into());
     }
 }
 
@@ -1371,13 +1719,29 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
             record_location(state);
             *state.password.lock().unwrap() = None;
             *state.auto_dest.lock().unwrap() = None;
+            *state.name_encoding.lock().unwrap() = None;
             *state.archive.lock().unwrap() = Some(p.clone());
             open_archive(ui, state, p);
+        } else if !is_dir && p.is_file() {
+            // 本机普通文件：用系统默认程序打开
+            match shell_open(&p) {
+                Ok(()) => {
+                    ui.set_status_text(format!("已用默认程序打开：{}", redact::file_label(&p)).into());
+                }
+                Err(e) => {
+                    ui.set_status_text("打不开这个文件".into());
+                    show_info(ui, "打不开文件", &format!("{}\n\n{e}", p.display()));
+                }
+            }
         }
         return;
     }
-    // 压缩包模式：只进入文件夹；对普通文件不做处理
+    // 压缩包模式：文件解压到临时目录后用默认程序打开；文件夹进入浏览
     if !is_dir {
+        let Some(archive) = state.archive.lock().unwrap().clone() else {
+            return;
+        };
+        start_open_archive_entry(ui, state, archive, normalize_entry_name(raw));
         return;
     }
     if *state.current_dir.lock().unwrap() == raw {
@@ -1389,6 +1753,144 @@ fn open_entry(ui: &AppWindow, state: &AppState, raw: &str, is_dir: bool) {
     clear_selected(&state);
     ui.set_search_text("".into());
     refresh_view(ui, state);
+}
+
+/// 双击压缩包里的普通文件：解压该条目到临时目录，再用系统默认程序打开。
+fn start_open_archive_entry(
+    ui: &AppWindow,
+    state: &AppState,
+    archive: PathBuf,
+    entry_name: String,
+) {
+    let index = {
+        let entries = state.entries_all.lock().unwrap();
+        entries
+            .iter()
+            .find(|e| normalize_entry_name(&e.name) == entry_name)
+            .map(|e| e.index)
+    };
+    let Some(index) = index else {
+        ui.set_status_text("找不到要打开的文件".into());
+        return;
+    };
+    let dest = preview_dir_for(&archive);
+    if let Err(e) = std::fs::create_dir_all(&dest) {
+        show_info(ui, "打不开文件", &format!("无法创建临时目录：{e}"));
+        return;
+    }
+    ui.set_busy(true);
+    ui.set_progress(0.0);
+    ui.set_status_text(format!("正在打开：{entry_name}").into());
+
+    let weak = ui.as_weak();
+    let state2 = state.clone();
+    let manual_pw = state.password.lock().unwrap().clone();
+    let remember_pw = *state.password_remember.lock().unwrap();
+    *state.password_remember.lock().unwrap() = false;
+    let candidates = vault_candidates(state);
+    let encoding = *state.name_encoding.lock().unwrap();
+    let entries_snapshot = state.entries_all.lock().unwrap().clone();
+    std::thread::spawn(move || {
+        let mut tries: Vec<(Option<String>, bool)> = vec![(manual_pw.clone(), manual_pw.is_some())];
+        for cand in candidates {
+            if manual_pw.as_deref() != Some(cand.as_str()) && !cand.is_empty() {
+                tries.push((Some(cand), false));
+            }
+        }
+        let mut result: Result<formats::ExtractSummary, UnzipError> = Err(UnzipError::Cancelled);
+        let mut used_pw: Option<String> = None;
+        let mut from_manual = false;
+        let picked = [index];
+        for (i, (cand, is_manual)) in tries.iter().enumerate() {
+            let mut opts = ExtractOptions::new(&dest);
+            opts.overwrite = OverwritePolicy::Overwrite;
+            opts.password = cand.as_deref();
+            opts.selected = Some(&picked);
+            opts.name_encoding = encoding;
+            match extract_archive_auto(&archive, &opts, &entries_snapshot, None) {
+                Ok(s) => {
+                    result = Ok(s);
+                    used_pw = cand.clone();
+                    from_manual = *is_manual;
+                    break;
+                }
+                Err(e @ UnzipError::PasswordRequired | e @ UnzipError::WrongPassword) => {
+                    used_pw = None;
+                    if i + 1 == tries.len() {
+                        result = Err(if manual_pw.is_none() {
+                            UnzipError::PasswordRequired
+                        } else {
+                            e
+                        });
+                        break;
+                    }
+                    result = Err(e);
+                }
+                Err(e) => {
+                    used_pw = None;
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if let (Ok(_), Some(pw)) = (&result, &used_pw) {
+            if !pw.is_empty() {
+                record_used_password(&state2, &archive, pw);
+                if from_manual && remember_pw {
+                    save_password(&state2, &archive, pw);
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_busy(false);
+            match result {
+                Ok(_) => {
+                    ui.set_status_text(format!("已打开：{entry_name}").into());
+                    let target = dest.join(&entry_name);
+                    if let Err(e) = shell_open(&target) {
+                        show_info(
+                            &ui,
+                            "打不开文件",
+                            &format!("文件已解到临时目录，但系统无法用默认程序打开：\n{}\n\n{e}", target.display()),
+                        );
+                    }
+                }
+                Err(UnzipError::PasswordRequired) => {
+                    *state2.password.lock().unwrap() = None;
+                    ui.set_status_text("这个文件需要密码".into());
+                    show_password_dialog(
+                        &ui,
+                        &state2,
+                        Pending::OpenEntry {
+                            archive,
+                            entry: entry_name,
+                        },
+                        "这个文件需要密码",
+                        "",
+                    );
+                }
+                Err(UnzipError::WrongPassword) => {
+                    *state2.password.lock().unwrap() = None;
+                    ui.set_status_text("密码不对，请重新输入".into());
+                    show_password_dialog(
+                        &ui,
+                        &state2,
+                        Pending::OpenEntry {
+                            archive,
+                            entry: entry_name,
+                        },
+                        "这个文件需要密码",
+                        "密码不对，请重新输入",
+                    );
+                }
+                Err(e) => {
+                    ui.set_status_text(format!("打不开文件：{e}").into());
+                    show_info(&ui, "打不开文件", &format!("{e}"));
+                }
+            }
+        });
+    });
 }
 
 /// 返回上一级（工具栏、←、Backspace 共用）。
@@ -1620,7 +2122,6 @@ fn start_extract(
     let state2 = state.clone();
     let cancel = state_cancel(state);
     cancel.store(false, Ordering::Relaxed);
-    *state.conflict_remember.lock().unwrap() = None;
     *state.conflict_reply.lock().unwrap() = None;
     *state.batch_password_reply.lock().unwrap() = None;
     ui.set_conflict_visible(false);
@@ -1628,6 +2129,8 @@ fn start_extract(
     let remember_pw = *state.password_remember.lock().unwrap();
     *state.password_remember.lock().unwrap() = false;
     let candidates = vault_candidates(state);
+    let encoding = *state.name_encoding.lock().unwrap();
+    let entries_snapshot = state.entries_all.lock().unwrap().clone();
     println!("{}", redact::log_line("开始解压", Some(&archive)));
 
     std::thread::spawn(move || {
@@ -1666,6 +2169,7 @@ fn start_extract(
             opts.overwrite = OverwritePolicy::Ask;
             opts.password = cand.as_deref();
             opts.conflict_resolver = Some(&conflict_resolver);
+            opts.name_encoding = encoding;
             if let Some(sel) = selected.as_deref() {
                 opts.selected = Some(sel);
             }
@@ -1696,7 +2200,7 @@ fn start_extract(
                 }
                 true
             };
-            let r = formats::extract(&archive, &opts, Some(&mut cb));
+            let r = extract_archive_auto(&archive, &opts, &entries_snapshot, Some(&mut cb));
             match r {
                 Ok(s) => {
                     result = Ok(s);
@@ -1784,7 +2288,7 @@ fn handle_extract_result(
             if s.files_skipped > 0 {
                 msg.push_str(&format!("\n\n另有 {} 个条目被跳过。", s.files_skipped));
             }
-            show_info(ui, "解压完成", &msg);
+            show_info_with_folder(ui, state, "解压完成", &msg, &dest);
         }
         Err(UnzipError::PasswordRequired) => {
             *state.password.lock().unwrap() = None;
@@ -1823,7 +2327,7 @@ fn handle_extract_result(
             show_info(
                 ui,
                 "无法解压加密的 RAR",
-                "当前版本的内置开源引擎还不能解加密的 RAR 压缩包。\n\n可以先用其他解压软件解压它，后续版本会提供可选的 RAR 支持。",
+                "当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：请点右上角「关于」→「下载 UnRAR」安装后再试；不安装时程序不会调用它。",
             );
         }
         Err(UnzipError::Cancelled) => {
@@ -1865,11 +2369,13 @@ fn ask_batch_password(
             ui.set_password_title(format!("「{label}」需要密码").into());
             ui.set_password_error(error.into());
             ui.set_password_input("".into());
+            ui.set_password_show(false);
             // 手动输入的密码默认勾选保存，验证成功后写入密码库，下次自动尝试
             ui.set_password_remember(true);
             ui.set_password_visible(true);
             ui.set_info_visible(false);
             ui.set_conflict_visible(false);
+            ui.set_about_visible(false);
         }
     });
     if posted.is_err() {
@@ -1896,9 +2402,11 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
     let state2 = state.clone();
     let cancel = state_cancel(state);
     cancel.store(false, Ordering::Relaxed);
-    *state.conflict_remember.lock().unwrap() = None;
     *state.conflict_reply.lock().unwrap() = None;
     *state.batch_password_reply.lock().unwrap() = None;
+
+    let state_ui = state.clone();
+    let encoding = *state.name_encoding.lock().unwrap();
 
     std::thread::spawn(move || {
         let conflict_resolver = make_conflict_resolver(
@@ -1915,8 +2423,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 cancelled = true;
                 break;
             }
-            // 每个压缩包单独计算“记住的选择”，避免上一个包的选择影响下一个包
-            *state2.conflict_remember.lock().unwrap() = None;
+            // 沿用用户勾选过的“后面都这样处理”，跨压缩包保持；没有记住时正常逐项询问
             *state2.conflict_reply.lock().unwrap() = None;
             let name = item
                 .archive
@@ -1953,6 +2460,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 opts.overwrite = OverwritePolicy::Ask;
                 opts.conflict_resolver = Some(&conflict_resolver);
                 opts.password = password.as_deref();
+                opts.name_encoding = encoding;
                 let mut last_update = Instant::now() - Duration::from_secs(1);
                 let weak_progress = weak.clone();
                 let cancel_cb = cancel.clone();
@@ -1983,7 +2491,17 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     }
                     true
                 };
-                let result = formats::extract(&item.archive, &opts, Some(&mut cb));
+                let result = if is_rar_path(&item.archive) && unrar::installed_path().is_some() {
+                    // 批量列表里的每个压缩包内容不同，RAR 走 UnRAR 时按当前包重新取条目
+                    match list_archive_auto(&item.archive, password.as_deref(), encoding) {
+                        Ok(entries) => {
+                            extract_archive_auto(&item.archive, &opts, &entries, Some(&mut cb))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    formats::extract(&item.archive, &opts, Some(&mut cb))
+                };
                 let need_password = matches!(
                     &result,
                     Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword)
@@ -2091,7 +2609,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                         UnzipError::PasswordRequired | UnzipError::WrongPassword => {
                             "密码不正确，已跳过".to_string()
                         }
-                        UnzipError::RarEncrypted => "加密的 RAR 暂不支持".to_string(),
+                        UnzipError::RarEncrypted => "加密的 RAR 需要先在「关于」里下载 UnRAR 模块".to_string(),
                         UnzipError::Conflict(_) => "有同名文件未处理".to_string(),
                         other => other.to_string(),
                     };
@@ -2102,6 +2620,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
 
         let handled = ok_items.len() + fail_items.len();
         let remaining = total.saturating_sub(handled);
+        let open_dir = common_parent_dir(&items).or_else(|| items.first().map(|it| it.dest.clone()));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
@@ -2160,7 +2679,11 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
             } else {
                 ui.set_progress(1.0);
             }
-            show_info(&ui, title, &msg);
+            if let Some(dir) = open_dir.as_deref() {
+                show_info_with_folder(&ui, &state_ui, title, &msg, dir);
+            } else {
+                show_info(&ui, title, &msg);
+            }
         });
     });
 }
@@ -2390,6 +2913,21 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_info_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_info_visible(false);
+                ui.set_info_open_folder_visible(false);
+            }
+        });
+    }
+    // 解压完成弹窗里的「打开文件夹」
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_info_open_folder(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let dir = state.info_folder.lock().unwrap().clone();
+            if let Some(dir) = dir {
+                open_folder_in_explorer(&dir);
+                ui.set_info_visible(false);
+                ui.set_info_open_folder_visible(false);
             }
         });
     }
@@ -2424,6 +2962,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_info_visible(false);
             ui.set_password_visible(false);
             ui.set_conflict_visible(false);
+            ui.set_about_visible(false);
             ui.set_vault_visible(true);
         });
     }
@@ -2568,6 +3107,20 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_open_row(move |path, is_dir| {
             let Some(ui) = ui_weak.upgrade() else { return };
             open_entry(&ui, &state, path.as_str(), is_dir);
+        });
+    }
+    // 从列表把文件拖到资源管理器：本机文件直接拖；压缩包内条目先解到临时目录再拖
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_row_drag_requested(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            #[cfg(windows)]
+            handle_row_drag(&ui, &state, path.as_str());
+            #[cfg(not(windows))]
+            {
+                let _ = (&ui, &state, path);
+            }
         });
     }
     // 右键菜单：点中条目/空白处时组装并显示
@@ -2958,20 +3511,37 @@ fn main() -> Result<(), slint::PlatformError> {
                 show_info(&ui, "所选项目信息", &msg);
                 return;
             }
-            show_info(
-                &ui,
-                "关于 UnzipLite",
-                &format!(
-                    "UnzipLite {}\n开源解压工具 · GPL-3.0\n\n只解压，不创建压缩包。\n支持 ZIP、7Z、TAR、GZ、BZ2、XZ、ZST 和普通 RAR。",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            );
+            open_about_dialog(&ui);
+        });
+    }
+    // ZIP 文件名编码手动切换：自动 → GBK → UTF-8 → 原始字节 → 自动
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_encoding_cycle_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if *state.local_mode.lock().unwrap() {
+                return;
+            }
+            {
+                let mut enc = state.name_encoding.lock().unwrap();
+                *enc = match *enc {
+                    None => Some(NameEncoding::Gbk),
+                    Some(NameEncoding::Gbk) => Some(NameEncoding::Utf8),
+                    Some(NameEncoding::Utf8) => Some(NameEncoding::Raw),
+                    Some(NameEncoding::Raw) => None,
+                };
+            }
+            refresh_encoding_label(&ui, &state);
+            if let Some(archive) = state.archive.lock().unwrap().clone() {
+                open_archive(&ui, &state, archive);
+            }
         });
     }
     // 菜单：使用说明
     {
         let ui_weak = ui.as_weak();
-        ui.on_about_requested(move || {
+        ui.on_help_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             show_info(
                 &ui,
@@ -2979,12 +3549,65 @@ fn main() -> Result<(), slint::PlatformError> {
                 "1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包。\n\
                  2. 顶部路径栏的每一段都可以点击，直接跳到那一级。\n\
                  3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置。\n\
-                 4. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
-                 5. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。\n\
-                 6. 也支持在资源管理器里右键压缩包直接解压。\n\
-                 7. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。批量解压遇到加密包会弹密码框，点取消只跳过当前包。\n\
-                 8. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；在密码框里勾选「保存到密码库」，密码验证正确后会加密保存在本机，可在密码库里复制或删除。",
+                 4. 双击压缩包里的普通文件，会先解到临时目录再用系统默认程序打开；本机普通文件同样双击即可打开。\n\
+                 5. 只想解压其中几个：列表里按住 Ctrl 点选多个，或按住 Shift 连选一段，右键选「解压所选…」。\n\
+                 6. 默认解压到单独的文件夹；需要放在当前目录时取消勾选即可。解压完成弹窗可点「打开文件夹」。\n\
+                 7. ZIP 文件名如果是中文乱码，可点击压缩包信息栏里的「文件名编码」按钮切换自动 / GBK / UTF-8。\n\
+                 8. 批量解压：在资源管理器里选中多个压缩包，右键「发送到」→「解压到单独文件夹 (UnzipLite)」；也可以在程序里选中多个压缩包后右键「批量解压所选…」。\n\
+                 9. 加密 RAR：在「关于」窗口点击「下载 UnRAR」安装可选模块后即可解压；不安装时程序不会调用它。\n\
+                 10. 密码库：工具栏点「密码库」可查看本次用过的密码（关闭程序后清空）和已保存的密码；密码框里可勾选「显示密码」「保存到密码库」。",
             );
+        });
+    }
+    // 菜单：关于 UnzipLite（含 UnRAR 可选模块下载）
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_about_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            open_about_dialog(&ui);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_about_closed(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_about_visible(false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_about_download_unrar(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.get_about_unrar_busy() {
+                return;
+            }
+            ui.set_about_unrar_busy(true);
+            ui.set_about_unrar_button("正在下载…".into());
+            ui.set_about_unrar_message(
+                "正在从 RARLAB 官网下载并解包 UnRAR，请稍候…".into(),
+            );
+            ui.set_status_text("正在下载 UnRAR 可选模块…".into());
+            let weak2 = ui.as_weak();
+            std::thread::spawn(move || {
+                let res = unrar::download_and_install();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak2.upgrade() else { return };
+                    match res {
+                        Ok(_) => {
+                            update_about_ui(
+                                &ui,
+                                "UnRAR 安装完成，现在可以解压加密 RAR 了。",
+                            );
+                            ui.set_status_text("UnRAR 可选模块已安装".into());
+                        }
+                        Err(e) => {
+                            update_about_ui(&ui, &format!("安装失败：{e}"));
+                            ui.set_status_text("UnRAR 下载失败".into());
+                        }
+                    }
+                });
+            });
         });
     }
 

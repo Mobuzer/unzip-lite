@@ -8,8 +8,103 @@ pub mod zip_fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::encoding::NameEncoding;
 use crate::error::UnzipError;
 use crate::safety;
+
+/// 分卷 .001 拼接后的临时文件：操作结束后自动清理。
+struct SplitVolume {
+    path: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+impl Drop for SplitVolume {
+    fn drop(&mut self) {
+        if let Some(t) = &self.temp {
+            let _ = std::fs::remove_file(t);
+        }
+    }
+}
+
+/// 判断是否是普通的分卷 `.001` 文件，并把同目录的 `.002/.003…` 拼成临时完整文件。
+fn resolve_split_volume(path: &Path) -> Result<SplitVolume, UnzipError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".001") {
+        return Ok(SplitVolume {
+            path: path.to_path_buf(),
+            temp: None,
+        });
+    }
+    let base_name = &name[..name.len() - 4];
+    if base_name.is_empty() {
+        return Ok(SplitVolume {
+            path: path.to_path_buf(),
+            temp: None,
+        });
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(SplitVolume {
+            path: path.to_path_buf(),
+            temp: None,
+        });
+    };
+    // 仅在去掉 .001 后确实像支持的压缩包时才拼接，避免误处理普通数据分卷。
+    let base_lower = base_name.to_ascii_lowercase();
+    const SUPPORTED: [&str; 12] = [
+        ".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".tbz2",
+        ".txz",
+    ];
+    if !SUPPORTED.iter().any(|s| base_lower.ends_with(s)) {
+        return Ok(SplitVolume {
+            path: path.to_path_buf(),
+            temp: None,
+        });
+    }
+    // 临时文件保留原（复合）后缀，方便 detect_format 识别。
+    const COMPOUND: [&str; 4] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+    let suffix = COMPOUND
+        .iter()
+        .find(|s| base_lower.ends_with(*s))
+        .map(|s| s.trim_start_matches('.').to_string())
+        .or_else(|| base_name.rsplit_once('.').map(|(_, ext)| ext.to_string()))
+        .unwrap_or_else(|| "bin".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ext_owned = suffix;
+    let temp = std::env::temp_dir().join(format!(
+        "unziplite_split_{}_{}.{}",
+        std::process::id(),
+        stamp,
+        ext_owned
+    ));
+    let mut out = std::fs::File::create(&temp)?;
+    let mut n = 1u32;
+    loop {
+        let part = parent.join(format!("{base_name}.{n:03}"));
+        if !part.is_file() {
+            break;
+        }
+        let mut f = std::fs::File::open(&part)?;
+        std::io::copy(&mut f, &mut out)?;
+        n += 1;
+    }
+    if n == 1 {
+        let _ = std::fs::remove_file(&temp);
+        return Err(UnzipError::Other(format!(
+            "找不到分卷文件：缺少 {base_name}.002"
+        )));
+    }
+    Ok(SplitVolume {
+        path: temp.clone(),
+        temp: Some(temp),
+    })
+}
 
 /// 支持的格式（首版只解压，不创建压缩包）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +222,8 @@ pub struct ExtractOptions<'a> {
     /// 可选：当 `overwrite` 为 [`OverwritePolicy::Ask`] 且遇到同名文件时，
     /// 逐次询问用户怎么处理；为 `None` 时直接返回 [`UnzipError::Conflict`]。
     pub conflict_resolver: Option<&'a dyn Fn(&str) -> ConflictChoice>,
+    /// ZIP 文件名编码；`None` 表示自动识别 UTF-8 / GBK。
+    pub name_encoding: Option<NameEncoding>,
 }
 
 impl<'a> ExtractOptions<'a> {
@@ -137,6 +234,7 @@ impl<'a> ExtractOptions<'a> {
             overwrite: OverwritePolicy::Ask,
             selected: None,
             conflict_resolver: None,
+            name_encoding: None,
         }
     }
 }
@@ -162,14 +260,24 @@ pub type ProgressCallback<'a> = &'a mut dyn FnMut(&Progress) -> bool;
 
 /// 列出压缩包内容。
 pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<EntryInfo>, UnzipError> {
-    match detect_format(path)? {
-        Format::Zip => zip_fmt::list(path),
-        Format::SevenZ => sevenz_fmt::list(path, password),
-        Format::Rar => rar_fmt::list(path),
+    list_with_encoding(path, password, None)
+}
+
+/// 列出压缩包内容；`name_encoding` 仅对 ZIP 生效，用于手动切换中文文件名编码。
+pub fn list_with_encoding(
+    path: &Path,
+    password: Option<&str>,
+    name_encoding: Option<NameEncoding>,
+) -> Result<Vec<EntryInfo>, UnzipError> {
+    let resolved = resolve_split_volume(path)?;
+    match detect_format(&resolved.path)? {
+        Format::Zip => zip_fmt::list(&resolved.path, name_encoding),
+        Format::SevenZ => sevenz_fmt::list(&resolved.path, password),
+        Format::Rar => rar_fmt::list(&resolved.path),
         Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst => {
-            tar_fmt::list(path)
+            tar_fmt::list(&resolved.path)
         }
-        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => tar_fmt::list_single(path),
+        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => tar_fmt::list_single(&resolved.path),
     }
 }
 
@@ -185,15 +293,16 @@ pub fn extract(
         None => &mut noop,
     };
     std::fs::create_dir_all(opts.dest)?;
-    match detect_format(path)? {
-        Format::Zip => zip_fmt::extract(path, opts, progress),
-        Format::SevenZ => sevenz_fmt::extract(path, opts, progress),
-        Format::Rar => rar_fmt::extract(path, opts, progress),
+    let resolved = resolve_split_volume(path)?;
+    match detect_format(&resolved.path)? {
+        Format::Zip => zip_fmt::extract(&resolved.path, opts, progress),
+        Format::SevenZ => sevenz_fmt::extract(&resolved.path, opts, progress),
+        Format::Rar => rar_fmt::extract(&resolved.path, opts, progress),
         Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst => {
-            tar_fmt::extract(path, opts, progress)
+            tar_fmt::extract(&resolved.path, opts, progress)
         }
         Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => {
-            tar_fmt::extract_single(path, opts, progress)
+            tar_fmt::extract_single(&resolved.path, opts, progress)
         }
     }
 }

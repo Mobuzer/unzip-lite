@@ -5043,12 +5043,15 @@ dependencies = [
 name = "unzip-lite"
 version = "0.5.19"
 dependencies = [
+ "encoding_rs",
  "log",
  "raw-window-handle",
  "rfd",
  "slint",
  "slint-build",
  "unzip-core",
+ "windows",
+ "windows-core",
  "windows-sys 0.59.0",
 ]
 
