@@ -2206,18 +2206,18 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
-                    MonoButton {
-                        text: "刷新";
-                        width: 64px;
-                        clicked => { root.today-refresh-requested(); }
-                    }
+                    Rectangle { horizontal-stretch: 1; }
                     Text {
                         text: "双击压缩包可直接打开";
                         font-size: 11px;
                         color: #888888;
                         vertical-alignment: center;
                     }
-                    Rectangle { horizontal-stretch: 1; }
+                    MonoButton {
+                        text: "刷新";
+                        width: 64px;
+                        clicked => { root.today-refresh-requested(); }
+                    }
                     MonoButton {
                         text: "关闭";
                         primary: true;
