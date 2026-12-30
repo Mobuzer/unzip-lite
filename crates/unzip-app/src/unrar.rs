@@ -43,24 +43,144 @@ pub fn installed_path() -> Option<PathBuf> {
 }
 
 
-/// 从 RARLAB 官方下载 Windows x64 UnRAR 安装包（自解压包），抽出 UnRAR.exe 和许可声明。
+/// 解析 `UnRAR 7.30 x64 freeware` 这样的首行版本输出，返回 `7.30`。
+fn parse_version(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("UNRAR ") {
+            let v = rest.split_whitespace().next()?;
+            if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn exe_version(exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    let text = format!(
+        "{}\n{}",
+        decode_output(&out.stdout),
+        decode_output(&out.stderr)
+    );
+    parse_version(&text)
+}
+
+/// 返回已安装 UnRAR 的版本号（例如 `7.30`）；未安装或读取失败时返回 None。
+pub fn installed_version() -> Option<String> {
+    installed_path().and_then(|p| exe_version(&p))
+}
+
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+}
+
+/// 比较两个 UnRAR 版本号：a 比 b 新返回正数，相同返回 0，更旧返回负数。
+fn compare_versions(a: &str, b: &str) -> i32 {
+    let av = version_parts(a);
+    let bv = version_parts(b);
+    for i in 0..av.len().max(bv.len()) {
+        let x = av.get(i).copied().unwrap_or(0);
+        let y = bv.get(i).copied().unwrap_or(0);
+        if x != y {
+            return if x > y { 1 } else { -1 };
+        }
+    }
+    0
+}
+
+#[derive(Debug)]
+pub enum UnrarUpdate {
+    /// 原先未安装，本次从 RARLAB 官方地址下载并安装成功。
+    Installed { version: String },
+    /// 从 RARLAB 官方地址下载到更新版本并已升级。
+    Updated { from: String, to: String },
+    /// 官方最新版本与当前已安装版本相同。
+    UpToDate { version: String },
+}
+
+/// 从 RARLAB 官方地址下载 Windows x64 UnRAR 安装包（自解压包），抽出 UnRAR.exe 和许可声明。
+/// 保留给测试与旧调用；界面上的按钮现在走 `check_and_update_official`。
+#[allow(dead_code)]
 pub fn download_and_install() -> Result<PathBuf, String> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let work = std::env::temp_dir().join(format!(
-        "UnzipLite_unrar_{}_{}",
-        std::process::id(),
-        stamp
-    ));
+    let work = temp_work_dir();
     fs::create_dir_all(&work).map_err(|e| crate::trf!("无法创建临时目录：{e}"))?;
-    let result = download_and_install_inner(&work);
+    let result = (|| {
+        let pkg = download_package(&work)?;
+        install_extracted(&pkg.exe_src, &pkg.license_src)
+    })();
     let _ = fs::remove_dir_all(&work);
     result
 }
 
-fn download_and_install_inner(work: &Path) -> Result<PathBuf, String> {
+/// 检查并跟随 RARLAB 官方地址升级 UnRAR：每次都从官方地址取最新安装包并比对版本；
+/// 有新版本才替换，已是最新则不改动现有文件。
+pub fn check_and_update_official() -> Result<UnrarUpdate, String> {
+    let work = temp_work_dir();
+    fs::create_dir_all(&work).map_err(|e| crate::trf!("无法创建临时目录：{e}"))?;
+    let result = (|| {
+        let pkg = download_package(&work)?;
+        let new_ver = pkg.version.clone();
+        match installed_path() {
+            Some(old_exe) => {
+                let old_ver = exe_version(&old_exe);
+                if let (Some(old), Some(new)) = (&old_ver, &new_ver) {
+                    if compare_versions(new, old) <= 0 {
+                        return Ok(UnrarUpdate::UpToDate {
+                            version: old.clone(),
+                        });
+                    }
+                }
+                install_extracted(&pkg.exe_src, &pkg.license_src)?;
+                Ok(UnrarUpdate::Updated {
+                    from: old_ver.unwrap_or_default(),
+                    to: new_ver.unwrap_or_default(),
+                })
+            }
+            None => {
+                install_extracted(&pkg.exe_src, &pkg.license_src)?;
+                Ok(UnrarUpdate::Installed {
+                    version: new_ver.unwrap_or_default(),
+                })
+            }
+        }
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn temp_work_dir() -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "UnzipLite_unrar_{}_{}",
+        std::process::id(),
+        stamp
+    ))
+}
+
+struct DownloadedUnrar {
+    exe_src: PathBuf,
+    license_src: PathBuf,
+    version: Option<String>,
+}
+
+fn download_package(work: &Path) -> Result<DownloadedUnrar, String> {
     let url = std::env::var("UNZIPLITE_UNRAR_DOWNLOAD_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -143,18 +263,26 @@ fn download_and_install_inner(work: &Path) -> Result<PathBuf, String> {
     if meta.len() < 100_000 {
         return Err(crate::i18n::tr("解出的 UnRAR.exe 不完整，已取消安装").to_string());
     }
+    let version = exe_version(&exe_src);
+    Ok(DownloadedUnrar {
+        exe_src,
+        license_src,
+        version,
+    })
+}
 
+fn install_extracted(exe_src: &Path, license_src: &Path) -> Result<PathBuf, String> {
     let dir = install_dir();
     fs::create_dir_all(&dir).map_err(|e| crate::trf!("无法创建 UnRAR 目录：{e}"))?;
     let target = dir.join("UnRAR.exe");
     let tmp_target = dir.join("UnRAR.tmp");
-    fs::copy(&exe_src, &tmp_target).map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
+    fs::copy(exe_src, &tmp_target).map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
     fs::rename(&tmp_target, &target).or_else(|_| {
         let _ = fs::remove_file(&target);
         fs::rename(&tmp_target, &target)
     })
     .map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
-    let _ = fs::copy(&license_src, dir.join("license.txt"));
+    let _ = fs::copy(license_src, dir.join("license.txt"));
     Ok(target)
 }
 
@@ -612,6 +740,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_unrar_version_output() {
+        assert_eq!(
+            parse_version("UNRAR 7.30 x64 freeware      Copyright (c) 1993-2026 Alexander Roshal").as_deref(),
+            Some("7.30")
+        );
+        assert_eq!(parse_version("Usage: UNRAR ...").as_deref(), None);
+        assert!(compare_versions("7.30", "7.29") > 0);
+        assert!(compare_versions("7.30", "7.30") == 0);
+        assert!(compare_versions("7.9", "7.30") < 0);
+        assert!(compare_versions("8.0", "7.99") > 0);
+    }
+
+    #[test]
     fn rar4_checksum_error_is_password_error() {
         let out = "Checksum error in the encrypted file foo.txt. Corrupt file or wrong password.";
         assert!(matches!(map_exit(Some(3), false, out), UnzipError::PasswordRequired));
@@ -621,6 +762,26 @@ mod tests {
             map_exit(Some(3), true, "Data error in foo.txt"),
             UnzipError::Corrupt(_)
         ));
+    }
+
+    #[test]
+    #[ignore]
+    fn checks_and_updates_official_unrar_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("unziplite_unrar_check_{}", std::process::id()));
+        std::env::set_var("UNZIPLITE_UNRAR_DIR", &dir);
+        std::env::remove_var("UNZIPLITE_UNRAR_PATH");
+        let first = check_and_update_official().expect("first install/check");
+        match first {
+            UnrarUpdate::Installed { version } => assert!(!version.is_empty()),
+            other => panic!("expected Installed, got {other:?}"),
+        }
+        let second = check_and_update_official().expect("second check");
+        match second {
+            UnrarUpdate::UpToDate { version } => assert!(!version.is_empty()),
+            other => panic!("expected UpToDate, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var("UNZIPLITE_UNRAR_DIR");
     }
 
     #[test]

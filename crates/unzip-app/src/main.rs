@@ -20,6 +20,7 @@ use unzip_core::{NameEncoding, UnzipError};
 mod doc_thumb;
 mod i18n;
 mod unrar;
+mod update;
 mod vault;
 #[cfg(windows)]
 mod win_drag;
@@ -1518,6 +1519,14 @@ struct AppState {
     auto_open_folder: Arc<Mutex<bool>>,
     /// 是否在右键菜单显示本机安全中心扫描入口（默认关闭）。
     av_scan_enabled: Arc<Mutex<bool>>,
+    /// 启动时是否自动检查程序更新（只提示，不自动安装；默认开启）。
+    update_check: Arc<Mutex<bool>>,
+    /// 程序更新检查/下载是否正在进行。
+    update_busy: Arc<AtomicBool>,
+    /// 已检查到的新版本信息（「关于」窗口与启动提示共用）。
+    pending_update: Arc<Mutex<Option<update::UpdateInfo>>>,
+    /// 最近一次检查确认「已是最新」的版本号。
+    update_latest: Arc<Mutex<Option<String>>>,
     /// 压缩包内文件预览的请求序号：快速切换选中项时丢弃迟到的预览结果。
     preview_seq: Arc<AtomicU64>,
     /// 当前预览解出的临时文件，切换预览或关闭时及时清理。
@@ -1550,6 +1559,7 @@ struct LoadedSettings {
     conflict_default: String,
     auto_open_folder: bool,
     av_scan_enabled: bool,
+    update_check: bool,
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
@@ -1570,6 +1580,7 @@ fn load_settings_file() -> LoadedSettings {
         conflict_default: "ask".to_string(),
         auto_open_folder: false,
         av_scan_enabled: false,
+        update_check: true,
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
@@ -1598,6 +1609,8 @@ fn load_settings_file() -> LoadedSettings {
                     out.auto_open_folder = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("av_scan_enabled=") {
                     out.av_scan_enabled = v.trim() == "1";
+                } else if let Some(v) = line.strip_prefix("update_check=") {
+                    out.update_check = v.trim() != "0";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -1661,16 +1674,18 @@ fn save_settings_file(state: &AppState) {
     let conflict_default = state.conflict_default.lock().unwrap().clone();
     let auto_open = *state.auto_open_folder.lock().unwrap();
     let av_scan = *state.av_scan_enabled.lock().unwrap();
+    let update_check = *state.update_check.lock().unwrap();
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
         conflict_default,
         if auto_open { 1 } else { 0 },
         if av_scan { 1 } else { 0 },
+        if update_check { 1 } else { 0 },
         last,
         last_open
     );
@@ -1707,6 +1722,7 @@ impl AppState {
         let conflict_default = loaded.conflict_default;
         let auto_open_folder = loaded.auto_open_folder;
         let av_scan_enabled = loaded.av_scan_enabled;
+        let update_check = loaded.update_check;
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
@@ -1746,6 +1762,10 @@ impl AppState {
             conflict_default: Arc::new(Mutex::new(conflict_default)),
             auto_open_folder: Arc::new(Mutex::new(auto_open_folder)),
             av_scan_enabled: Arc::new(Mutex::new(av_scan_enabled)),
+            update_check: Arc::new(Mutex::new(update_check)),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            pending_update: Arc::new(Mutex::new(None)),
+            update_latest: Arc::new(Mutex::new(None)),
             preview_seq: Arc::new(AtomicU64::new(0)),
             preview_temp_file: Arc::new(Mutex::new(None)),
             last_extract_dir: Arc::new(Mutex::new(last_dir)),
@@ -2273,8 +2293,62 @@ fn show_info_with_folder(
     ui.set_info_open_folder_visible(true);
 }
 
+/// 刷新「关于」窗口里的程序更新状态与提示。
+fn refresh_about_app_ui(ui: &AppWindow, state: &AppState) {
+    ui.set_about_startup_check(*state.update_check.lock().unwrap());
+    let pending = state.pending_update.lock().unwrap().clone();
+    ui.set_about_update_available(pending.is_some());
+    let busy = state.update_busy.load(Ordering::SeqCst);
+    ui.set_about_app_busy(busy);
+    if busy {
+        return;
+    }
+    if let Some(info) = pending {
+        ui.set_about_app_status(
+            crate::trf!(
+                "发现新版本 {}（当前 {}）",
+                info.version,
+                update::CURRENT_VERSION
+            )
+            .into(),
+        );
+        let installed = update::is_installed_build();
+        let mut msg = update::notes_summary(&info, crate::i18n::is_english());
+        if !msg.is_empty() {
+            msg.push_str("\n\n");
+        }
+        if installed {
+            msg.push_str(crate::i18n::tr(
+                "点击「立即更新」将下载并校验安装包，然后启动安装程序原位升级；语言、设置和密码库会保留。",
+            ));
+            ui.set_about_app_button(crate::i18n::tr("立即更新").into());
+        } else {
+            msg.push_str(crate::i18n::tr(
+                "当前为便携版，不会自动替换程序。点击「打开发布页」下载新的便携包并覆盖旧文件即可。",
+            ));
+            ui.set_about_app_button(crate::i18n::tr("打开发布页").into());
+        }
+        ui.set_about_app_message(msg.into());
+        return;
+    }
+    let latest = state.update_latest.lock().unwrap().clone();
+    if let Some(latest) = latest {
+        ui.set_about_app_status(crate::trf!("已是最新版本（{}）", latest).into());
+        ui.set_about_app_message(crate::i18n::tr("当前已是最新正式版，无需更新。").into());
+    } else {
+        ui.set_about_app_status(crate::trf!("当前版本 {}", update::CURRENT_VERSION).into());
+        ui.set_about_app_message(
+            crate::i18n::tr(
+                "点击「检查更新」从 GitHub Releases 获取最新正式版。安装版在校验安装包后会启动安装程序原位升级；便携版会打开发布页。",
+            )
+            .into(),
+        );
+    }
+    ui.set_about_app_button(crate::i18n::tr("检查更新").into());
+}
+
 /// 刷新「关于」窗口里的 UnRAR 状态与提示。
-fn update_about_ui(ui: &AppWindow, extra_message: &str) {
+fn update_about_ui(ui: &AppWindow, state: &AppState, extra_message: &str) {
     ui.set_about_version(
         crate::trf!("版本 {} · GPL-3.0-only · 只解压，不创建压缩包",
             env!("CARGO_PKG_VERSION")
@@ -2284,8 +2358,12 @@ fn update_about_ui(ui: &AppWindow, extra_message: &str) {
     ui.set_about_unrar_busy(false);
     match unrar::installed_path() {
         Some(_) => {
-            ui.set_about_unrar_status(crate::i18n::tr("UnRAR 可选模块：已安装，可解压加密 RAR").into());
-            ui.set_about_unrar_button(crate::i18n::tr("重新下载").into());
+            let status = match unrar::installed_version() {
+                Some(ver) => crate::trf!("UnRAR 可选模块：已安装 {}，可解压加密 RAR", ver),
+                None => crate::i18n::tr("UnRAR 可选模块：已安装，可解压加密 RAR").to_string(),
+            };
+            ui.set_about_unrar_status(status.into());
+            ui.set_about_unrar_button(crate::i18n::tr("检查 UnRAR 更新").into());
             ui.set_about_unrar_message(extra_message.into());
         }
         None => {
@@ -2301,16 +2379,97 @@ fn update_about_ui(ui: &AppWindow, extra_message: &str) {
             );
         }
     }
+    refresh_about_app_ui(ui, state);
 }
 
-fn open_about_dialog(ui: &AppWindow) {
-    update_about_ui(ui, "");
+fn open_about_dialog(ui: &AppWindow, state: &AppState) {
+    update_about_ui(ui, state, "");
     ui.set_info_visible(false);
     ui.set_password_visible(false);
     set_window_ime(ui, true);
     ui.set_conflict_visible(false);
     ui.set_vault_visible(false);
     ui.set_about_visible(true);
+}
+
+/// 检查程序自身更新：manual=true 为「关于」窗口按钮；false 为启动时静默检查，只提示不安装。
+fn trigger_update_check(ui: &AppWindow, state: &AppState, manual: bool) {
+    if state.update_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if manual {
+        *state.pending_update.lock().unwrap() = None;
+        *state.update_latest.lock().unwrap() = None;
+        ui.set_about_app_busy(true);
+        ui.set_about_app_status(crate::i18n::tr("正在检查更新…").into());
+        ui.set_about_app_message(
+            crate::i18n::tr("正在从 GitHub Releases 获取最新正式版…").into(),
+        );
+        ui.set_about_app_button(crate::i18n::tr("正在检查…").into());
+    }
+    let weak = ui.as_weak();
+    let st = state.clone();
+    std::thread::spawn(move || {
+        let res = update::check_latest();
+        let _ = slint::invoke_from_event_loop(move || {
+            st.update_busy.store(false, Ordering::SeqCst);
+            let Some(ui) = weak.upgrade() else { return };
+            match res {
+                Ok((_latest, Some(info))) => {
+                    let ver = info.version.clone();
+                    *st.pending_update.lock().unwrap() = Some(info);
+                    *st.update_latest.lock().unwrap() = None;
+                    if manual || ui.get_about_visible() {
+                        refresh_about_app_ui(&ui, &st);
+                        if manual {
+                            ui.set_status_text(crate::trf!("发现新版本 {}", ver).into());
+                        }
+                    }
+                    if !manual {
+                        let modal = ui.get_info_visible()
+                            || ui.get_password_visible()
+                            || ui.get_vault_visible()
+                            || ui.get_today_visible()
+                            || ui.get_about_visible()
+                            || ui.get_conflict_visible()
+                            || ui.get_test_visible();
+                        if !modal && !ui.get_busy() {
+                            show_info(
+                                &ui,
+                                crate::i18n::tr("发现新版本"),
+                                &crate::trf!(
+                                    "发现新版本 {}（当前 {}）。\n\n可到「帮助 → 关于 UnzipLite」查看更新说明并升级。",
+                                    ver,
+                                    update::CURRENT_VERSION
+                                ),
+                            );
+                            ui.set_info_extra_label(crate::i18n::tr("查看更新").into());
+                            ui.set_info_extra_visible(true);
+                        }
+                    }
+                }
+                Ok((latest, None)) => {
+                    *st.pending_update.lock().unwrap() = None;
+                    *st.update_latest.lock().unwrap() = Some(latest.clone());
+                    if manual || ui.get_about_visible() {
+                        refresh_about_app_ui(&ui, &st);
+                    }
+                    if manual {
+                        ui.set_status_text(crate::trf!("已是最新版本（{}）", latest).into());
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        ui.set_about_app_busy(false);
+                        ui.set_about_app_status(crate::i18n::tr("检查更新失败").into());
+                        ui.set_about_app_message(crate::trf!("检查更新失败：{e}").into());
+                        ui.set_about_app_button(crate::i18n::tr("检查更新").into());
+                        ui.set_status_text(crate::i18n::tr("检查更新失败").into());
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(windows)]
@@ -6501,14 +6660,15 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // 提示弹窗附加按钮：加密 RAR 提示里直达「关于」窗口下载 UnRAR
+    // 提示弹窗附加按钮：加密 RAR 提示里直达「关于」窗口下载 UnRAR；更新提示里查看更新
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_info_extra(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_info_visible(false);
             ui.set_info_extra_visible(false);
-            open_about_dialog(&ui);
+            open_about_dialog(&ui, &state);
         });
     }
     // 解压完成弹窗里的「打开文件夹」
@@ -7365,7 +7525,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 show_info(&ui, crate::i18n::tr("所选项目信息"), &msg);
                 return;
             }
-            open_about_dialog(&ui);
+            open_about_dialog(&ui, &state);
         });
     }
     // ZIP 文件名编码手动切换：自动 → GBK → UTF-8 → 原始字节 → 自动
@@ -7418,12 +7578,13 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_info_tall(true);
         });
     }
-    // 菜单：关于 UnzipLite（含 UnRAR 可选模块下载）
+    // 菜单：关于 UnzipLite（含 UnRAR 可选模块与程序自身更新）
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_about_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            open_about_dialog(&ui);
+            open_about_dialog(&ui, &state);
         });
     }
     {
@@ -7436,32 +7597,174 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_about_download_unrar(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             if ui.get_about_unrar_busy() {
                 return;
             }
+            let already_installed = unrar::installed_path().is_some();
             ui.set_about_unrar_busy(true);
-            ui.set_about_unrar_button(crate::i18n::tr("正在下载…").into());
-            ui.set_about_unrar_message(crate::i18n::tr("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…").into());
-            ui.set_status_text(crate::i18n::tr("正在下载 UnRAR 可选模块…").into());
+            if already_installed {
+                ui.set_about_unrar_button(crate::i18n::tr("正在检查…").into());
+                ui.set_about_unrar_message(
+                    crate::i18n::tr("正在从 RARLAB 官网检查并比对 UnRAR 版本…").into(),
+                );
+                ui.set_status_text(crate::i18n::tr("正在检查 UnRAR 更新…").into());
+            } else {
+                ui.set_about_unrar_button(crate::i18n::tr("正在下载…").into());
+                ui.set_about_unrar_message(
+                    crate::i18n::tr("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…").into(),
+                );
+                ui.set_status_text(crate::i18n::tr("正在下载 UnRAR 可选模块…").into());
+            }
             let weak2 = ui.as_weak();
+            let state = state.clone();
             std::thread::spawn(move || {
-                let res = unrar::download_and_install();
+                let res = unrar::check_and_update_official();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak2.upgrade() else { return };
                     match res {
-                        Ok(_) => {
-                            update_about_ui(&ui, crate::i18n::tr("UnRAR 安装完成，现在可以解压加密 RAR 了。"));
+                        Ok(unrar::UnrarUpdate::UpToDate { version }) => {
+                            update_about_ui(
+                                &ui,
+                                &state,
+                                &crate::trf!("已是最新版本（UnRAR {}），无需更新。", version),
+                            );
+                            ui.set_status_text(crate::i18n::tr("UnRAR 已是最新版本").into());
+                        }
+                        Ok(unrar::UnrarUpdate::Updated { from, to }) => {
+                            let msg = if from.is_empty() {
+                                crate::trf!("已从 RARLAB 官网升级到 UnRAR {}。", to)
+                            } else {
+                                crate::trf!("已从 RARLAB 官网升级 UnRAR：{} → {}。", from, to)
+                            };
+                            update_about_ui(&ui, &state, &msg);
+                            ui.set_status_text(crate::i18n::tr("UnRAR 已升级").into());
+                        }
+                        Ok(unrar::UnrarUpdate::Installed { version }) => {
+                            let msg = if version.is_empty() {
+                                crate::i18n::tr("UnRAR 安装完成，现在可以解压加密 RAR 了。").to_string()
+                            } else {
+                                crate::trf!("UnRAR {} 安装完成，现在可以解压加密 RAR 了。", version)
+                            };
+                            update_about_ui(&ui, &state, &msg);
                             ui.set_status_text(crate::i18n::tr("UnRAR 可选模块已安装").into());
                         }
                         Err(e) => {
-                            update_about_ui(&ui, &crate::trf!("安装失败：{e}"));
-                            ui.set_status_text(crate::i18n::tr("UnRAR 下载失败").into());
+                            let installed = unrar::installed_path().is_some();
+                            let msg = if installed {
+                                crate::trf!("检查更新失败：{e}")
+                            } else {
+                                crate::trf!("安装失败：{e}")
+                            };
+                            update_about_ui(&ui, &state, &msg);
+                            ui.set_status_text(
+                                if installed {
+                                    crate::i18n::tr("UnRAR 更新失败")
+                                } else {
+                                    crate::i18n::tr("UnRAR 下载失败")
+                                }
+                                .into(),
+                            );
                         }
                     }
                 });
             });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_about_check_app_update(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            trigger_update_check(&ui, &state, true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_about_app_action(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if state.update_busy.load(Ordering::SeqCst) {
+                return;
+            }
+            let info = state.pending_update.lock().unwrap().clone();
+            let Some(info) = info else {
+                trigger_update_check(&ui, &state, true);
+                return;
+            };
+            if !update::is_installed_build() {
+                match update::open_url(&info.release_url) {
+                    Ok(()) => {
+                        ui.set_about_app_status(crate::i18n::tr("已打开发布页").into());
+                        ui.set_about_app_message(
+                            crate::i18n::tr(
+                                "当前为便携版，不会自动替换程序。请在发布页下载新的便携包，解压后覆盖旧文件；设置和密码库会保留。",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(e) => {
+                        ui.set_about_app_message(crate::trf!("无法打开发布页：{e}").into());
+                    }
+                }
+                return;
+            }
+            if state.update_busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            ui.set_about_app_busy(true);
+            ui.set_about_app_status(crate::i18n::tr("正在下载并校验安装包…").into());
+            ui.set_about_app_message(
+                crate::i18n::tr("正在下载新版本安装包并校验 SHA-256，请稍候…").into(),
+            );
+            ui.set_about_app_button(crate::i18n::tr("正在下载…").into());
+            ui.set_status_text(crate::i18n::tr("正在下载程序更新…").into());
+            let weak2 = ui.as_weak();
+            let state2 = state.clone();
+            std::thread::spawn(move || {
+                let english = crate::i18n::is_english();
+                let res = update::download_update(&info).and_then(|path| {
+                    update::launch_installer(&path, english).map(|_| path)
+                });
+                match res {
+                    Ok(_) => {
+                        // 给安装程序一点启动时间，然后关闭当前程序，由安装程序原位升级。
+                        std::thread::sleep(Duration::from_millis(700));
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        state2.update_busy.store(false, Ordering::SeqCst);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak2.upgrade() else { return };
+                            ui.set_about_app_busy(false);
+                            ui.set_about_app_status(crate::i18n::tr("更新失败").into());
+                            ui.set_about_app_message(crate::trf!("更新失败：{e}").into());
+                            ui.set_about_app_button(crate::i18n::tr("立即更新").into());
+                            ui.set_status_text(crate::i18n::tr("程序更新失败").into());
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_about_startup_check_toggled(move |v| {
+            *state.update_check.lock().unwrap() = v;
+            save_settings_file(&state);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status_text(
+                    if v {
+                        crate::i18n::tr("已开启启动时自动检查更新")
+                    } else {
+                        crate::i18n::tr("已关闭启动时自动检查更新")
+                    }
+                    .into(),
+                );
+            }
         });
     }
 
@@ -7494,6 +7797,19 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             ui.window().set_size(slint::PhysicalSize::new(w, h));
             ui.window().set_position(slint::PhysicalPosition::new(x, y));
+        });
+    }
+
+    // 启动后延迟检查程序更新（可在「关于」里关闭）；只提示，不自动下载/安装。
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if !*state.update_check.lock().unwrap() {
+                return;
+            }
+            trigger_update_check(&ui, &state, false);
         });
     }
 

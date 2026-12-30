@@ -548,8 +548,17 @@ export component AppWindow inherits Window {
     in property <string> about-unrar-message;
     in property <string> about-unrar-button;
     in property <bool> about-unrar-busy;
+    in property <string> about-app-status;
+    in property <string> about-app-message;
+    in property <string> about-app-button;
+    in property <bool> about-app-busy;
+    in property <bool> about-update-available: false;
+    in-out property <bool> about-startup-check: true;
     callback about-closed();
     callback about-download-unrar();
+    callback about-check-app-update();
+    callback about-app-action();
+    callback about-startup-check-toggled(bool);
 
     // 最近压缩包弹窗：最近打开记录 + 今天新进入电脑（按创建时间）的压缩包
     in property <bool> today-visible;
@@ -2042,15 +2051,15 @@ export component AppWindow inherits Window {
         }
 
         if root.about-visible : Rectangle {
-            width: 500px;
-            height: 320px;
+            width: 580px;
+            height: root.about-update-available ? 520px : 395px;
             background: white;
             border-radius: 12px;
             border-width: 1px;
             border-color: #e2e2e2;
             VerticalLayout {
-                padding: 20px;
-                spacing: 10px;
+                padding: 22px;
+                spacing: 8px;
                 Text { text: (Lang.english ? "About UnzipLite" : "关于 UnzipLite"); font-size: 17px; font-weight: 600; color: #111111; }
                 Text { text: root.about-version; font-size: 12px; color: #555555; }
                 Text {
@@ -2060,14 +2069,27 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 Rectangle { height: 1px; background: #ececec; }
-                Text { text: (Lang.english ? "Encrypted RAR Support (Optional)" : "加密 RAR 支持（可选）"); font-size: 14px; font-weight: 600; color: #111111; }
-                Text { text: root.about-unrar-status; font-size: 13px; color: #111111; wrap: word-wrap; }
-                Text {
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Text { text: (Lang.english ? "Encrypted RAR Support (Optional)" : "加密 RAR 支持（可选）"); font-size: 14px; font-weight: 600; color: #111111; }
+                        Text { text: root.about-unrar-status; font-size: 13px; color: #111111; wrap: word-wrap; }
+                    }
+                    MonoButton {
+                        width: 172px;
+                        text: root.about-unrar-button;
+                        primary: true;
+                        enabled: !root.about-unrar-busy;
+                        clicked => { root.about-download-unrar(); }
+                    }
+                }
+                if root.about-unrar-message != "" : Text {
                     text: root.about-unrar-message;
                     font-size: 12px;
                     color: #555555;
                     wrap: word-wrap;
-                    visible: root.about-unrar-message != "";
                 }
                 Text {
                     text: (Lang.english ? "UnRAR is provided by RARLAB and used only to extract RAR files under the UnRAR license. It is not bundled with UnzipLite." : "UnRAR 由 RARLAB 提供，只用于解压 RAR，按 UnRAR 许可使用；主程序不内置它。");
@@ -2075,18 +2097,79 @@ export component AppWindow inherits Window {
                     color: #666666;
                     wrap: word-wrap;
                 }
+                Rectangle { height: 1px; background: #ececec; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Text { text: (Lang.english ? "Program Updates" : "程序更新"); font-size: 14px; font-weight: 600; color: #111111; }
+                        Text { text: root.about-app-status; font-size: 13px; color: #111111; wrap: word-wrap; }
+                    }
+                    MonoButton {
+                        width: 172px;
+                        text: root.about-app-button;
+                        primary: true;
+                        enabled: !root.about-app-busy;
+                        clicked => { root.about-app-action(); }
+                    }
+                }
+                if root.about-app-message != "" : Text {
+                    text: root.about-app-message;
+                    font-size: 12px;
+                    color: #555555;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 24px;
+                    opacity: (!root.about-app-busy && !root.about-unrar-busy) ? 1 : 0.45;
+                    Rectangle {
+                        x: 0px;
+                        y: 4px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 3px;
+                        background: root.about-startup-check ? #111111 : #ffffff;
+                        border-width: 1px;
+                        border-color: root.about-startup-check ? #111111 : #888888;
+                        if root.about-startup-check : Path {
+                            x: 2px;
+                            y: 2px;
+                            width: 12px;
+                            height: 12px;
+                            viewbox-width: 12;
+                            viewbox-height: 12;
+                            commands: "M2.5 6.2 L5 8.7 L9.6 3.6";
+                            stroke: #ffffff;
+                            stroke-width: 2px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                    }
+                    Text {
+                        x: 24px;
+                        y: -1px;
+                        width: parent.width - 24px;
+                        height: 24px;
+                        text: (Lang.english ? "Check for updates on startup (notify only, never install automatically)" : "启动时自动检查更新（只提示，不自动安装）");
+                        font-size: 12px;
+                        color: #111111;
+                        vertical-alignment: center;
+                    }
+                    ta := TouchArea {
+                        enabled: !root.about-app-busy && !root.about-unrar-busy;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.about-startup-check = !root.about-startup-check;
+                            root.about-startup-check-toggled(root.about-startup-check);
+                        }
+                    }
+                }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
                     Rectangle { horizontal-stretch: 1; }
-                    MonoButton {
-                        width: 140px;
-                        text: root.about-unrar-button;
-                        primary: true;
-                        enabled: !root.about-unrar-busy;
-                        clicked => { root.about-download-unrar(); }
-                    }
                     MonoButton {
                         text: (Lang.english ? "Close" : "关闭");
                         clicked => { root.about-closed(); }

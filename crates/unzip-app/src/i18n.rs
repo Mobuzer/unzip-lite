@@ -1,6 +1,6 @@
 //! 应用层翻译入口：与核心库共用同一套词条表。
 
-pub use unzip_core::i18n::{set_english, tr_done};
+pub use unzip_core::i18n::{is_english, set_english, tr_done};
 pub use unzip_core::i18n::tr_static as tr;
 
 #[macro_export]
