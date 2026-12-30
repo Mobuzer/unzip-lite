@@ -19,6 +19,7 @@ use unzip_core::{NameEncoding, UnzipError};
 
 mod doc_thumb;
 mod i18n;
+mod single_instance;
 mod unrar;
 mod update;
 mod vault;
@@ -6315,13 +6316,25 @@ fn detect_english() -> bool {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let start_mode = parse_args();
+    // 双击程序图标（无参数）时保持单实例：已有窗口就恢复到前台，不再开第二个窗口。
+    let _single_instance = match &start_mode {
+        StartMode::Normal => match single_instance::acquire() {
+            single_instance::Acquire::Primary(guard) => Some(guard),
+            single_instance::Acquire::AlreadyRunning => {
+                single_instance::focus_existing();
+                return Ok(());
+            }
+            single_instance::Acquire::Unavailable => None,
+        },
+        _ => None,
+    };
     let english = detect_english();
     set_english(english);
     let ui = AppWindow::new()?;
     ui.global::<Lang>().set_english(english);
     let state = AppState::new();
     cleanup_old_previews();
-    let start_mode = parse_args();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
     ui.set_av_scan_enabled(*state.av_scan_enabled.lock().unwrap());
