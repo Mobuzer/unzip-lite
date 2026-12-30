@@ -4,16 +4,16 @@
 
 A simple, clean, offline open-source archive extractor for Windows. Built natively with **Rust + Slint** — no browser engine (no Electron / WebView / Tauri) and no external tools such as 7-Zip, WinRAR, or PowerShell for core extraction.
 
-> Current version: **v0.5.19** · Windows 10 / 11 x64 · License: **GPL-3.0-only**
+> Current version: **v0.5.20** · Windows 10 / 11 x64 · License: **GPL-3.0-only**
 
 ## Download
 
 | Type | Description | Download |
 | --- | --- | --- |
-| **Installer (recommended)** | Choose **简体中文 / English** during setup; the wizard switches to the selected language and writes `language.txt` for the app. Creates desktop and Start Menu shortcuts, includes an uninstaller, and optionally registers Explorer right-click / Send To entries for the current user (no admin rights required). | [UnzipLite-v0.5.19-installer.exe](../../releases/download/v0.5.19/UnzipLite-v0.5.19-installer.exe) |
-| **Portable ZIP** | Extract and run — no registry entries, no shortcuts; delete the folder to remove it. | [UnzipLite-v0.5.19-win-x64.zip](../../releases/download/v0.5.19/UnzipLite-v0.5.19-win-x64.zip) |
+| **Installer (recommended)** | Choose **简体中文 / English** during setup; the wizard switches to the selected language and writes `language.txt` for the app. Creates desktop and Start Menu shortcuts, includes an uninstaller, and optionally registers Explorer right-click / Send To entries for the current user (no admin rights required). | [UnzipLite-v0.5.20-installer.exe](../../releases/download/v0.5.20/UnzipLite-v0.5.20-installer.exe) |
+| **Portable ZIP** | Extract and run — no registry entries, no shortcuts; delete the folder to remove it. | [UnzipLite-v0.5.20-win-x64.zip](../../releases/download/v0.5.20/UnzipLite-v0.5.20-win-x64.zip) |
 
-Checksums: [SHA256SUMS.txt](../../releases/download/v0.5.19/SHA256SUMS.txt) · Release notes: [RELEASE_NOTES-v0.5.19.md](../../releases/download/v0.5.19/RELEASE_NOTES-v0.5.19.md) · [English notes](RELEASE_NOTES-v0.5.19.en.md)
+Checksums: [SHA256SUMS.txt](../../releases/download/v0.5.20/SHA256SUMS.txt) · Release notes: [RELEASE_NOTES-v0.5.20.md](../../releases/download/v0.5.20/RELEASE_NOTES-v0.5.20.md) · [English notes](RELEASE_NOTES-v0.5.20.en.md)
 
 ### Installer vs. portable
 
@@ -34,7 +34,8 @@ Checksums: [SHA256SUMS.txt](../../releases/download/v0.5.19/SHA256SUMS.txt) · R
 - **ZIP filename encoding**: switch between Auto / GBK / UTF-8 / Raw for garbled filenames.
 - **Split archives**: `.001/.002/...` continuous volumes and `.z01/.z02/.../.zip` ZIP volumes; clear messages when a volume is missing.
 - **Preview & file actions**: PDF first-page thumbnails and Word (`.docx`) text thumbnails; open local or archived files with the default app; drag files out to Explorer or copy them to the clipboard with Ctrl+C; delete local items to the Recycle Bin.
-- **Optional UnRAR module**: encrypted RAR requires the optional `UnRAR.exe`, downloadable from RARLAB inside **Help → About UnzipLite**. The main program neither bundles nor calls UnRAR unless you install it.
+- **Optional UnRAR module**: encrypted RAR requires the optional `UnRAR.exe`, downloadable from RARLAB inside **Help → About UnzipLite**; use **Check UnRAR Update** there to follow RARLAB's official releases. The main program neither bundles nor calls UnRAR unless you install it.
+- **Built-in updates**: **Help → About UnzipLite** can check the latest stable GitHub release, download the installer, verify its SHA-256 checksum, and upgrade in place (installed builds). Startup update checks are on by default and only notify — they never install automatically.
 - **Optional local antivirus scan**: disabled by default; can be enabled from the Help menu and only runs the local `MpCmdRun.exe` scan and shows its report — no network access, no automatic deletion.
 - **Extraction only**: UnzipLite does not create archives.
 

@@ -13,6 +13,8 @@
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 | Win32 `WM_DROPFILES` 系统拖放实现 |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | 从 Slint 窗口获取 Win32 `HWND` |
 | log | 0.4.35 | MIT OR Apache-2.0 | 日志门面 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | 解析 GitHub Releases 更新接口返回的 JSON |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 | 校验下载的安装程序 SHA-256 |
 
 ## 2. 核心库（unzip-core）
 
