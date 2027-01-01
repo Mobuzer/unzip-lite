@@ -9,6 +9,13 @@ Released: 2027-01-01 · Windows 10 / 11 x64
 
 This release addresses publishing feedback by strengthening the first-run notice, encrypted-RAR install guidance, network disclosure for update checks, checksum instructions, and memory usage reference.
 
+## Icon update (2027-01-01, in-place refresh of v0.5.21)
+
+- **New app icon**: adopts the RunReady L2 unified icon set — a light rounded tile with black line art on a transparent outer area, keeping the folder, zipper, and emerging-document motif.
+- **Multi-size Windows icon**: `icon.ico` now includes 9 sizes (16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256), all 32-bit color; the executable, title bar, taskbar, installer, and shortcuts all use the new icon.
+- **Updated preview asset**: `crates/unzip-app/assets/icon-preview.png` is now a 256×256 transparent PNG, and the obsolete old icon generator script was removed.
+- **Same version, same features**: the version stays `0.5.21`; only the GitHub Release assets were replaced in place with no new version release. Existing users can install the updated installer over their current build to refresh the icon.
+
 ## What's new
 
 - **First-launch notice (new)**: on first launch a welcome dialog clearly states "Extraction only — does not create archives. For packing/compressing, use 7-Zip or similar tools." and "This is an early version — back up important data before extracting." The "Don't show again" checkbox is ticked by default; click "Got it" to close. The choice is stored as `welcome_seen` in `%APPDATA%\UnzipLite\settings.ini`. Both Chinese and English UIs are supported.
