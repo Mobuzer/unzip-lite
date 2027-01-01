@@ -368,10 +368,18 @@ fn collect_today_archives() -> Vec<(String, String, PathBuf, SystemTime)> {
 fn refresh_today_rows(ui: &AppWindow) {
     let rows: Vec<TodayRow> = collect_today_archives()
         .into_iter()
-        .map(|(name, detail, path, _)| TodayRow {
-            name: name.into(),
-            detail: detail.into(),
-            path: path.to_string_lossy().into_owned().into(),
+        .map(|(name, detail, path, _)| {
+            let modified = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(format_archive_modified_time)
+                .unwrap_or_default();
+            TodayRow {
+                name: name.into(),
+                detail: detail.into(),
+                modified: modified.into(),
+                path: path.to_string_lossy().into_owned().into(),
+            }
         })
         .collect();
     let count = rows.len();
@@ -429,6 +437,20 @@ fn format_recent_opened_at(secs: u64) -> String {
     }
 }
 
+fn format_archive_modified_time(t: SystemTime) -> String {
+    let Some(dt) = local_datetime(t) else {
+        return "—".to_string();
+    };
+    if local_today().map(|(y, _, _)| y == dt.year).unwrap_or(true) {
+        format!("{:02}-{:02} {:02}:{:02}", dt.month, dt.day, dt.hour, dt.minute)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute
+        )
+    }
+}
+
 fn recent_archive_rows(entries: &[RecentArchive]) -> Vec<TodayRow> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -467,9 +489,15 @@ fn recent_archive_rows(entries: &[RecentArchive]) -> Vec<TodayRow> {
             format_size(md.len()),
             parent_label
         );
+        let modified = md
+            .modified()
+            .ok()
+            .map(format_archive_modified_time)
+            .unwrap_or_default();
         rows.push(TodayRow {
             name: name.into(),
             detail: detail.into(),
+            modified: modified.into(),
             path: entry.path.to_string_lossy().into_owned().into(),
         });
     }
@@ -766,7 +794,21 @@ fn format_bytes_eta(bytes_done: u64, bytes_total: u64, elapsed_secs: f64) -> Str
 }
 
 fn format_progress_eta(p: &formats::Progress, elapsed_secs: f64) -> String {
-    format_bytes_eta(p.bytes_done, p.bytes_total, elapsed_secs)
+    let size = if p.bytes_total > 0 {
+        crate::trf!(
+            "已解压 {} / {}",
+            format_size(p.bytes_done),
+            format_size(p.bytes_total)
+        )
+    } else {
+        crate::trf!("已解压 {}", format_size(p.bytes_done))
+    };
+    let speed = format_bytes_eta(p.bytes_done, p.bytes_total, elapsed_secs);
+    if speed.is_empty() {
+        size
+    } else {
+        format!("{size} · {speed}")
+    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -1542,6 +1584,8 @@ struct AppState {
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
     /// 最近打开过的压缩包（保存到本机设置文件）。
     recent_opened: Arc<Mutex<Vec<RecentArchive>>>,
+    /// 当前界面语言是否为英文（与 i18n::is_english 同步，并持久化到设置文件）。
+    english: Arc<Mutex<bool>>,
     /// 已打开的压缩包标签（按打开顺序，最多 MAX_OPEN_TABS 个）。
     tabs: Arc<Mutex<Vec<PathBuf>>>,
     /// 打开压缩包的序号：连续快速打开多个压缩包时，忽略先前那个迟到的读取结果。
@@ -1607,7 +1651,7 @@ fn load_settings_file() -> LoadedSettings {
                     out.detail_view = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("conflict_policy=") {
                     let v = v.trim();
-                    if v == "rename" || v == "skip" || v == "ask" {
+                    if v == "rename" || v == "skip" || v == "ask" || v == "keepnewer" {
                         out.conflict_default = v.to_string();
                     }
                 } else if let Some(v) = line.strip_prefix("auto_open_folder=") {
@@ -1686,8 +1730,9 @@ fn save_settings_file(state: &AppState) {
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
+    let english = *state.english.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nwelcome_seen={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nwelcome_seen={}\nlanguage={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
         conflict_default,
@@ -1695,6 +1740,7 @@ fn save_settings_file(state: &AppState) {
         if av_scan { 1 } else { 0 },
         if update_check { 1 } else { 0 },
         if welcome_seen { 1 } else { 0 },
+        if english { "en" } else { "zh" },
         last,
         last_open
     );
@@ -1724,7 +1770,7 @@ fn save_settings_file(state: &AppState) {
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(english: bool) -> Self {
         let loaded = load_settings_file();
         let subfolder = loaded.subfolder;
         let detail_view = loaded.detail_view;
@@ -1783,6 +1829,7 @@ impl AppState {
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
             recent_opened: Arc::new(Mutex::new(recent_opened)),
+            english: Arc::new(Mutex::new(english)),
             tabs: Arc::new(Mutex::new(Vec::new())),
             open_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -2275,6 +2322,7 @@ fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_extra_label("".into());
     ui.set_info_extra_download_unrar(false);
     ui.set_info_tall(false);
+    ui.set_info_summary(false);
     ui.set_info_visible(true);
     ui.set_password_visible(false);
     ui.set_vault_visible(false);
@@ -2336,9 +2384,14 @@ fn refresh_about_app_ui(ui: &AppWindow, state: &AppState) {
                 "点击「立即更新」将下载并校验安装包，然后启动安装程序原位升级；语言、设置和密码库会保留。",
             ));
             ui.set_about_app_button(crate::i18n::tr("立即更新").into());
-        } else {
+        } else if update::portable_dir_writable() {
             msg.push_str(crate::i18n::tr(
                 "当前为便携版，不会自动替换程序。点击「打开发布页」下载新的便携包并覆盖旧文件即可。",
+            ));
+            ui.set_about_app_button(crate::i18n::tr("打开发布页").into());
+        } else {
+            msg.push_str(crate::i18n::tr(
+                "当前便携版所在目录不可写入（例如 Program Files 等受保护位置），无法就地替换。点击「打开发布页」下载新的便携包，解压到有写入权限的文件夹后再使用；设置和密码库会保留。",
             ));
             ui.set_about_app_button(crate::i18n::tr("打开发布页").into());
         }
@@ -4416,6 +4469,7 @@ fn conflict_policy_from_state(state: &AppState) -> OverwritePolicy {
     match state.conflict_default.lock().unwrap().as_str() {
         "rename" => OverwritePolicy::Rename,
         "skip" => OverwritePolicy::Skip,
+        "keepnewer" => OverwritePolicy::KeepNewer,
         _ => OverwritePolicy::Ask,
     }
 }
@@ -4462,6 +4516,7 @@ fn refresh_destination_menu(ui: &AppWindow, state: &AppState) {
         let policy = state.conflict_default.lock().unwrap().clone();
         for (action, label, key) in [
             ("policy-ask", crate::i18n::tr("同名文件：每次询问（推荐）"), "ask"),
+            ("policy-keepnewer", crate::i18n::tr("同名文件：保留较新文件（按修改时间）"), "keepnewer"),
             ("policy-rename", crate::i18n::tr("同名文件：自动保留两份"), "rename"),
             ("policy-skip", crate::i18n::tr("同名文件：自动跳过"), "skip"),
         ] {
@@ -4636,6 +4691,7 @@ fn start_extract(
     println!("{}", redact::log_line(crate::i18n::tr("开始解压"), Some(&archive)));
 
     std::thread::spawn(move || {
+        let attempt_clock = Instant::now();
         let conflict_resolver = make_conflict_resolver(
             weak.clone(),
             state2.conflict_reply.clone(),
@@ -4769,6 +4825,7 @@ fn start_extract(
                 redact::log_line(&crate::trf!("解压失败：{e}"), Some(&archive))
             ),
         }
+        let elapsed_secs = attempt_clock.elapsed().as_secs_f64();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
@@ -4776,7 +4833,7 @@ fn start_extract(
             if matches!(&result, Err(UnzipError::WrongPassword)) {
                 *state2.password.lock().unwrap() = manual_pw.clone();
             }
-            handle_extract_result(&ui, &state2, archive, dest, selected, result);
+            handle_extract_result(&ui, &state2, archive, dest, selected, result, elapsed_secs);
         });
     });
 }
@@ -5706,32 +5763,40 @@ fn handle_extract_result(
     dest: PathBuf,
     selected: Option<Vec<usize>>,
     result: Result<formats::ExtractSummary, UnzipError>,
+    elapsed_secs: f64,
 ) {
     match result {
         Ok(s) => {
             ui.set_progress(1.0);
+            let elapsed_text = format_elapsed_short(elapsed_secs);
             ui.set_status_text(
-                crate::trf!("解压完成：写入 {} 个文件（{}），跳过 {} 个 → {}",
+                crate::trf!(
+                    "解压完成：写入 {} 个文件（{}），跳过 {} 个，用时 {} → {}",
                     s.files_written,
                     format_size(s.bytes_written),
                     s.files_skipped,
+                    elapsed_text,
                     dest.display()
                 )
                 .into(),
             );
-            let mut msg = crate::trf!("已解压 {} 个文件，共 {}。\n\n保存位置：\n{}",
+            let mut msg = crate::trf!(
+                "成功写入：{} 个文件（{}）\n跳过：{} 个\n失败：0 个\n用时：{}\n\n保存位置：\n{}",
                 s.files_written,
                 format_size(s.bytes_written),
+                s.files_skipped,
+                elapsed_text,
                 dest.display()
             );
             if s.files_skipped > 0 {
-                msg.push_str(&crate::trf!("\n\n另有 {} 个条目被跳过。", s.files_skipped));
+                msg.push_str(&crate::trf!("\n\n提示：有 {} 个同名条目按冲突策略跳过了。", s.files_skipped));
             }
             refresh_destination_menu(ui, state);
             if *state.auto_open_folder.lock().unwrap() {
                 open_folder_in_explorer(&dest);
             } else {
                 show_info_with_folder(ui, state, crate::i18n::tr("解压完成"), &msg, &dest);
+                ui.set_info_summary(true);
             }
         }
         Err(UnzipError::PasswordRequired) => {
@@ -5777,9 +5842,45 @@ fn handle_extract_result(
             ui.set_status_text(crate::i18n::tr("已取消解压").into());
         }
         Err(other) => {
+            let (title, hint) = extract_error_presentation(&other);
+            let elapsed_text = format_elapsed_short(elapsed_secs);
             ui.set_status_text(crate::trf!("解压失败：{other}").into());
-            show_info(ui, crate::i18n::tr("解压失败"), &format!("{other}"));
+            let msg = crate::trf!(
+                "成功写入：0 个（失败后已自动清理本次写入的临时文件）\n用时：{}\n目标位置：\n{}\n\n错误原因：\n{}\n\n{}",
+                elapsed_text,
+                dest.display(),
+                other,
+                hint
+            );
+            show_info(ui, &title, &msg);
+            ui.set_info_summary(true);
         }
+    }
+}
+
+/// 细分错误的标题与处理建议，帮助用户判断是重新下载、补全分卷还是换位置。
+fn extract_error_presentation(e: &UnzipError) -> (String, String) {
+    match e {
+        UnzipError::ChecksumMismatch(_) => (
+            crate::i18n::tr("文件校验失败（CRC 不匹配）").to_string(),
+            crate::i18n::tr("建议：压缩包可能已损坏或数据被改动，请重新下载或重新获取压缩包后再试。").to_string(),
+        ),
+        UnzipError::Truncated(_) => (
+            crate::i18n::tr("压缩包不完整或已截断").to_string(),
+            crate::i18n::tr("建议：文件可能没有下载完整，或分卷压缩包缺少后续分卷，请确认文件完整后重试。").to_string(),
+        ),
+        UnzipError::MissingVolume(_) => (
+            crate::i18n::tr("缺少分卷").to_string(),
+            crate::i18n::tr("建议：把该压缩包的所有分卷放在同一个文件夹里，再打开第一卷或主文件重试。").to_string(),
+        ),
+        UnzipError::UnsafePath(_) => (
+            crate::i18n::tr("压缩包包含不安全的路径").to_string(),
+            crate::i18n::tr("建议：压缩包可能被恶意构造，已拒绝解压以保护本机文件。").to_string(),
+        ),
+        _ => (
+            crate::i18n::tr("解压失败").to_string(),
+            String::new(),
+        ),
     }
 }
 
@@ -6355,6 +6456,21 @@ fn parse_args() -> StartMode {
     StartMode::Normal
 }
 
+fn saved_language() -> Option<bool> {
+    let path = settings_file_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("language=") {
+            match v.trim() {
+                "en" => return Some(true),
+                "zh" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 fn detect_english() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -6388,6 +6504,10 @@ fn detect_english() -> bool {
         if v.starts_with("zh") {
             return false;
         }
+    }
+    // 程序内切换过的语言（settings.ini）优先于安装目录的 language.txt，保证切换后重启仍生效。
+    if let Some(en) = saved_language() {
+        return en;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -6423,7 +6543,7 @@ fn main() -> Result<(), slint::PlatformError> {
     set_english(english);
     let ui = AppWindow::new()?;
     ui.global::<Lang>().set_english(english);
-    let state = AppState::new();
+    let state = AppState::new(english);
     cleanup_old_previews();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
@@ -6449,7 +6569,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let action = action.to_string();
             match action.as_str() {
-                "policy-ask" | "policy-rename" | "policy-skip" => {
+                "policy-ask" | "policy-rename" | "policy-skip" | "policy-keepnewer" => {
                     let key = action.trim_start_matches("policy-");
                     *state.conflict_default.lock().unwrap() = key.to_string();
                     save_settings_file(&state);
@@ -6457,6 +6577,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let label = match key {
                         "rename" => crate::i18n::tr("自动保留两份"),
                         "skip" => crate::i18n::tr("自动跳过同名文件"),
+                        "keepnewer" => crate::i18n::tr("保留较新文件"),
                         _ => crate::i18n::tr("每次询问"),
                     };
                     ui.set_status_text(crate::trf!("同名文件默认处理：{label}").into());
@@ -6667,8 +6788,68 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_today_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_today_ctx_open(false);
                 ui.set_today_visible(false);
             }
+        });
+    }
+    // 最近压缩包右键菜单：移除单条记录 / 清空全部记录（只改记录，不删除磁盘上的文件）
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_today_remove_requested(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_today_ctx_open(false);
+            if ui.get_today_tab() != 0 {
+                return;
+            }
+            let target = PathBuf::from(path.as_str());
+            let mut list = state.recent_opened.lock().unwrap();
+            let before = list.len();
+            list.retain(|e| e.path != target);
+            let removed = before != list.len();
+            drop(list);
+            if removed {
+                save_settings_file(&state);
+            }
+            refresh_recent_rows(&ui, &state);
+            ui.set_status_text(
+                if removed {
+                    crate::i18n::tr("已移除这条最近打开记录（不会删除压缩包文件）")
+                } else {
+                    crate::i18n::tr("这条记录已经不存在")
+                }
+                .into(),
+            );
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_today_clear_requested(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_today_ctx_open(false);
+            if ui.get_today_tab() != 0 {
+                return;
+            }
+            let had = {
+                let mut list = state.recent_opened.lock().unwrap();
+                let had = !list.is_empty();
+                list.clear();
+                had
+            };
+            if had {
+                save_settings_file(&state);
+            }
+            refresh_recent_rows(&ui, &state);
+            ui.set_status_text(
+                if had {
+                    crate::i18n::tr("已清空最近打开记录（不会删除压缩包文件）")
+                } else {
+                    crate::i18n::tr("最近打开记录已经是空的")
+                }
+                .into(),
+            );
         });
     }
     // 全部解压
@@ -6818,6 +6999,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "overwrite" => ConflictChoice::Overwrite,
                 "skip" => ConflictChoice::Skip,
                 "rename" => ConflictChoice::Rename,
+                "keepnewer" => ConflictChoice::KeepNewer,
                 _ => ConflictChoice::Cancel,
             };
             if remember && choice != ConflictChoice::Cancel {
@@ -7682,7 +7864,9 @@ fn main() -> Result<(), slint::PlatformError> {
             show_info(
                 &ui,
                 crate::i18n::tr("UnzipLite 使用说明"),
-                crate::i18n::tr("1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包；本机隐藏/系统文件默认不显示。\n\
+                &format!(
+                    "{}\n{}",
+                    crate::i18n::tr("1. 启动后默认显示本机磁盘，单击选中、双击打开文件夹或压缩包；本机隐藏/系统文件默认不显示。\n\
                  2. 顶部路径栏的每一段都可以点击，直接跳到那一级；工具栏可「打开位置」「复制路径」。\n\
                  3. 双击压缩包后可浏览目录、搜索文件名，点「全部解压」选择保存位置，或点「解压到这里」直接解到压缩包旁边。\n\
                  4. 双击压缩包里的普通文件，会先解到临时目录再用系统默认程序打开；本机普通文件同样双击即可打开。\n\
@@ -7696,6 +7880,8 @@ fn main() -> Result<(), slint::PlatformError> {
                  12. 分卷压缩包：支持 .zip.001 / .7z.001 / .rar.001 / .tar.001 等连续分卷，也支持 .z01/.z02/.../.zip 分卷（打开最后的 .zip 或 .z01 都可以）；压缩包界面点「关闭压缩包」可返回本机浏览。\n\
                  13. 最近压缩包：工具栏点「最近压缩包」可查看最近打开的记录，以及今天新进入电脑的压缩包（桌面、下载、文档等），支持打开、所在位置和刷新。\n\
                  14. 测试压缩包：工具栏点「测试压缩包」（或右键本机选中的压缩包选「测试压缩包」）可检查压缩包是否损坏、密码是否正确，只校验不写出文件，支持取消；结果会显示剩余时间、压缩率和错误数。本机多选 2 个及以上压缩包时，可右键「批量测试所选」或直接点工具栏「测试压缩包」一次检查多个。"),
+                    crate::i18n::tr("15. 快捷键：Ctrl+O 打开压缩包，F5 刷新当前列表或最近压缩包，Esc 关闭弹窗或取消选中；最近压缩包里右键记录可移除单条或清空全部记录，不会删除压缩包文件。")
+                ),
             );
             ui.set_info_tall(true);
         });
@@ -7747,13 +7933,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             if !update::is_installed_build() {
+                let writable = update::portable_dir_writable();
                 match update::open_url(&info.release_url) {
                     Ok(()) => {
                         ui.set_about_app_status(crate::i18n::tr("已打开发布页").into());
                         ui.set_about_app_message(
-                            crate::i18n::tr(
-                                "当前为便携版，不会自动替换程序。请在发布页下载新的便携包，解压后覆盖旧文件；设置和密码库会保留。",
-                            )
+                            if writable {
+                                crate::i18n::tr(
+                                    "当前为便携版，不会自动替换程序。请在发布页下载新的便携包，解压后覆盖旧文件；设置和密码库会保留。",
+                                )
+                            } else {
+                                crate::i18n::tr(
+                                    "当前便携版所在目录不可写入，无法就地替换。请在发布页下载新的便携包，解压到有写入权限的文件夹后使用；设置和密码库会保留。",
+                                )
+                            }
                             .into(),
                         );
                     }
@@ -7799,6 +7992,48 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_about_toggle_language(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if state.update_busy.load(Ordering::SeqCst)
+                || ui.get_about_app_busy()
+                || ui.get_about_unrar_busy()
+            {
+                return;
+            }
+            let new_en = {
+                let mut guard = state.english.lock().unwrap();
+                *guard = !*guard;
+                *guard
+            };
+            crate::i18n::set_english(new_en);
+            ui.global::<Lang>().set_english(new_en);
+            save_settings_file(&state);
+            // 立即刷新「关于」窗口中的动态文案和主界面当前视图
+            update_about_ui(&ui, &state, "");
+            refresh_destination_menu(&ui, &state);
+            refresh_tabs(&ui, &state);
+            refresh_encoding_label(&ui, &state);
+            if let Some(archive) = state.archive.lock().unwrap().clone() {
+                let entries = state.entries_all.lock().unwrap().clone();
+                ui.set_archive_meta(archive_summary_meta(&archive, &entries).into());
+            }
+            refresh_action(&ui, &state);
+            if ui.get_today_visible() {
+                show_today_tab(&ui, &state, ui.get_today_tab());
+            }
+            ui.set_status_text(
+                if new_en {
+                    crate::i18n::tr("已切换为英文界面")
+                } else {
+                    crate::i18n::tr("已切换为中文界面")
+                }
+                .into(),
+            );
         });
     }
     {

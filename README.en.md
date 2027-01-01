@@ -10,7 +10,7 @@ A simple, clean, offline open-source archive extractor for Windows. Built native
 > - This is still an **early version (0.5.x)**. Extraction problems tend to appear with very large files, unusual split volumes, and corrupted or maliciously crafted archives. **Back up important data before extracting it.**
 > - The same notice appears on first launch; tick "Don't show again" to skip it in the future.
 
-> Current version: **v0.5.21** · Windows 10 / 11 x64 · License: **GPL-3.0-only**. Highlights: a first-launch notice about extraction-only and early-version backup; the encrypted-RAR prompt now offers a one-click **Download UnRAR** button when UnRAR is missing; the startup update option now explicitly says it only fetches the version number online and uploads no personal data.
+> Current version: **v0.5.21** · Windows 10 / 11 x64 · License: **GPL-3.0-only**. Highlights: a first-launch notice about extraction-only and early-version backup; the encrypted-RAR prompt now offers a one-click **Download UnRAR** button when UnRAR is missing; the startup update option now explicitly says it only fetches the version number online and uploads no personal data; extraction progress now shows extracted / total size with speed and ETA; same-name conflicts can keep the newer file by modified time; completion and failure summaries show counts, elapsed time, destination and classified error advice; recent archives gain a modified-time column and right-click actions; long paths and special characters are supported; read-only portable folders get a clear update notice; Ctrl+O / F5 / Esc shortcuts; and an in-app language switch in About that persists across restarts.
 
 ## Download
 
@@ -41,7 +41,7 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 ### Installer vs. portable
 
 - **Installer**: the first screen lets you choose Simplified Chinese or English; the default location is `%LocalAppData%\Programs\UnzipLite`. Optional tasks add a desktop shortcut and the "Extract with UnzipLite" right-click menu. Uninstalling removes the app, shortcuts, and Explorer entries while keeping your settings and encrypted password vault in `%APPDATA%\UnzipLite`.
-- **Portable**: Chinese by default. For English, create `language.txt` containing `en` next to `UnzipLite.exe`, pass `--lang=en`, or set the `UNZIPLITE_LANG=en` environment variable.
+- **Portable**: Chinese by default. For English, click the **English / 中文** button in **Help → About UnzipLite** to switch instantly (saved to `%APPDATA%\UnzipLite\settings.ini`), create `language.txt` containing `en` next to `UnzipLite.exe`, pass `--lang=en`, or set the `UNZIPLITE_LANG=en` environment variable.
 - Both packages contain only the app, documentation, and licenses — no personal settings or password data.
 
 ## Features
@@ -52,9 +52,16 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 - **Open from anywhere**: browse This PC and drives in-app, drag and drop archives onto the window, or open via Explorer context menu / "Open with" / Send To.
 - **Tabs & recent archives**: keep up to 6 archives open in tabs; "Recent archives" groups what you opened today and earlier.
 - **Archive browsing**: folder tree, breadcrumb path bar, in-archive search, sorting by name or size, "Show in Folder", and "Copy Path".
-- **Smart extraction**: extract all or selected items, batch extraction of multiple archives, extract into a separate folder by default, progress with current file and percentage, cancel with automatic cleanup of partial files.
+- **Smart extraction**: extract all or selected items, batch extraction of multiple archives, extract into a separate folder by default, progress with current file, percentage, extracted / total size, speed and ETA, cancel with automatic cleanup of partial files.
+- **Result summary**: extraction success and failure both show a structured summary dialog with files written and size, skipped count, failed count, elapsed time, destination, and error reason with actionable advice; successful extraction also offers **Open Folder**.
 - **Passwords**: encrypted ZIP (ZipCrypto / AES) and 7Z (including header encryption) are supported; the password dialog can reveal the password, and verified passwords can be saved to the Password Vault encrypted with Windows DPAPI for the current user.
-- **Conflict handling**: ask before overwriting — overwrite, skip, keep both (auto-rename), or cancel, with "apply to all remaining files".
+- **Conflict handling**: ask before overwriting — overwrite, skip, keep newer (compare modified time), keep both (auto-rename), or cancel, with "apply to all remaining files"; the default policy menu also offers keep-newer.
+- **Recent archives**: shows name, opened time, size, parent folder and modified time; right-click a record to show it in its folder, remove that record, or clear all records (archive files are never deleted); F5 refreshes the list.
+- **Classified errors**: CRC/checksum mismatch, truncated archives, missing volumes and unsafe paths are classified separately with re-download / completeness / volume tips.
+- **Long paths & special characters**: paths beyond 260 characters use the Windows `\\?\` extended form; Chinese, spaces and `#&%+()[]` work normally, while characters invalid in Windows filenames (`? * < > " |` and control characters) are replaced with underscores.
+- **Portable update notice**: detects whether the portable folder is writable; if it is read-only (for example under Program Files), the update prompt explains that in-place replacement is impossible and guides you to download a new portable package into a writable folder.
+- **Shortcuts**: `Ctrl+O` opens an archive, `F5` refreshes the current list or recent archives, `Esc` closes dialogs/clears selection, `Ctrl+A` selects all, `Ctrl+C` copies files, `Alt+←/→` navigates history, `Delete` moves local items to the recycle bin.
+- **In-app language switch**: the **English / 中文** button at the top-right of **Help → About UnzipLite** immediately refreshes all static and dynamic text and persists the choice across restarts.
 - **ZIP filename encoding**: switch between Auto / GBK / UTF-8 / Raw for garbled filenames.
 - **Split archives**: `.001/.002/...` continuous volumes and `.z01/.z02/.../.zip` ZIP volumes; clear messages when a volume is missing.
 - **Preview & file actions**: PDF first-page thumbnails and Word (`.docx`) text thumbnails; open local or archived files with the default app; drag files out to Explorer or copy them to the clipboard with Ctrl+C; delete local items to the Recycle Bin.
@@ -81,6 +88,43 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 - Passwords that are not saved live only in memory and are never logged or written to disk.
 - Saved passwords are encrypted with Windows DPAPI (`%APPDATA%\UnzipLite\passwords.dat`) and cannot be decrypted by another user or computer.
 - Corrupted or truncated archives produce an error message instead of crashing.
+
+## Known limitations
+
+- Extraction only; cannot create, modify, add to, or delete entries inside archives (use 7-Zip, Bandizip, etc. for packing).
+- Encrypted RAR (including encrypted headers) requires the optional UnRAR module; the built-in open-source engine can only detect it and explain the requirement, not decrypt it.
+- A few rare ZIP volume variants remain unsupported (ZIP64 `.z01` volumes and central directories spanning multiple volumes); the app shows a clear message when it encounters one.
+- Single-stream formats (GZ / BZ2 / XZ / ZST) usually carry no original filename or modification time; the output name drops the compressed suffix and the timestamp is the extraction time. ZIP/7Z/TAR/RAR restore original timestamps whenever available.
+- Symlink/hardlink entries inside RAR and similar formats are skipped for safety instead of being created as links.
+- The installer is not commercially code-signed, so Windows SmartScreen may warn about an unknown publisher.
+- The portable build never replaces itself; it opens the release page. If placed in a read-only folder, it clearly explains that in-place replacement is not possible.
+- Still an early 0.5.x version — test unusual archives in a scratch folder and back up important data first.
+
+## FAQ
+
+**1. Extraction reports "File checksum failed (CRC mismatch)" — what now?**
+The data of an entry does not match its recorded checksum, typically because the download/copy was incomplete, the transfer corrupted data, or the archive was modified. Download the archive again or run **Test Archive**; if only some entries are damaged, obtain a fresh copy of the archive and keep backups of important data.
+
+**2. It says "Missing volume" or "The archive is incomplete or truncated" — what now?**
+All volumes of a split archive must be in the same folder with unchanged names: for `.001/.002/...` include every part starting at `.001`; for `.z01/.z02/.../.zip` keep the `.z01` parts together with the final `.zip`. Then reopen the main/first file. For a regular archive this usually means the download was incomplete — download it again.
+
+**3. Why does Windows show "Unknown publisher"?**
+The installer has no commercial code-signing certificate. Download only from this repository's Releases, choose **More info → Run anyway**, and verify the SHA-256 with the PowerShell snippet in the README before installing.
+
+**4. Why does encrypted RAR need a separate UnRAR download?**
+To keep the main program's GPL-3.0 licensing clean, UnzipLite does not bundle or link UnRAR. Encrypted RAR uses RARLAB's UnRAR module, downloadable with one click from the prompt or **About**, installed under `%APPDATA%\UnzipLite\unrar` and used under the UnRAR license. Unless installed, it is never called; regular archives and regular RAR still work.
+
+**5. Why can't the portable build update itself like the installer?**
+The portable build may live in any folder (including a read-only `Program Files`). Click **Open release page**, download the new portable package, and overwrite the old `UnzipLite.exe` and docs; settings and the password vault in `%APPDATA%\UnzipLite` are kept. If the current folder is read-only, extract the new package to a writable folder instead.
+
+**6. Garbled Chinese ZIP filenames?**
+Open the ZIP and click the **Filename encoding** button in the info bar to cycle Auto / GBK / UTF-8 / Raw; the list reloads using the chosen encoding.
+
+**7. How do I switch between Chinese and English?**
+Open **Help → About UnzipLite** and click **English / 中文** at the top right — it applies immediately and is saved. You can also use `--lang=en`, `UNZIPLITE_LANG=en`, or `language.txt`.
+
+**8. Why does progress sometimes show only extracted size, without a total?**
+Single-stream formats or archives without size metadata cannot know the total uncompressed size in advance, so only the extracted size and speed are shown. Formats with a readable directory (ZIP/7Z/TAR, etc.) show `Extracted X / Total Y` plus ETA.
 
 ## Memory usage reference (v0.5.21, measured)
 

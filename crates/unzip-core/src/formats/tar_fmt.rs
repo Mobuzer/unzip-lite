@@ -26,8 +26,11 @@ fn open_decoder(path: &Path, format: Format) -> Result<Box<dyn Read>, UnzipError
 
 fn tar_err(e: std::io::Error) -> UnzipError {
     match e.kind() {
-        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
-            UnzipError::Corrupt(format!("压缩包已损坏或格式不正确：{e}"))
+        std::io::ErrorKind::UnexpectedEof => {
+            UnzipError::Truncated(format!("压缩包数据不完整：{e}"))
+        }
+        std::io::ErrorKind::InvalidData => {
+            UnzipError::ChecksumMismatch(format!("压缩数据校验失败或格式不正确：{e}"))
         }
         _ => UnzipError::Io(e),
     }

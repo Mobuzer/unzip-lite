@@ -618,6 +618,23 @@ pub fn extract_archive(
     let mut go_rename: Vec<&EntryInfo> = Vec::new();
     let mut skipped = 0usize;
 
+    let keep_existing = |target: &std::path::Path, entry: &EntryInfo| -> bool {
+        let Some(modified) = entry.modified else {
+            return true;
+        };
+        let Ok(meta) = fs::metadata(target) else {
+            return false;
+        };
+        let Ok(m) = meta.modified() else {
+            return false;
+        };
+        let existing = m
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        existing >= modified
+    };
+
     for e in &wanted {
         let Some(rel) = safe_rel_path(&e.name) else {
             skipped += 1;
@@ -635,6 +652,13 @@ pub fn extract_archive(
                                 skipped += 1;
                             }
                             formats::ConflictChoice::Rename => go_rename.push(e),
+                            formats::ConflictChoice::KeepNewer => {
+                                if keep_existing(&target, e) {
+                                    skipped += 1;
+                                } else {
+                                    go_overwrite.push(e);
+                                }
+                            }
                             formats::ConflictChoice::Cancel => return Err(UnzipError::Cancelled),
                         },
                         None => return Err(UnzipError::Conflict(rel.display().to_string())),
@@ -654,6 +678,13 @@ pub fn extract_archive(
             OverwritePolicy::Rename => {
                 if exists {
                     go_rename.push(e);
+                } else {
+                    go_overwrite.push(e);
+                }
+            }
+            OverwritePolicy::KeepNewer => {
+                if exists && keep_existing(&target, e) {
+                    skipped += 1;
                 } else {
                     go_overwrite.push(e);
                 }

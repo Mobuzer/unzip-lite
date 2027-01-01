@@ -20,8 +20,10 @@ fn map_err(e: RarError) -> UnzipError {
         RarError::Io(io) | RarError::Output(io) => UnzipError::Io(io),
         RarError::NotRar => UnzipError::Corrupt("不是有效的 RAR 文件".to_string()),
         RarError::Corrupt(d) => UnzipError::Corrupt(format!("RAR 数据损坏：{d}")),
-        RarError::Truncated => UnzipError::Corrupt("RAR 文件不完整".to_string()),
-        RarError::ChecksumMismatch => UnzipError::Corrupt("RAR 文件校验和不匹配".to_string()),
+        RarError::Truncated => UnzipError::Truncated("RAR 文件不完整".to_string()),
+        RarError::ChecksumMismatch => {
+            UnzipError::ChecksumMismatch("RAR 文件校验和不匹配".to_string())
+        }
         RarError::Unsupported(u) => match u {
             rar_reader::Unsupported::EncryptedData | rar_reader::Unsupported::EncryptedHeaders => {
                 UnzipError::RarEncrypted
@@ -29,7 +31,7 @@ fn map_err(e: RarError) -> UnzipError {
             other => UnzipError::Other(format!("该 RAR 使用了暂不支持的特性：{other:?}")),
         },
         RarError::Limit(_) => UnzipError::Other("RAR 超出安全限制（可能已损坏或异常）".to_string()),
-        RarError::MissingVolume(n) => UnzipError::Other(format!("缺少 RAR 分卷：第 {n} 卷")),
+        RarError::MissingVolume(n) => UnzipError::MissingVolume(format!("RAR 第 {n} 卷")),
         RarError::WrongVolume { expected, found } => UnzipError::Other(format!(
             "RAR 分卷顺序不对：需要第 {expected} 卷，实际是第 {found} 卷"
         )),
@@ -179,10 +181,10 @@ pub fn extract(
         if entry.encrypted {
             return Err(UnzipError::RarEncrypted);
         }
-        let Some(mut out) = sink.open_target(&entry.name)? else {
+        let mtime = entry.modified.and_then(rar_mtime);
+        let Some(mut out) = sink.open_target_with_mtime(&entry.name, mtime)? else {
             continue;
         };
-        let mtime = entry.modified.and_then(rar_mtime);
         let mut writer = ProgressWriter {
             file: &mut out,
             p: &mut p,

@@ -22,7 +22,7 @@ fn map_err(e: SzError) -> UnzipError {
             UnzipError::Other(format!("不支持的 7Z 压缩算法：{m}"))
         }
         SzError::ChecksumVerificationFailed | SzError::NextHeaderCrcMismatch => {
-            corrupt("7Z 数据校验失败，压缩包可能已损坏")
+            UnzipError::ChecksumMismatch("7Z 数据校验失败，压缩包可能已损坏".to_string())
         }
         other => corrupt(other),
     }

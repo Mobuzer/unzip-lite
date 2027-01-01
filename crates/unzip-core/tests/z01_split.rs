@@ -100,7 +100,7 @@ fn z01_split_zip_lists_and_extracts() {
     std::fs::copy(&final_zip, partial.join("sample.zip")).unwrap();
     std::fs::copy(dir.join("sample.z01"), partial.join("sample.z01")).unwrap();
     let err2 = list(&partial.join("sample.zip"), None).unwrap_err().to_string();
-    assert!(err2.contains("缺少 sample.z02"), "缺 .z02 提示不对：{err2}");
+    assert!(err2.contains("缺少分卷：sample.z02"), "缺 .z02 提示不对：{err2}");
 
     let _ = std::fs::remove_dir_all(&alone);
     let _ = std::fs::remove_dir_all(&partial);

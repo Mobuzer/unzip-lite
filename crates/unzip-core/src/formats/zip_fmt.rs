@@ -26,7 +26,15 @@ fn map_zip_err(e: ZipError) -> UnzipError {
         // 面向普通用户的坏包/截断包统一用中文，不把 zip 库的英文内部信息直接露在界面上；
         // 分卷主文件缺少 .z01/.z02 时保留原始标记，交给 refine_split_err 给出缺卷提示
         ZipError::InvalidArchive(msg) if msg.contains("Multi-disk") => corrupt(msg),
-        ZipError::InvalidArchive(_) => corrupt("不是有效的 ZIP 压缩包，文件可能已损坏或被截断"),
+        ZipError::InvalidArchive(msg) if msg.contains("Truncated") || msg.contains("truncated") => {
+            UnzipError::Truncated(msg.to_string())
+        }
+        ZipError::InvalidArchive(msg) if msg.contains("CRC") || msg.contains("checksum") => {
+            UnzipError::ChecksumMismatch(msg.to_string())
+        }
+        ZipError::InvalidArchive(_) => UnzipError::Corrupt(
+            "不是有效的 ZIP 压缩包，文件可能已损坏或被截断".to_string(),
+        ),
         ZipError::CompressionMethodNotSupported(_) => corrupt("ZIP 使用了暂不支持的压缩方式"),
         other => corrupt(other),
     }
@@ -56,7 +64,7 @@ fn refine_split_err(path: &Path, e: UnzipError) -> UnzipError {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        return UnzipError::Other(format!(
+        return UnzipError::MissingVolume(format!(
             "「{name}」是分卷压缩包的主文件，但缺少配套的 .z01/.z02 分卷；请把所有分卷放在同一文件夹后再打开"
         ));
     }
@@ -279,8 +287,8 @@ pub fn verify(
             let n = match entry.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    return Err(corrupt(format!(
-                        "ZIP 数据校验失败，文件「{}」可能已损坏（CRC 校验不一致或数据被截断）",
+                    return Err(UnzipError::ChecksumMismatch(format!(
+                        "文件「{}」CRC 校验不一致或数据被截断",
                         p.current_name
                     )));
                 }

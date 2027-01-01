@@ -59,6 +59,7 @@ export struct VaultRow {
 export struct TodayRow {
     name: string,
     detail: string,
+    modified: string,
     path: string,
 }
 
@@ -559,6 +560,7 @@ export component AppWindow inherits Window {
     callback about-check-app-update();
     callback about-app-action();
     callback about-startup-check-toggled(bool);
+    callback about-toggle-language();
 
     // 最近压缩包弹窗：最近打开记录 + 今天新进入电脑（按创建时间）的压缩包
     in property <bool> today-visible;
@@ -566,12 +568,18 @@ export component AppWindow inherits Window {
     in property <string> today-summary;
     in property <string> today-empty-text;
     in property <int> today-tab: 0;
+    in-out property <bool> today-ctx-open: false;
+    in-out property <string> today-ctx-path: "";
+    in-out property <length> today-ctx-x: 0px;
+    in-out property <length> today-ctx-y: 0px;
     callback today-requested();
     callback today-closed();
     callback today-refresh-requested();
     callback today-tab-requested(int);
     callback today-open-requested(string);
     callback today-open-folder-requested(string);
+    callback today-remove-requested(string);
+    callback today-clear-requested();
 
     in property <bool> vault-visible;
     in property <[VaultRow]> vault-used;
@@ -611,6 +619,8 @@ export component AppWindow inherits Window {
     callback welcome-confirmed(bool);
     // 长文本提示（如使用说明）使用更高的弹窗，避免内容被裁切
     in property <bool> info-tall;
+    // 解压完成/失败的汇总信息使用稍高的提示弹窗，容纳多行统计
+    in property <bool> info-summary;
     // 测试压缩包弹窗：校验进行中显示进度，结束后原地显示结果
     in property <bool> test-visible;
     in property <bool> test-busy;
@@ -1672,7 +1682,15 @@ export component AppWindow inherits Window {
                 return accept;
             } else if (root.today-visible) {
                 if (event.text == Key.Escape) {
-                    root.today-closed();
+                    if (root.today-ctx-open) {
+                        root.today-ctx-open = false;
+                    } else {
+                        root.today-closed();
+                    }
+                    return accept;
+                } else if (event.text == Key.F5) {
+                    root.today-ctx-open = false;
+                    root.today-refresh-requested();
                     return accept;
                 }
                 return accept;
@@ -1690,6 +1708,9 @@ export component AppWindow inherits Window {
                 return accept;
             } else if (event.text == Key.A && event.modifiers.control) {
                 root.nav-key("select-all");
+                return accept;
+            } else if (event.text == Key.O && event.modifiers.control) {
+                root.open-requested();
                 return accept;
             } else if (event.text == Key.C && event.modifiers.control) {
                 root.nav-key("copy-files");
@@ -1864,14 +1885,19 @@ export component AppWindow inherits Window {
                     alignment: end;
                     Rectangle { horizontal-stretch: 1; }
                     MonoButton {
-                        width: 68px;
+                        width: 60px;
                         text: (Lang.english ? "Cancel" : "取消");
                         clicked => { root.conflict-choice("cancel", root.conflict-remember); }
                     }
                     MonoButton {
-                        width: 68px;
+                        width: 60px;
                         text: (Lang.english ? "Skip" : "跳过");
                         clicked => { root.conflict-choice("skip", root.conflict-remember); }
+                    }
+                    MonoButton {
+                        width: Lang.english ? 96px : 80px;
+                        text: (Lang.english ? "Keep newer" : "保留较新");
+                        clicked => { root.conflict-choice("keepnewer", root.conflict-remember); }
                     }
                     MonoButton {
                         width: Lang.english ? 98px : 84px;
@@ -2038,7 +2064,7 @@ export component AppWindow inherits Window {
 
         if root.info-visible : Rectangle {
             width: 420px;
-            height: root.info-tall ? 780px : 230px;
+            height: root.info-tall ? 780px : (root.info-summary ? 330px : 230px);
             background: white;
             border-radius: 12px;
             border-width: 1px;
@@ -2181,7 +2207,23 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: 22px;
                 spacing: 8px;
-                Text { text: (Lang.english ? "About UnzipLite" : "关于 UnzipLite"); font-size: 17px; font-weight: 600; color: #111111; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: (Lang.english ? "About UnzipLite" : "关于 UnzipLite");
+                        font-size: 17px;
+                        font-weight: 600;
+                        color: #111111;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    MonoButton {
+                        width: 88px;
+                        text: (Lang.english ? "中文" : "English");
+                        enabled: !root.about-app-busy && !root.about-unrar-busy;
+                        clicked => { root.about-toggle-language(); }
+                    }
+                }
                 Text { text: root.about-version; font-size: 12px; color: #555555; }
                 Text {
                     text: (Lang.english ? "Extract only — does not create archives. Supports ZIP, 7Z, TAR, GZ, BZ2, XZ, ZST and regular RAR." : "只解压，不创建压缩包。支持 ZIP、7Z、TAR、GZ、BZ2、XZ、ZST 和普通 RAR。");
@@ -2307,7 +2349,7 @@ export component AppWindow inherits Window {
             border-radius: 12px;
             border-width: 1px;
             border-color: #e2e2e2;
-            VerticalLayout {
+            today-body := VerticalLayout {
                 padding: 20px;
                 spacing: 10px;
                 HorizontalLayout {
@@ -2324,13 +2366,13 @@ export component AppWindow inherits Window {
                         width: Lang.english ? 122px : 86px;
                         text: (Lang.english ? "Recently Opened" : "最近打开");
                         primary: root.today-tab == 0;
-                        clicked => { root.today-tab-requested(0); }
+                        clicked => { root.today-ctx-open = false; root.today-tab-requested(0); }
                     }
                     MonoButton {
                         width: Lang.english ? 106px : 86px;
                         text: (Lang.english ? "Added Today" : "今日新增");
                         primary: root.today-tab == 1;
-                        clicked => { root.today-tab-requested(1); }
+                        clicked => { root.today-ctx-open = false; root.today-tab-requested(1); }
                     }
                 }
                 Text {
@@ -2384,17 +2426,39 @@ export component AppWindow inherits Window {
                                             overflow: elide;
                                         }
                                     }
-                                    TouchArea {
+                                    today-row-ta := TouchArea {
                                         mouse-cursor: pointer;
-                                        double-clicked => { root.today-open-requested(it.path); }
+                                        double-clicked => {
+                                            root.today-ctx-open = false;
+                                            root.today-open-requested(it.path);
+                                        }
+                                        pointer-event(event) => {
+                                            if (root.today-tab == 0 && event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                                root.today-ctx-path = it.path;
+                                                root.today-ctx-open = true;
+                                                root.today-ctx-x = today-row-ta.absolute-position.x - today-body.absolute-position.x + today-row-ta.mouse-x;
+                                                root.today-ctx-y = today-row-ta.absolute-position.y - today-body.absolute-position.y + today-row-ta.mouse-y;
+                                            } else if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                                                root.today-ctx-open = false;
+                                            }
+                                        }
                                     }
+                                }
+                                Text {
+                                    text: it.modified;
+                                    width: 112px;
+                                    font-size: 11px;
+                                    color: #666666;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                                 VerticalLayout {
                                     alignment: center;
                                     MiniButton {
                                         text: (Lang.english ? "Open" : "打开");
                                         width: 52px;
-                                        clicked => { root.today-open-requested(it.path); }
+                                        clicked => { root.today-ctx-open = false; root.today-open-requested(it.path); }
                                     }
                                 }
                                 VerticalLayout {
@@ -2402,7 +2466,7 @@ export component AppWindow inherits Window {
                                     MiniButton {
                                         text: (Lang.english ? "Show in Folder" : "所在位置");
                                         width: 68px;
-                                        clicked => { root.today-open-folder-requested(it.path); }
+                                        clicked => { root.today-ctx-open = false; root.today-open-folder-requested(it.path); }
                                     }
                                 }
                             }
@@ -2420,20 +2484,94 @@ export component AppWindow inherits Window {
                     alignment: end;
                     Rectangle { horizontal-stretch: 1; }
                     Text {
-                        text: (Lang.english ? "Double-click an archive to open it" : "双击压缩包可直接打开");
+                        text: (Lang.english ? "Double-click to open; right-click for actions" : "双击打开；右键记录可移除或清空");
                         font-size: 11px;
                         color: #888888;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
                     MonoButton {
                         text: (Lang.english ? "Refresh" : "刷新");
                         width: 64px;
-                        clicked => { root.today-refresh-requested(); }
+                        clicked => { root.today-ctx-open = false; root.today-refresh-requested(); }
                     }
                     MonoButton {
                         text: (Lang.english ? "Close" : "关闭");
                         primary: true;
-                        clicked => { root.today-closed(); }
+                        clicked => { root.today-ctx-open = false; root.today-closed(); }
+                    }
+                }
+            }
+            if root.today-ctx-open : Rectangle {
+                x: root.today-ctx-x > 484px ? 484px : (root.today-ctx-x < 4px ? 4px : root.today-ctx-x);
+                y: root.today-ctx-y > 430px ? 430px : (root.today-ctx-y < 4px ? 4px : root.today-ctx-y);
+                width: 172px;
+                height: 114px;
+                background: white;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: #cccccc;
+                drop-shadow-blur: 8px;
+                drop-shadow-offset-x: 2px;
+                drop-shadow-offset-y: 3px;
+                drop-shadow-color: #00000033;
+                VerticalLayout {
+                    padding: 4px;
+                    spacing: 0px;
+                    Rectangle {
+                        height: 34px;
+                        background: transparent;
+                        Text {
+                            text: (Lang.english ? "Show in Folder" : "打开所在位置");
+                            font-size: 12px;
+                            color: #111111;
+                            vertical-alignment: center;
+                            x: 10px;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.today-ctx-open = false;
+                                root.today-open-folder-requested(root.today-ctx-path);
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: transparent;
+                        Text {
+                            text: (Lang.english ? "Remove from list" : "移除这条记录");
+                            font-size: 12px;
+                            color: #111111;
+                            vertical-alignment: center;
+                            x: 10px;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.today-ctx-open = false;
+                                root.today-remove-requested(root.today-ctx-path);
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 34px;
+                        background: transparent;
+                        Text {
+                            text: (Lang.english ? "Clear all records" : "清空全部记录");
+                            font-size: 12px;
+                            color: #b42318;
+                            vertical-alignment: center;
+                            x: 10px;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.today-ctx-open = false;
+                                root.today-clear-requested();
+                            }
+                        }
                     }
                 }
             }

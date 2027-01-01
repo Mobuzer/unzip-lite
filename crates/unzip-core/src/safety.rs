@@ -50,7 +50,17 @@ pub fn sanitize_entry_path(raw: &str) -> Result<PathBuf, UnzipError> {
         if RESERVED_NAMES.contains(&stem.trim().to_ascii_uppercase().as_str()) {
             return Err(bad());
         }
-        out.push(segment);
+        // Windows 文件名不允许 < > " | ? * 和控制字符；按常见解压软件的做法替换成下划线，
+        // 避免含有这些字符的压缩包直接解压失败。中文、空格、#、&、%、+、括号等保持原样。
+        let safe_segment: String = segment
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | '"' | '|' | '?' | '*' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        out.push(safe_segment);
     }
 
     if out.as_os_str().is_empty() {
@@ -129,5 +139,19 @@ mod tests {
         let p = join_under_root(root, "中文/文件.txt").unwrap();
         assert!(p.starts_with(root));
         assert!(join_under_root(root, "../x").is_err());
+    }
+
+    #[test]
+    fn replaces_windows_invalid_chars_and_keeps_special_names() {
+        assert_eq!(
+            sanitize_entry_path("目录/a?b*c.txt").unwrap(),
+            PathBuf::from("目录").join("a_b_c.txt")
+        );
+        assert_eq!(
+            sanitize_entry_path("中文 空格/#&%+()[]/说明.txt").unwrap(),
+            PathBuf::from("中文 空格")
+                .join("#&%+()[]")
+                .join("说明.txt")
+        );
     }
 }

@@ -18,6 +18,19 @@ This release addresses publishing feedback by strengthening the first-run notice
 - **Memory usage reference (measured)**: on Windows 11 x64 with the v0.5.21 release build and an isolated clean settings directory: idle working set about **84 MB**; peak working set while extracting a single 1 GB zero-filled file from a regular ZIP (Deflate Fastest, about 10 MB compressed) about **91 MB**, with 1,073,741,824 output bytes verified in about 3.7 seconds. Format, split volumes, entry count, encryption, and concurrency can change actual usage — treat this as an order-of-magnitude reference.
 - **Docs and version**: bumped to `0.5.21`; README and README.en updated for v0.5.21.
 
+## Additional improvements (same v0.5.21 release)
+
+- **Richer extraction progress**: status bar now shows the current file, percentage, `Extracted X / Total Y`, speed, and ETA.
+- **Conflict policy upgrade**: the dialog adds **Keep newer** (compare modified time); the Extract All menu can set the default policy to keep the newer file by modified time.
+- **Completion/failure summary**: shows files written, size, skipped count, failed count, elapsed time, saved/target location; failures include the reason and a suggested fix.
+- **Recent archives improvements**: added a modified-time column; right-click a record to show it in its folder, remove one record, or clear all records without deleting files.
+- **Classified errors**: checksum/CRC mismatch, truncated archives, missing volumes, and unsafe paths are classified with targeted advice.
+- **Long paths & special characters**: paths over 260 characters use the `\\?\` extended form; Chinese, spaces, and `#&%+()[]` work normally; characters invalid in Windows filenames are replaced with underscores.
+- **Read-only portable notice**: explains that replacement in place is impossible and guides you to a new portable package in a writable folder.
+- **Shortcuts**: `Ctrl+O` opens an archive, `F5` refreshes the current list/recent archives, `Esc` closes dialogs (existing `Ctrl+A`, `Ctrl+C`, `Alt+←/→`, `Delete` kept).
+- **In-app language switch**: a button at the top-right of About switches Chinese/English immediately and saves the choice across restarts.
+- **README / FAQ**: Chinese and English docs now cover known limitations and common questions (CRC errors, missing volumes, SmartScreen, UnRAR licensing, portable updates, garbled filenames, language switching).
+
 ## Verify after download (PowerShell)
 
 The installer is not commercially code-signed, so verify its SHA-256 after downloading. This snippet assumes the installer is in your default Downloads folder; change `$dir` on the first line if needed:

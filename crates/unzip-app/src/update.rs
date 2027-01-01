@@ -345,6 +345,36 @@ pub fn is_installed_build() -> bool {
         .unwrap_or(false)
 }
 
+/// 便携版所在目录是否可写。便携版解压到 Program Files 等受保护目录时不可写，
+/// 更新提示需要明确告知无法就地替换，只能下载新便携包。
+pub fn portable_dir_writable() -> bool {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    else {
+        return false;
+    };
+    let probe = dir.join(format!(
+        ".unziplite-write-test-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// 启动新版本安装程序做原位升级，保留语言、设置与密码库。
 pub fn launch_installer(installer: &Path, english: bool) -> Result<(), String> {
     if !installer.is_file() {

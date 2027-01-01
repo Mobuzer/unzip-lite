@@ -9,8 +9,37 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 static PART_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Windows 长路径兼容：路径接近 MAX_PATH 时加上 `\\?\` 前缀，避免超过 260 字符时创建/改名失败。
+#[cfg(windows)]
+fn fs_path(path: &Path) -> PathBuf {
+    if path.as_os_str().len() < 220 {
+        return path.to_path_buf();
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        return abs;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+    }
+    PathBuf::from(format!(r"\\?\{s}"))
+}
+
+#[cfg(not(windows))]
+fn fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
 
 use crate::encoding::NameEncoding;
 use crate::error::UnzipError;
@@ -61,7 +90,7 @@ fn z01_related(path: &Path) -> Result<Option<(PathBuf, Option<PathBuf>)>, UnzipE
         .unwrap_or_default();
     if name.ends_with(".z01") {
         let Some(final_zip) = sibling_ignore_case(path, ".zip") else {
-            return Err(UnzipError::Other(format!(
+            return Err(UnzipError::MissingVolume(format!(
                 "找不到配套的 .zip 分卷：{}",
                 path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
             )));
@@ -112,8 +141,8 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
     }
     for (idx, (num, _)) in numbered.iter().enumerate() {
         if *num != idx as u32 + 1 {
-            return Err(UnzipError::Other(format!(
-                "找不到分卷文件：缺少 {stem}.z{:02}",
+            return Err(UnzipError::MissingVolume(format!(
+                "{stem}.z{:02}",
                 idx + 1
             )));
         }
@@ -234,8 +263,8 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
         let disks_in_archive = disk_no.max(cd_disk) as usize + 1;
         // 除 .z01/.z02/… 外，最后的 .zip 本身也是最后一卷。
         if disks_in_archive > numbered_parts + 1 {
-            return Err(UnzipError::Other(format!(
-                "找不到分卷文件：缺少 {stem}.z{:02}",
+            return Err(UnzipError::MissingVolume(format!(
+                "{stem}.z{:02}",
                 numbered_parts + 1
             )));
         }
@@ -432,8 +461,8 @@ fn resolve_split_volume(path: &Path) -> Result<SplitVolume, UnzipError> {
     }
     if n == 1 {
         let _ = std::fs::remove_file(&temp);
-        return Err(UnzipError::Other(format!(
-            "找不到分卷文件：缺少 {base_name}.002"
+        return Err(UnzipError::MissingVolume(format!(
+            "{base_name}.002"
         )));
     }
     Ok(SplitVolume {
@@ -546,6 +575,8 @@ pub enum OverwritePolicy {
     Overwrite,
     Skip,
     Rename,
+    /// 保留较新的文件：压缩包里的条目比目标位置现有文件新才覆盖，否则跳过。
+    KeepNewer,
 }
 
 /// 同名文件冲突时用户的选择（界面弹窗询问后用）。
@@ -554,6 +585,8 @@ pub enum ConflictChoice {
     Overwrite,
     Skip,
     Rename,
+    /// 保留修改时间较新的那一份；压缩包条目更新时覆盖，否则跳过。
+    KeepNewer,
     Cancel,
 }
 
@@ -707,21 +740,23 @@ impl<'a> Drop for ExtractSink<'a> {
     fn drop(&mut self) {
         // 解压中途取消或失败时，不留下写到一半的文件或新建的文件/目录。
         if let Some(temp) = self.pending_temp.take() {
-            let _ = std::fs::remove_file(temp);
+            let _ = std::fs::remove_file(fs_path(&temp));
         }
         if self.committed {
             for (backup, _) in self.backups.drain(..) {
-                let _ = std::fs::remove_file(backup);
+                let _ = std::fs::remove_file(fs_path(&backup));
             }
             return;
         }
         // 先恢复被覆盖的原有文件（倒序，支持同名条目多次覆盖），再清掉本次新建的条目。
         for (backup, target) in self.backups.drain(..).rev() {
-            let _ = std::fs::remove_file(&target);
-            if std::fs::rename(&backup, &target).is_err() {
+            let disk_target = fs_path(&target);
+            let disk_backup = fs_path(&backup);
+            let _ = std::fs::remove_file(&disk_target);
+            if std::fs::rename(&disk_backup, &disk_target).is_err() {
                 // 改名失败时退回复制，尽量恢复原文件；仍失败则保留备份文件不删，避免丢数据。
-                if std::fs::copy(&backup, &target).is_ok() {
-                    let _ = std::fs::remove_file(&backup);
+                if std::fs::copy(&disk_backup, &disk_target).is_ok() {
+                    let _ = std::fs::remove_file(&disk_backup);
                 } else {
                     eprintln!(
                         "[UnzipLite] 无法恢复被覆盖的文件，原文件备份保留在：{}",
@@ -731,10 +766,11 @@ impl<'a> Drop for ExtractSink<'a> {
             }
         }
         for p in self.created.drain(..).rev() {
+            let disk_p = fs_path(&p);
             if p.is_dir() {
-                let _ = std::fs::remove_dir(&p);
+                let _ = std::fs::remove_dir(&disk_p);
             } else {
-                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(&disk_p);
             }
         }
     }
@@ -768,7 +804,7 @@ impl<'a> ExtractSink<'a> {
         let mut missing = Vec::new();
         let mut cur = Some(dir);
         while let Some(d) = cur {
-            if d.exists() {
+            if fs_path(d).exists() {
                 break;
             }
             missing.push(d.to_path_buf());
@@ -778,7 +814,7 @@ impl<'a> ExtractSink<'a> {
             cur = d.parent();
         }
         if !missing.is_empty() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(fs_path(dir))?;
             for d in missing.into_iter().rev() {
                 self.created.push(d);
             }
@@ -797,9 +833,18 @@ impl<'a> ExtractSink<'a> {
     /// 为该条目准备输出文件：走路径安全校验、创建父目录、处理覆盖策略。
     /// 返回 `Ok(None)` 表示按策略跳过；Ask 遇到冲突返回 [`UnzipError::Conflict`]。
     pub fn open_target(&mut self, raw_name: &str) -> Result<Option<std::fs::File>, UnzipError> {
+        self.open_target_with_mtime(raw_name, None)
+    }
+
+    /// 同 [`Self::open_target`]，并携带压缩包记录的修改时间，用于「保留较新文件」策略。
+    pub fn open_target_with_mtime(
+        &mut self,
+        raw_name: &str,
+        mtime: Option<SystemTime>,
+    ) -> Result<Option<std::fs::File>, UnzipError> {
         let rel = safety::sanitize_entry_path(raw_name)?;
         let mut target = self.root.join(&rel);
-        if target.exists() {
+        if fs_path(&target).exists() {
             match self.policy {
                 OverwritePolicy::Overwrite => {}
                 OverwritePolicy::Skip => {
@@ -807,6 +852,12 @@ impl<'a> ExtractSink<'a> {
                     return Ok(None);
                 }
                 OverwritePolicy::Rename => target = unique_target(&target),
+                OverwritePolicy::KeepNewer => {
+                    if existing_is_newer_or_equal(&target, mtime) {
+                        self.summary.files_skipped += 1;
+                        return Ok(None);
+                    }
+                }
                 OverwritePolicy::Ask => match self.resolver {
                     Some(resolve) => {
                         let display = rel.display().to_string();
@@ -817,6 +868,12 @@ impl<'a> ExtractSink<'a> {
                                 return Ok(None);
                             }
                             ConflictChoice::Rename => target = unique_target(&target),
+                            ConflictChoice::KeepNewer => {
+                                if existing_is_newer_or_equal(&target, mtime) {
+                                    self.summary.files_skipped += 1;
+                                    return Ok(None);
+                                }
+                            }
                             ConflictChoice::Cancel => return Err(UnzipError::Cancelled),
                         }
                     }
@@ -824,7 +881,7 @@ impl<'a> ExtractSink<'a> {
                 },
             }
         }
-        let is_new = !target.exists();
+        let is_new = !fs_path(&target).exists();
         if let Some(parent) = target.parent() {
             self.ensure_dir_tracked(parent)?;
         }
@@ -833,13 +890,13 @@ impl<'a> ExtractSink<'a> {
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".unziplite-part-{}-{seq}.tmp", std::process::id()));
-        let file = std::fs::File::create(&temp)?;
+        let file = std::fs::File::create(fs_path(&temp))?;
         // 覆盖已有文件前，先把原文件改名为同目录备份；全部解压成功后再删备份，
         // 失败或取消则由 Drop 还原，保证“覆盖了也还能恢复原文件”。
-        if !is_new && target.is_file() {
+        if !is_new && fs_path(&target).is_file() {
             let backup = parent.join(format!(".unziplite-bak-{}-{seq}.tmp", std::process::id()));
-            if let Err(e) = std::fs::rename(&target, &backup) {
-                let _ = std::fs::remove_file(&temp);
+            if let Err(e) = std::fs::rename(fs_path(&target), fs_path(&backup)) {
+                let _ = std::fs::remove_file(fs_path(&temp));
                 return Err(e.into());
             }
             self.backups.push((backup, target.clone()));
@@ -862,8 +919,8 @@ impl<'a> ExtractSink<'a> {
             self.summary.bytes_written += bytes;
             return Ok(());
         };
-        if let Err(e) = std::fs::rename(&temp, &target) {
-            let _ = std::fs::remove_file(&temp);
+        if let Err(e) = std::fs::rename(fs_path(&temp), fs_path(&target)) {
+            let _ = std::fs::remove_file(fs_path(&temp));
             self.pending_new = false;
             return Err(e.into());
         }
@@ -880,7 +937,7 @@ impl<'a> ExtractSink<'a> {
         self.pending_target = None;
         self.pending_new = false;
         if let Some(temp) = self.pending_temp.take() {
-            let _ = std::fs::remove_file(temp);
+            let _ = std::fs::remove_file(fs_path(&temp));
         }
     }
 
@@ -904,7 +961,7 @@ impl<'a> ExtractSink<'a> {
         p: &mut Progress,
         mtime: Option<std::time::SystemTime>,
     ) -> Result<u64, UnzipError> {
-        let Some(mut out) = self.open_target(raw_name)? else {
+        let Some(mut out) = self.open_target_with_mtime(raw_name, mtime)? else {
             return Ok(0);
         };
         match copy_with_progress(reader, &mut out, progress, p) {
@@ -954,6 +1011,21 @@ pub(crate) fn copy_with_progress(
     Ok(total)
 }
 
+/// 判断目标位置已有文件是否不旧于压缩包里的条目（用于「保留较新文件」）。
+/// 压缩包条目没有修改时间时，为避免误覆盖本机可能更新的文件，选择保留现有文件。
+fn existing_is_newer_or_equal(target: &Path, incoming: Option<SystemTime>) -> bool {
+    let Some(incoming) = incoming else {
+        return true;
+    };
+    let Ok(md) = std::fs::metadata(fs_path(target)) else {
+        return false;
+    };
+    let Ok(existing) = md.modified() else {
+        return false;
+    };
+    existing >= incoming
+}
+
 /// 同名文件改名：“名字.txt” → “名字 (1).txt”。
 pub(crate) fn unique_target(target: &Path) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
@@ -968,7 +1040,7 @@ pub(crate) fn unique_target(target: &Path) -> PathBuf {
             None => format!("{stem} ({i})"),
         };
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !fs_path(&candidate).exists() {
             return candidate;
         }
     }
@@ -1020,13 +1092,121 @@ mod tests {
     fn verify_detects_corrupt_zip() {
         let e = verify(&fixture("corrupt.zip"), None, None, None).unwrap_err();
         assert!(
-            matches!(e, UnzipError::Corrupt(_) | UnzipError::Io(_) | UnzipError::Other(_)),
+            matches!(
+                e,
+                UnzipError::Corrupt(_)
+                    | UnzipError::ChecksumMismatch(_)
+                    | UnzipError::Truncated(_)
+                    | UnzipError::Io(_)
+                    | UnzipError::Other(_)
+            ),
             "损坏 ZIP 应返回错误：{e}"
         );
         assert!(
             e.to_string().contains("损坏") || e.to_string().contains("校验"),
             "损坏提示应可读：{e}"
         );
+    }
+
+    fn test_temp_root(tag: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "unziplite-unit-{tag}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn keep_newer_skips_existing_file_and_overwrites_older() {
+        let root = test_temp_root("keepnewer");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"local-new").unwrap();
+        let existing_time = std::fs::metadata(root.join("a.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let new_time = existing_time + std::time::Duration::from_secs(3600);
+        let mut p = Progress {
+            files_done: 0,
+            files_total: 1,
+            current_name: String::new(),
+            bytes_done: 0,
+            bytes_total: 0,
+        };
+        let mut ok = |_p: &Progress| true;
+        {
+            let mut sink = ExtractSink::new(&root, OverwritePolicy::KeepNewer, None);
+            let mut data: &[u8] = b"archive-old";
+            sink.write_file_with_mtime(
+                "a.txt",
+                &mut data,
+                &mut ok,
+                &mut p,
+                Some(old_time),
+            )
+            .unwrap();
+            let s = sink.into_summary();
+            assert_eq!(s.files_skipped, 1);
+            assert_eq!(s.files_written, 0);
+        }
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"local-new");
+        {
+            let mut sink = ExtractSink::new(&root, OverwritePolicy::KeepNewer, None);
+            let mut data: &[u8] = b"archive-new";
+            sink.write_file_with_mtime(
+                "a.txt",
+                &mut data,
+                &mut ok,
+                &mut p,
+                Some(new_time),
+            )
+            .unwrap();
+            let s = sink.into_summary();
+            assert_eq!(s.files_skipped, 0);
+            assert_eq!(s.files_written, 1);
+        }
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"archive-new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_long_and_special_character_paths() {
+        let root = test_temp_root("longpath");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut parts = Vec::new();
+        for i in 0..8 {
+            parts.push(format!("长目录名称_{i}_中文和空格 mixed_case"));
+        }
+        parts.push("特殊 #&%+()[]".to_string());
+        let raw = format!("{}/说明 文件?.txt", parts.join("/"));
+        let rel = safety::sanitize_entry_path(&raw).unwrap();
+        assert!(
+            root.join(&rel).as_os_str().len() > 260,
+            "测试路径应超过 260 字符"
+        );
+        let mut p = Progress {
+            files_done: 0,
+            files_total: 1,
+            current_name: String::new(),
+            bytes_done: 0,
+            bytes_total: 0,
+        };
+        let mut ok = |_p: &Progress| true;
+        {
+            let mut sink = ExtractSink::new(&root, OverwritePolicy::Ask, None);
+            let mut data: &[u8] = b"long-path-ok";
+            sink.write_file(&raw, &mut data, &mut ok, &mut p).unwrap();
+            let s = sink.into_summary();
+            assert_eq!(s.files_written, 1);
+        }
+        let disk = fs_path(&root.join(&rel));
+        assert!(disk.is_file(), "长路径文件应成功落盘：{}", disk.display());
+        assert_eq!(std::fs::read(&disk).unwrap(), b"long-path-ok");
+        let _ = std::fs::remove_dir_all(fs_path(&root));
     }
 
     #[test]

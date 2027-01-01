@@ -12,6 +12,18 @@ pub enum UnzipError {
     #[error("压缩包已损坏或格式不正确：{0}")]
     Corrupt(String),
 
+    /// CRC/校验和不匹配：数据损坏或被篡改。
+    #[error("文件校验失败（CRC 不匹配），压缩包可能已损坏：{0}")]
+    ChecksumMismatch(String),
+
+    /// 文件不完整、被截断，或分卷数据不齐全。
+    #[error("压缩包不完整或已截断，可能缺少分卷：{0}")]
+    Truncated(String),
+
+    /// 多卷压缩包缺少某一卷。
+    #[error("缺少分卷：{0}")]
+    MissingVolume(String),
+
     #[error("需要输入密码")]
     PasswordRequired,
 
