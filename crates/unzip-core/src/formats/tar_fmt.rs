@@ -408,7 +408,7 @@ mod tests {
 
     fn fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../m0_fixtures")
+            .join("tests/fixtures")
             .join(name)
     }
 

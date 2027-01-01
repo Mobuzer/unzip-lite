@@ -73,7 +73,8 @@ fn packed_bytes_uses_archive_metadata_instead_of_disk_size() {
     assert_eq!(packed_bytes_from_entries(&archive, &entries), 52);
 
     // 真实 ZIP：测试用的压缩后大小应与条目记录一致，而不是磁盘文件大小。
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../m0_fixtures/zip_plain.zip");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../unzip-core/tests/fixtures/zip_plain.zip");
     if fixture.is_file() {
         let listed = formats::list_with_encoding(&fixture, None, None).unwrap();
         let from_meta = packed_bytes_from_entries(&fixture, &listed);
