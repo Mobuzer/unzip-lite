@@ -66,7 +66,7 @@ fn tables() -> &'static Tables {
             exact.insert(zh, en);
         }
         // 更具体的模板优先匹配，避免短模板抢先。
-        patterns.sort_by(|a, b| b.weight.cmp(&a.weight));
+        patterns.sort_by_key(|a| std::cmp::Reverse(a.weight));
         Tables { exact, patterns }
     })
 }

@@ -134,10 +134,12 @@ Slint itself is lightweight (the framework vendors quote under 300 KiB for the r
 | Scenario | Working set (Windows Task Manager, approximate RSS) |
 | --- | --- |
 | Idle, main window only | about 84 MB (83.5 MB) |
-| Peak while extracting a 1 GB ZIP | about 91 MB (91.3 MB) |
+| Peak while extracting a 1 GB single-file ZIP | about 91 MB (91.3 MB) |
+| Peak while extracting a multi-file ZIP (2,004 entries: 2,000 × 4 KiB small files + 4 × 16 MiB large files, 71.8 MiB unpacked) | about 160 MB (160.1 MB) |
 
 - Environment: Windows 11 x64, UnzipLite v0.5.21 release build, isolated clean settings directory. Sample: a single 1 GB zero-filled file compressed into a regular ZIP with Deflate Fastest (about 10 MB compressed); the app extracted it and verified 1,073,741,824 output bytes in about 3.7 seconds.
-- Peak memory varies with format, number of volumes, entry count, and extraction concurrency: multi-file archives, solid archives, encrypted archives, or very large volumes may exceed these numbers. Treat the table as an order-of-magnitude reference, not an upper bound for every archive.
+- Multi-file benchmark: `scripts\benchmark-extract.ps1` was run 3 times in the same environment with 2,004 entries and 75,300,864 unpacked bytes (68.0 MiB compressed archive). Median end-to-end time was about 4.4 s (includes a fixed 1.9 s self-test delay; about 2.5 s net extraction), peak working set ranged from 159.5 to 160.1 MiB, and peak private memory was about 167 MiB. Large entry counts noticeably raise whole-process memory because of the list model and metadata.
+- Peak memory varies with format, number of volumes, entry count, and extraction concurrency: multi-file, solid, encrypted, or very large-volume archives may exceed these numbers. Treat the table as an order-of-magnitude reference, not an upper bound for every archive.
 
 ## Build from source
 
@@ -152,13 +154,18 @@ The installer script is in `installer/UnzipLite.iss` (Inno Setup 6). Release pac
 Automated checks:
 
 ```powershell
-cargo test -p unzip-core
-cargo test -p unzip-lite --bin unzip-lite
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
 cargo build --release -p unzip-lite
 pwsh -NoProfile -File scripts\smoke-test-gui.ps1
+pwsh -NoProfile -File scripts\benchmark-extract.ps1
 ```
 
-The GUI smoke script runs with isolated profiles and checks keep-newer conflict handling, high-ratio pre-extraction blocking, clearing Added Today with two-step confirmation without deleting files, English startup, and launching from a read-only portable folder; screenshots are saved to `%TEMP%\UnzipLiteSmokeShots`.
+The core integration suite includes `crates/unzip-core/tests/malformed_archives.rs`: empty/random/corrupt/truncated archives, byte-mutated ZIPs, hostile traversal/absolute paths, and a forged payload CRC must never panic, escape the destination, or leave damaged output behind.
+
+The GUI smoke script runs with isolated profiles and checks 8 scenarios: keep-newer conflict handling, high-ratio pre-extraction blocking, low-disk-space pre-extraction blocking, clearing Added Today with two-step confirmation without deleting files, English and Chinese startup each ignoring a conflicting legacy `language=` in settings.ini, single-instance relaunch activating the existing window, and launching from a read-only portable folder. Screenshots are saved to `%TEMP%\UnzipLiteSmokeShots`.
+
+The multi-file benchmark generates 2,000 × 4 KiB small files plus 4 × 16 MiB large files, extracts the archive 3 times through the release app, and reports elapsed time, peak working set, peak private memory, and a JSON result file.
 
 ## Documentation
 

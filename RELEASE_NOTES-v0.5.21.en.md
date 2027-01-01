@@ -45,6 +45,14 @@ This release addresses publishing feedback by strengthening the first-run notice
 - **Stronger automated checks**: added unit tests for pre-extraction risk decisions, cross-year time formatting, and About update views for installed/read-only portable builds; added a Chinese/English translation coverage check scanning Chinese `tr`/`trf!` literals in app sources and Chinese lines in Slint, plus filled historical missing entries; added `scripts/smoke-test-gui.ps1`, covering keep-newer conflicts, high-ratio pre-check blocking, two-step Added Today clearing, English startup, and launching from a read-only portable folder, with screenshots.
 - **README / docs**: documented the pre-extraction check, automatic renaming, Added Today hiding/clearing, and automated test commands; updated the security description.
 
+## Tests, benchmark, and code structure (same v0.5.21 release)
+
+- **Malformed-archive regression tests**: added `crates/unzip-core/tests/malformed_archives.rs`, covering empty files, random data, forged format headers, truncated ZIPs, deterministic single-byte ZIP mutations, traversal/absolute paths, and a forged payload CRC. List/extract/verify never panic or write outside the destination, and a bad CRC returns an error and cleans up output.
+- **GUI smoke test expanded to 8 scenarios**: added low-disk-space pre-extraction blocking (injected free space, default Cancel, nothing written), English and Chinese startup each ignoring a conflicting legacy `language=` in settings.ini (only `language.txt` counts), and single-instance relaunch activating the existing window and exiting the second process.
+- **Zero Clippy warnings**: fixed `sort_by_key`, needless late initialization, an identity operation, and byte-string literal suggestions; `cargo clippy --all-targets -- -D warnings` passes.
+- **Multi-file extraction benchmark**: added `scripts/benchmark-extract.ps1`. On this machine's release build, 2,004 entries (2,000 × 4 KiB small files + 4 × 16 MiB large files, 71.8 MiB unpacked) over 3 runs: median end-to-end about 4.4 s (about 2.5 s net after the fixed 1.9 s self-test delay), peak working set about 160 MiB, peak private memory about 167 MiB. The README memory table now includes this scenario.
+- **Split the app-layer sources**: the former ~9,300-line `main.rs` is now `main.rs` (UI entry and callbacks), `app.rs` (state and workflows), `helpers.rs` (helpers), `cli.rs` (arguments and language), and `tests.rs` (app tests), with behavior unchanged.
+
 ## Verify after download (PowerShell)
 
 The installer is not commercially code-signed, so verify its SHA-256 after downloading. This snippet assumes the installer is in your default Downloads folder; change `$dir` on the first line if needed:

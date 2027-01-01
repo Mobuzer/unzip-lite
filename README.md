@@ -107,9 +107,11 @@ Slint 框架本身很轻（官方给出的运行时内存低于 300 KiB），但
 | 场景 | 工作集（Windows 任务管理器口径，近似 RSS） |
 | --- | --- |
 | 空闲，只打开主界面 | 约 84 MB（83.5 MB） |
-| 解压 1 GB ZIP 时的峰值 | 约 91 MB（91.3 MB） |
+| 解压 1 GB 单文件 ZIP 时的峰值 | 约 91 MB（91.3 MB） |
+| 解压多文件 ZIP（2,004 个条目：2,000 个 4 KiB 小文件 + 4 个 16 MiB 大文件，解压后 71.8 MiB）时的峰值 | 约 160 MB（160.1 MB） |
 
 - 测试环境：Windows 11 x64，UnzipLite v0.5.21 release 构建，测试隔离的干净配置目录；样本为单个 1 GB 文件（全零数据）用 Deflate 快速压缩成的普通 ZIP（压缩后约 10 MB），从程序内解压并校验输出 1,073,741,824 字节，耗时约 3.7 秒。
+- 多文件基准：同一环境下用 `scripts\benchmark-extract.ps1` 连续跑 3 次，2,004 个条目、解压后 75,300,864 字节（压缩包 68.0 MiB）；中位数端到端耗时约 4.4 秒（自测入口固定等待 1.9 秒，扣除后解压约 2.5 秒），3 次峰值工作集 159.5–160.1 MiB，峰值私有内存约 167 MiB。条目数量多时，列表模型和元数据会明显抬高整进程内存。
 - 峰值内存主要受压缩格式、分卷数量、条目数量和解压并发影响：多文件、固实压缩、加密压缩包或超大分卷可能高于上表数值；上表用于提供数量级参考，不是所有压缩包的上限保证。
 
 ## 右键解压与“打开方式”（v0.2.0）
@@ -160,10 +162,13 @@ cargo run -p unzip-core --bin m0_probe -- m0_fixtures m0_out
 
 - 探针 59 项全部通过，明细见 [docs/m0_results.md](docs/m0_results.md)。
 - 核心库测试：单元测试（含磁盘满/权限不足中文错误映射等）+ 集成测试（取消响应 <1s 且取消后无半成品残留、不静默覆盖、`.z01` 分卷 ZIP 目录与解压等）。
-- 桌面程序自测环境变量（仅开发验证用）：`UNZIPLITE_PERF_TEST=1`（5000 条目列表）、`UNZIPLITE_SELFTEST_DROP=<压缩包路径>`（模拟资源管理器拖入）、`UNZIPLITE_SELFTEST_EXIT_MS=<毫秒>`（定时退出）、`UNZIPLITE_SELFTEST_PASSWORD=<密码>`（开发自动化测试时自动填入密码框）。
+- 异常压缩包回归：`crates/unzip-core/tests/malformed_archives.rs` 覆盖空文件、随机数据、伪造格式头、截断 ZIP、头部/中部/尾部单字节变异，以及路径穿越、绝对路径、伪造 CRC 的 ZIP；断言列表/解压/校验均不 panic、不越界写文件，坏 CRC 会报错并清理半成品。
+- 桌面程序自测环境变量（仅开发验证用）：`UNZIPLITE_PERF_TEST=1`（5000 条目列表）、`UNZIPLITE_SELFTEST_DROP=<压缩包路径>`（模拟资源管理器拖入）、`UNZIPLITE_SELFTEST_EXIT_MS=<毫秒>`（定时退出）、`UNZIPLITE_SELFTEST_PASSWORD=<密码>`（开发自动化测试时自动填入密码框）、`UNZIPLITE_SELFTEST_FREE_BYTES=<字节>`（冒烟测试注入目标盘可用空间）、`UNZIPLITE_SELFTEST_REPORT=<文件>`（写出当前生效语言供断言）。
 - 自动化校验：
-  - `cargo test -p unzip-core`：核心库；`cargo test -p unzip-lite --bin unzip-lite`：应用层，包含解压前风险判定、跨年时间格式、关于页高版本/只读便携文案、Rust 中文文案英文词条覆盖和 Slint 中文行内联英文检查。
-  - GUI 冒烟脚本（需先 `cargo build --release -p unzip-lite`）：`pwsh -NoProfile -File scripts\smoke-test-gui.ps1`，在隔离配置目录中检查冲突保留较新、高压缩比预检拦截、今日新增清空二次确认且不删文件、英文界面启动、只读便携目录启动，并输出截图。
+  - `cargo clippy --all-targets -- -D warnings`：零警告。
+  - `cargo test --workspace`：核心库 + 应用层，包含解压前风险判定、跨年时间格式、关于页高版本/只读便携文案、Rust 中文文案英文词条覆盖和 Slint 中文行内联英文检查。
+  - GUI 冒烟脚本（需先 `cargo build --release -p unzip-lite`）：`pwsh -NoProfile -File scripts\smoke-test-gui.ps1`，在隔离配置目录中检查 8 个场景：冲突保留较新、高压缩比预检拦截、目标盘空间不足预检拦截、今日新增清空二次确认且不删文件、英文/中文界面分别忽略旧 `settings.ini` 的 `language=`、单实例再次启动只激活已有窗口、只读便携目录启动，并输出截图。
+  - 多文件资源基准（需先构建 release）：`pwsh -NoProfile -File scripts\benchmark-extract.ps1`，默认生成 2,000 个 4 KiB 小文件 + 4 个 16 MiB 大文件，运行 3 次并输出每次/中位数耗时、峰值工作集、峰值私有内存和结果 JSON。
 
 ## 文档
 
@@ -179,8 +184,8 @@ cargo run -p unzip-core --bin m0_probe -- m0_fixtures m0_out
 
 ```
 crates/unzip-core    核心库（格式适配、路径安全、编码、脱敏、错误）+ 探针程序
-crates/unzip-app     Slint 桌面程序（ui/app.slint、拖放、密码弹窗、线程与进度）
-scripts              测试样本生成脚本、GUI 冒烟测试脚本（smoke-test-gui.ps1）
+crates/unzip-app     Slint 桌面程序（main.rs 界面入口与回调；app.rs 状态/业务流程；helpers.rs 辅助函数；cli.rs 启动参数与语言；tests.rs 应用层测试；ui/app.slint 界面）
+scripts              测试样本生成、GUI 冒烟测试（smoke-test-gui.ps1）、解压资源基准（benchmark-extract.ps1）等脚本
 docs                 文档
 LICENSE              GPL-3.0 全文
 ```
