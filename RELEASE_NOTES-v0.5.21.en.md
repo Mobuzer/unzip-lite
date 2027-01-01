@@ -31,6 +31,17 @@ This release addresses publishing feedback by strengthening the first-run notice
 - **In-app language switch**: a button at the top-right of About switches Chinese/English immediately and saves the choice across restarts.
 - **README / FAQ**: Chinese and English docs now cover known limitations and common questions (CRC errors, missing volumes, SmartScreen, UnRAR licensing, portable updates, garbled filenames, language switching).
 
+## Further polish (same v0.5.21 release)
+
+- **Pre-extraction risk check (new)**: checks free space on the destination drive and warns when unpacked size is at least 1 GiB with a compression ratio of 100x or more. **Cancel** is selected by default; **Extract anyway** is available. Both Chinese and English UIs are supported.
+- **Elapsed time excludes waiting**: elapsed time in the progress/summary dialog no longer includes time spent waiting in conflict or risk-confirmation dialogs.
+- **Recent archives details**: in **Added Today**, right-click a record to hide it ("Hide from Added Today") or clear the list; a visible footer button also clears the list after a second confirmation click. Cross-year timestamps show the full year, and hiding/clearing never deletes archive files.
+- **Automatic renaming for special filenames**: Windows reserved device names (such as `CON.txt`, `AUX`) get an underscore appended, and trailing dots/spaces on file or folder names are trimmed, so one problematic name no longer fails the whole archive; `..` and absolute paths remain blocked.
+- **About page version wording fixed**: when the running build is newer than the latest public release, About shows "Current version is newer than the latest release (current 0.5.21, online 0.5.20)" and explains that this is a newer development/pre-release build instead of claiming it is already the latest version. The read-only portable notice on new versions is still explicit.
+- **Compiler warnings cleaned up**: removed unused code and invalid layout properties; the release build has no warnings.
+- **Stronger automated checks**: added unit tests for pre-extraction risk decisions, cross-year time formatting, and About update views for installed/read-only portable builds; added a Chinese/English translation coverage check scanning Chinese `tr`/`trf!` literals in app sources and Chinese lines in Slint, plus filled historical missing entries; added `scripts/smoke-test-gui.ps1`, covering keep-newer conflicts, high-ratio pre-check blocking, two-step Added Today clearing, English startup, and launching from a read-only portable folder, with screenshots.
+- **README / docs**: documented the pre-extraction check, automatic renaming, Added Today hiding/clearing, and automated test commands; updated the security description.
+
 ## Verify after download (PowerShell)
 
 The installer is not commercially code-signed, so verify its SHA-256 after downloading. This snippet assumes the installer is in your default Downloads folder; change `$dir` on the first line if needed:

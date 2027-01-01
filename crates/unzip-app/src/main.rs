@@ -365,9 +365,15 @@ fn collect_today_archives() -> Vec<(String, String, PathBuf, SystemTime)> {
     out
 }
 
-fn refresh_today_rows(ui: &AppWindow) {
+fn today_path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn refresh_today_rows(ui: &AppWindow, state: &AppState) {
+    let hidden = state.hidden_today.lock().unwrap().clone();
     let rows: Vec<TodayRow> = collect_today_archives()
         .into_iter()
+        .filter(|(_, _, path, _)| !hidden.contains(&today_path_key(path)))
         .map(|(name, detail, path, _)| {
             let modified = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
@@ -437,17 +443,121 @@ fn format_recent_opened_at(secs: u64) -> String {
     }
 }
 
-fn format_archive_modified_time(t: SystemTime) -> String {
-    let Some(dt) = local_datetime(t) else {
-        return "—".to_string();
-    };
-    if local_today().map(|(y, _, _)| y == dt.year).unwrap_or(true) {
+fn format_modified_with_year(dt: LocalDateTime, current_year: Option<u16>) -> String {
+    if current_year == Some(dt.year) {
         format!("{:02}-{:02} {:02}:{:02}", dt.month, dt.day, dt.hour, dt.minute)
     } else {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}",
             dt.year, dt.month, dt.day, dt.hour, dt.minute
         )
+    }
+}
+
+fn format_archive_modified_time(t: SystemTime) -> String {
+    let Some(dt) = local_datetime(t) else {
+        return "—".to_string();
+    };
+    format_modified_with_year(dt, local_today().map(|(y, _, _)| y))
+}
+
+/// 查询某个路径所在磁盘对当前用户可用的空闲空间（字节）；路径尚不存在时向上找最近的已存在目录。
+#[cfg(windows)]
+fn available_space_at(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut probe: Option<&Path> = Some(path);
+    let existing = loop {
+        let cur = probe?;
+        if cur.exists() {
+            break if cur.is_dir() { cur } else { cur.parent()? };
+        }
+        probe = cur.parent();
+    };
+    let wide: Vec<u16> = existing
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+fn available_space_at(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// 解压前检查结果：用来决定是否弹出“解压前请确认”。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrecheckRisk {
+    DiskLow { need: u64, free: u64 },
+    HighRatio { unpacked: u64, packed: u64, ratio: u64 },
+    Both { need: u64, free: u64, unpacked: u64, packed: u64, ratio: u64 },
+}
+
+const HIGH_RATIO_MIN_UNPACKED: u64 = 1024 * 1024 * 1024;
+const HIGH_RATIO_THRESHOLD: u64 = 100;
+
+/// 判断已知的解压后总大小与压缩前总大小是否存在风险：
+/// 1) 已知需要的大小超过目标盘可用空间；
+/// 2) 解压后至少 1 GiB 且压缩比达到 100 倍（压缩炸弹常见特征）。
+fn evaluate_extract_risk(
+    unpacked: u64,
+    packed: u64,
+    free: Option<u64>,
+) -> Option<PrecheckRisk> {
+    let disk = free.and_then(|f| (unpacked > f).then_some((unpacked, f)));
+    let ratio = if unpacked >= HIGH_RATIO_MIN_UNPACKED && packed > 0 {
+        let r = unpacked / packed;
+        (r >= HIGH_RATIO_THRESHOLD).then_some((unpacked, packed, r))
+    } else {
+        None
+    };
+    match (disk, ratio) {
+        (Some((need, free)), Some((unpacked, packed, ratio))) => Some(PrecheckRisk::Both {
+            need,
+            free,
+            unpacked,
+            packed,
+            ratio,
+        }),
+        (Some((need, free)), None) => Some(PrecheckRisk::DiskLow { need, free }),
+        (None, Some((unpacked, packed, ratio))) => {
+            Some(PrecheckRisk::HighRatio { unpacked, packed, ratio })
+        }
+        (None, None) => None,
+    }
+}
+
+/// 把解压前检查结果拼成提示正文（每段单独翻译，避免中英文混排）。
+fn precheck_risk_message(risk: &PrecheckRisk, dest: &Path) -> String {
+    match risk {
+        PrecheckRisk::DiskLow { need, free } => crate::trf!(
+            "目标位置所在磁盘可用空间不足：解压至少需要 {need_size}，当前可用 {free_size}。\n目标位置：{dest}\n\n磁盘写满可能导致解压中途失败，是否仍要继续？",
+            need_size = format_size(*need),
+            free_size = format_size(*free),
+            dest = dest.display().to_string()
+        ),
+        PrecheckRisk::HighRatio { unpacked, packed, ratio } => crate::trf!(
+            "压缩包的压缩比异常高（约 {ratio} 倍，压缩前 {packed_size}，解压后约 {unpacked_size}），可能是压缩炸弹或包含大量重复数据。\n\n请确认压缩包来源可信后再继续解压。",
+            ratio = ratio,
+            packed_size = format_size(*packed),
+            unpacked_size = format_size(*unpacked)
+        ),
+        PrecheckRisk::Both { need, free, unpacked, packed, ratio } => {
+            let a = precheck_risk_message(&PrecheckRisk::DiskLow { need: *need, free: *free }, dest);
+            let b = precheck_risk_message(
+                &PrecheckRisk::HighRatio { unpacked: *unpacked, packed: *packed, ratio: *ratio },
+                dest,
+            );
+            format!("{a}\n\n{b}")
+        }
     }
 }
 
@@ -520,8 +630,9 @@ fn refresh_recent_rows(ui: &AppWindow, state: &AppState) {
 
 fn show_today_tab(ui: &AppWindow, state: &AppState, tab: i32) {
     ui.set_today_tab(tab);
+    ui.set_today_clear_armed(false);
     if tab == 1 {
-        refresh_today_rows(ui);
+        refresh_today_rows(ui, state);
     } else {
         refresh_recent_rows(ui, state);
     }
@@ -1543,6 +1654,8 @@ struct AppState {
     conflict_reply: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
     /// 本次解压中用户勾选“后面都这样处理”后记住的策略；每次解压开始时清空。
     conflict_remember: Arc<Mutex<Option<ConflictChoice>>>,
+    /// 解压前风险提示弹窗确认后要继续执行的解压任务。
+    pending_extract: Arc<Mutex<Option<PendingExtractAction>>>,
     /// 批量解压时密码弹窗的回传通道（后台线程阻塞等待用户输入或取消）。
     batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
     /// 提示弹窗里「打开文件夹」按钮对应的目录。
@@ -1584,6 +1697,8 @@ struct AppState {
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
     /// 最近打开过的压缩包（保存到本机设置文件）。
     recent_opened: Arc<Mutex<Vec<RecentArchive>>>,
+    /// 用户在「今日新增」里手动隐藏的文件路径（小写，持久化到设置文件，不会删除文件）。
+    hidden_today: Arc<Mutex<HashSet<String>>>,
     /// 当前界面语言是否为英文（与 i18n::is_english 同步，并持久化到设置文件）。
     english: Arc<Mutex<bool>>,
     /// 已打开的压缩包标签（按打开顺序，最多 MAX_OPEN_TABS 个）。
@@ -1612,6 +1727,7 @@ struct LoadedSettings {
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
     recent_opened: Vec<RecentArchive>,
+    hidden_today: Vec<String>,
 }
 
 /// 本机简易设置：%APPDATA%\UnzipLite\settings.ini
@@ -1634,6 +1750,7 @@ fn load_settings_file() -> LoadedSettings {
         last_open_dir: None,
         window_geometry: None,
         recent_opened: Vec::new(),
+        hidden_today: Vec::new(),
     };
     let mut wx: Option<i32> = None;
     let mut wy: Option<i32> = None;
@@ -1692,6 +1809,11 @@ fn load_settings_file() -> LoadedSettings {
                                 });
                             }
                         }
+                    }
+                } else if let Some(v) = line.strip_prefix("hidden_today=") {
+                    let p = v.trim();
+                    if !p.is_empty() && out.hidden_today.len() < 200 {
+                        out.hidden_today.push(p.to_lowercase());
                     }
                 }
             }
@@ -1757,6 +1879,10 @@ fn save_settings_file(state: &AppState) {
             .replace(['\r', '\n', '\t'], " ");
         text.push_str(&format!("recent_opened={}\t{}\n", entry.opened_at, p));
     }
+    for p in state.hidden_today.lock().unwrap().iter() {
+        let clean = p.replace(['\r', '\n', '\t'], " ");
+        text.push_str(&format!("hidden_today={}\n", clean));
+    }
     // 先写同目录临时文件再改名，避免写入过程中崩溃/断电时把设置文件截断成空文件。
     let tmp = path.with_extension("ini.tmp");
     if std::fs::write(&tmp, &text).is_ok() {
@@ -1783,6 +1909,7 @@ impl AppState {
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
         let recent_opened = loaded.recent_opened;
+        let hidden_today = loaded.hidden_today;
         Self {
             archive: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
@@ -1808,6 +1935,7 @@ impl AppState {
             pending_delete: Arc::new(Mutex::new(Vec::new())),
             conflict_reply: Arc::new(Mutex::new(None)),
             conflict_remember: Arc::new(Mutex::new(None)),
+            pending_extract: Arc::new(Mutex::new(None)),
             batch_password_reply: Arc::new(Mutex::new(None)),
             info_folder: Arc::new(Mutex::new(None)),
             welcome_seen: Arc::new(Mutex::new(welcome_seen)),
@@ -1829,6 +1957,7 @@ impl AppState {
             last_open_dir: Arc::new(Mutex::new(last_open_dir)),
             window_geometry: Arc::new(Mutex::new(window_geometry)),
             recent_opened: Arc::new(Mutex::new(recent_opened)),
+            hidden_today: Arc::new(Mutex::new(hidden_today.into_iter().collect())),
             english: Arc::new(Mutex::new(english)),
             tabs: Arc::new(Mutex::new(Vec::new())),
             open_seq: Arc::new(AtomicU64::new(0)),
@@ -2356,6 +2485,48 @@ fn show_info_with_folder(
 }
 
 /// 刷新「关于」窗口里的程序更新状态与提示。
+#[derive(Debug, PartialEq, Eq)]
+struct AboutUpdateView {
+    status: String,
+    message: String,
+    button: String,
+}
+
+/// 构造「关于」窗口里“发现新版本”时的状态、说明和按钮文案。
+fn about_pending_update_view(
+    info: &update::UpdateInfo,
+    installed: bool,
+    portable_writable: bool,
+) -> AboutUpdateView {
+    let status = crate::trf!(
+        "发现新版本 {}（当前 {}）",
+        info.version,
+        update::CURRENT_VERSION
+    );
+    let mut msg = update::notes_summary(info, crate::i18n::is_english());
+    if !msg.is_empty() {
+        msg.push_str("\n\n");
+    }
+    let button;
+    if installed {
+        msg.push_str(crate::i18n::tr(
+            "点击「立即更新」将下载并校验安装包，然后启动安装程序原位升级；语言、设置和密码库会保留。",
+        ));
+        button = crate::i18n::tr("立即更新").to_string();
+    } else if portable_writable {
+        msg.push_str(crate::i18n::tr(
+            "当前为便携版，不会自动替换程序。点击「打开发布页」下载新的便携包并覆盖旧文件即可。",
+        ));
+        button = crate::i18n::tr("打开发布页").to_string();
+    } else {
+        msg.push_str(crate::i18n::tr(
+            "当前便携版所在目录不可写入（例如 Program Files 等受保护位置），无法就地替换。点击「打开发布页」下载新的便携包，解压到有写入权限的文件夹后再使用；设置和密码库会保留。",
+        ));
+        button = crate::i18n::tr("打开发布页").to_string();
+    }
+    AboutUpdateView { status, message: msg, button }
+}
+
 fn refresh_about_app_ui(ui: &AppWindow, state: &AppState) {
     ui.set_about_startup_check(*state.update_check.lock().unwrap());
     let pending = state.pending_update.lock().unwrap().clone();
@@ -2366,42 +2537,34 @@ fn refresh_about_app_ui(ui: &AppWindow, state: &AppState) {
         return;
     }
     if let Some(info) = pending {
-        ui.set_about_app_status(
-            crate::trf!(
-                "发现新版本 {}（当前 {}）",
-                info.version,
-                update::CURRENT_VERSION
-            )
-            .into(),
+        let view = about_pending_update_view(
+            &info,
+            update::is_installed_build(),
+            update::portable_dir_writable(),
         );
-        let installed = update::is_installed_build();
-        let mut msg = update::notes_summary(&info, crate::i18n::is_english());
-        if !msg.is_empty() {
-            msg.push_str("\n\n");
-        }
-        if installed {
-            msg.push_str(crate::i18n::tr(
-                "点击「立即更新」将下载并校验安装包，然后启动安装程序原位升级；语言、设置和密码库会保留。",
-            ));
-            ui.set_about_app_button(crate::i18n::tr("立即更新").into());
-        } else if update::portable_dir_writable() {
-            msg.push_str(crate::i18n::tr(
-                "当前为便携版，不会自动替换程序。点击「打开发布页」下载新的便携包并覆盖旧文件即可。",
-            ));
-            ui.set_about_app_button(crate::i18n::tr("打开发布页").into());
-        } else {
-            msg.push_str(crate::i18n::tr(
-                "当前便携版所在目录不可写入（例如 Program Files 等受保护位置），无法就地替换。点击「打开发布页」下载新的便携包，解压到有写入权限的文件夹后再使用；设置和密码库会保留。",
-            ));
-            ui.set_about_app_button(crate::i18n::tr("打开发布页").into());
-        }
-        ui.set_about_app_message(msg.into());
+        ui.set_about_app_status(view.status.into());
+        ui.set_about_app_button(view.button.into());
+        ui.set_about_app_message(view.message.into());
         return;
     }
     let latest = state.update_latest.lock().unwrap().clone();
     if let Some(latest) = latest {
-        ui.set_about_app_status(crate::trf!("已是最新版本（{}）", latest).into());
-        ui.set_about_app_message(crate::i18n::tr("当前已是最新正式版，无需更新。").into());
+        if update::is_newer(update::CURRENT_VERSION, &latest) {
+            ui.set_about_app_status(
+                crate::trf!(
+                    "当前版本高于线上正式版（当前 {}，线上 {}）",
+                    update::CURRENT_VERSION,
+                    latest
+                )
+                .into(),
+            );
+            ui.set_about_app_message(
+                crate::i18n::tr("当前运行的是较新的开发或预发布版本，无需更新。").into(),
+            );
+        } else {
+            ui.set_about_app_status(crate::trf!("已是最新版本（{}）", latest).into());
+            ui.set_about_app_message(crate::i18n::tr("当前已是最新正式版，无需更新。").into());
+        }
     } else {
         ui.set_about_app_status(crate::trf!("当前版本 {}", update::CURRENT_VERSION).into());
         ui.set_about_app_message(
@@ -4628,12 +4791,144 @@ struct BatchItem {
     dest: PathBuf,
 }
 
+/// 通过解压前风险确认后要继续执行的任务。
+#[derive(Clone)]
+enum PendingExtractAction {
+    Single {
+        archive: PathBuf,
+        dest: PathBuf,
+        selected: Option<Vec<usize>>,
+    },
+    Batch(Vec<BatchItem>),
+}
+
+/// 估算一次解压需要写出的字节数（已知大小之和）与压缩前字节数。
+fn footprint_for_entries(
+    entries: &[formats::EntryInfo],
+    selected: Option<&[usize]>,
+    archive: &Path,
+) -> (u64, u64) {
+    let mut unpacked: u64 = 0;
+    let mut compressed: u64 = 0;
+    let mut compressed_complete = true;
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        if let Some(sel) = selected {
+            if !sel.contains(&e.index) {
+                continue;
+            }
+        }
+        if e.size_known {
+            unpacked = unpacked.saturating_add(e.size);
+        }
+        match e.compressed_size {
+            Some(c) if c > 0 => compressed = compressed.saturating_add(c),
+            _ => compressed_complete = false,
+        }
+    }
+    let file_len = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    let packed = if selected.is_some() {
+        if compressed_complete { compressed } else { 0 }
+    } else if compressed > 0 {
+        compressed.max(file_len)
+    } else {
+        file_len
+    };
+    (unpacked, packed)
+}
+
+fn same_archive_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// 解压前检查：磁盘空间不足或压缩比异常高时先弹确认框，确认后再继续；否则直接开始。
+fn start_extract(
+    ui: &AppWindow,
+    state: &AppState,
+    archive: PathBuf,
+    dest: PathBuf,
+    selected: Option<Vec<usize>>,
+) {
+    let (unpacked, packed) = {
+        let entries = state.entries_all.lock().unwrap().clone();
+        let is_current = current_archive(state)
+            .map(|p| same_archive_path(&p, &archive))
+            .unwrap_or(false);
+        let entries = if is_current {
+            entries
+        } else {
+            let enc = *state.name_encoding.lock().unwrap();
+            list_archive_auto(&archive, None, enc).unwrap_or_default()
+        };
+        footprint_for_entries(&entries, selected.as_deref(), &archive)
+    };
+    let free = available_space_at(&dest);
+    if let Some(risk) = evaluate_extract_risk(unpacked, packed, free) {
+        let message = precheck_risk_message(&risk, &dest);
+        *state.pending_extract.lock().unwrap() = Some(PendingExtractAction::Single {
+            archive,
+            dest,
+            selected,
+        });
+        ui.set_risk_title(crate::i18n::tr("解压前请确认").into());
+        ui.set_risk_message(message.into());
+        ui.set_risk_visible(true);
+        ui.set_info_visible(false);
+        ui.set_conflict_visible(false);
+        return;
+    }
+    start_extract_now(ui, state, archive, dest, selected);
+}
+
+/// 批量解压前检查：先把每个压缩包的目标位置与已知大小汇总起来，再决定是否弹风险确认。
+fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) {
+    if items.is_empty() {
+        return;
+    }
+    let enc = *state.name_encoding.lock().unwrap();
+    let mut unpacked: u64 = 0;
+    let mut packed_total: u64 = 0;
+    for item in &items {
+        let file_len = std::fs::metadata(&item.archive)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        match list_archive_auto(&item.archive, None, enc) {
+            Ok(entries) => {
+                let (u, p) = footprint_for_entries(&entries, None, &item.archive);
+                unpacked = unpacked.saturating_add(u);
+                packed_total = packed_total.saturating_add(if p > 0 { p } else { file_len });
+            }
+            Err(_) => {
+                packed_total = packed_total.saturating_add(file_len);
+            }
+        }
+    }
+    let free = items
+        .iter()
+        .filter_map(|it| available_space_at(&it.dest))
+        .min();
+    if let Some(risk) = evaluate_extract_risk(unpacked, packed_total, free) {
+        let message = precheck_risk_message(&risk, &items[0].dest);
+        *state.pending_extract.lock().unwrap() = Some(PendingExtractAction::Batch(items));
+        ui.set_risk_title(crate::i18n::tr("解压前请确认").into());
+        ui.set_risk_message(message.into());
+        ui.set_risk_visible(true);
+        ui.set_info_visible(false);
+        ui.set_conflict_visible(false);
+        return;
+    }
+    start_batch_extract_now(ui, state, items);
+}
+
 /// 构造同名冲突解析器：把提示发到界面线程并阻塞等待用户选择；
 /// 勾选“后面都这样处理”后，本次解压剩余冲突直接复用该选择。
 fn make_conflict_resolver(
     weak: slint::Weak<AppWindow>,
     reply_slot: Arc<Mutex<Option<mpsc::Sender<ConflictChoice>>>>,
     remembered_slot: Arc<Mutex<Option<ConflictChoice>>>,
+    waited_ms: Arc<AtomicU64>,
 ) -> impl Fn(&str) -> ConflictChoice + Send + 'static {
     move |shown: &str| -> ConflictChoice {
         if let Some(choice) = *remembered_slot.lock().unwrap() {
@@ -4643,6 +4938,7 @@ fn make_conflict_resolver(
         let w = weak.clone();
         let slot = reply_slot.clone();
         let name = shown.to_string();
+        let wait_started = Instant::now();
         let posted = slint::invoke_from_event_loop(move || {
             if let Some(ui) = w.upgrade() {
                 *slot.lock().unwrap() = Some(tx);
@@ -4657,11 +4953,14 @@ fn make_conflict_resolver(
         if posted.is_err() {
             return ConflictChoice::Cancel;
         }
-        rx.recv().unwrap_or(ConflictChoice::Cancel)
+        let choice = rx.recv().unwrap_or(ConflictChoice::Cancel);
+        // 用户看弹窗、思考、点击的时间不算进解压耗时
+        waited_ms.fetch_add(wait_started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        choice
     }
 }
 
-fn start_extract(
+fn start_extract_now(
     ui: &AppWindow,
     state: &AppState,
     archive: PathBuf,
@@ -4690,12 +4989,15 @@ fn start_extract(
     let dest_existed = dest.exists();
     println!("{}", redact::log_line(crate::i18n::tr("开始解压"), Some(&archive)));
 
+    let conflict_waited_ms = Arc::new(AtomicU64::new(0));
+    let conflict_waited_for_thread = conflict_waited_ms.clone();
     std::thread::spawn(move || {
         let attempt_clock = Instant::now();
         let conflict_resolver = make_conflict_resolver(
             weak.clone(),
             state2.conflict_reply.clone(),
             state2.conflict_remember.clone(),
+            conflict_waited_for_thread,
         );
         // 第一次尝试：用户手动输入的密码（或空密码）；若报密码错误，再依次自动尝试密码库里的密码
         let mut tries: Vec<(Option<String>, bool)> = vec![(manual_pw.clone(), manual_pw.is_some())];
@@ -4754,8 +5056,10 @@ fn start_extract(
                     };
                     let name = p.current_name.clone();
                     let pct = (frac * 100.0).round() as u32;
-                    let detail =
-                        format_progress_eta(p, attempt_started.elapsed().as_secs_f64());
+                    let active_elapsed = attempt_started.elapsed().saturating_sub(
+                        Duration::from_millis(conflict_waited_ms.load(Ordering::Relaxed)),
+                    );
+                    let detail = format_progress_eta(p, active_elapsed.as_secs_f64());
                     let w = weak_progress.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = w.upgrade() {
@@ -4825,7 +5129,8 @@ fn start_extract(
                 redact::log_line(&crate::trf!("解压失败：{e}"), Some(&archive))
             ),
         }
-        let elapsed_secs = attempt_clock.elapsed().as_secs_f64();
+        let waited = Duration::from_millis(conflict_waited_ms.load(Ordering::Relaxed));
+        let elapsed_secs = attempt_clock.elapsed().saturating_sub(waited).as_secs_f64();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             ui.set_busy(false);
@@ -5789,7 +6094,8 @@ fn handle_extract_result(
                 dest.display()
             );
             if s.files_skipped > 0 {
-                msg.push_str(&crate::trf!("\n\n提示：有 {} 个同名条目按冲突策略跳过了。", s.files_skipped));
+                msg.push_str("\n\n");
+        msg.push_str(&crate::trf!("提示：有 {} 个同名条目按冲突策略跳过了。", s.files_skipped));
             }
             refresh_destination_menu(ui, state);
             if *state.auto_open_folder.lock().unwrap() {
@@ -5937,7 +6243,7 @@ fn ask_batch_password(
 
 /// 批量解压：依次处理多个压缩包，各自的解压目标已确定。
 /// 不逐个打开浏览，完成后弹一次汇总；加密/损坏的归档会跳过并记录原因。
-fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) {
+fn start_batch_extract_now(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) {
     if items.is_empty() {
         return;
     }
@@ -5961,11 +6267,14 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
     let state_ui = state.clone();
     let encoding = *state.name_encoding.lock().unwrap();
 
+    let conflict_waited_ms = Arc::new(AtomicU64::new(0));
+    let conflict_waited_for_thread = conflict_waited_ms.clone();
     std::thread::spawn(move || {
         let conflict_resolver = make_conflict_resolver(
             weak.clone(),
             state2.conflict_reply.clone(),
             state2.conflict_remember.clone(),
+            conflict_waited_for_thread,
         );
         let mut ok_items: Vec<(String, usize)> = Vec::new();
         let mut fail_items: Vec<(String, String)> = Vec::new();
@@ -6039,6 +6348,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                 opts.password = password.as_deref();
                 opts.name_encoding = encoding;
                 let mut last_update = Instant::now() - Duration::from_secs(1);
+                let wait_before_attempt = conflict_waited_ms.load(Ordering::Relaxed);
                 let attempt_started = Instant::now();
                 let weak_progress = weak.clone();
                 let cancel_cb = cancel.clone();
@@ -6060,7 +6370,13 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             .min(total_weight);
                         let overall = (done_weight as f32 / total_weight as f32).clamp(0.0, 1.0);
                         let pct = (overall * 100.0).round() as u32;
-                        let elapsed = completed_secs + attempt_started.elapsed().as_secs_f64();
+                        let attempt_wait = conflict_waited_ms
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(wait_before_attempt);
+                        let active_attempt = attempt_started
+                            .elapsed()
+                            .saturating_sub(Duration::from_millis(attempt_wait));
+                        let elapsed = completed_secs + active_attempt.as_secs_f64();
                         let eta = format_bytes_eta(done_weight, total_weight, elapsed);
                         let cur = p.current_name.clone();
                         let w = weak_progress.clone();
@@ -6102,7 +6418,13 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                     Err(UnzipError::PasswordRequired) | Err(UnzipError::WrongPassword)
                 );
                 if !need_password {
-                    completed_secs += attempt_started.elapsed().as_secs_f64();
+                    let attempt_wait = conflict_waited_ms
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(wait_before_attempt);
+                    completed_secs += attempt_started
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(attempt_wait))
+                        .as_secs_f64();
                     break result;
                 }
                 let wrong = matches!(&result, Err(UnzipError::WrongPassword));
@@ -6720,7 +7042,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_today_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let recent_empty = recent_archive_rows(&state.recent_opened.lock().unwrap()).is_empty();
-            let tab = if recent_empty && !collect_today_archives().is_empty() {
+            let has_visible_today = {
+                let hidden = state.hidden_today.lock().unwrap();
+                collect_today_archives()
+                    .iter()
+                    .any(|(_, _, path, _)| !hidden.contains(&today_path_key(path)))
+            };
+            let tab = if recent_empty && has_visible_today {
                 1
             } else {
                 0
@@ -6789,38 +7117,54 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_today_closed(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_today_ctx_open(false);
+                ui.set_today_clear_armed(false);
                 ui.set_today_visible(false);
             }
         });
     }
-    // 最近压缩包右键菜单：移除单条记录 / 清空全部记录（只改记录，不删除磁盘上的文件）
+    // 最近压缩包右键菜单与「清空」按钮：只改记录/隐藏显示，不删除磁盘上的文件
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_today_remove_requested(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_today_ctx_open(false);
-            if ui.get_today_tab() != 0 {
-                return;
-            }
+            ui.set_today_clear_armed(false);
             let target = PathBuf::from(path.as_str());
-            let mut list = state.recent_opened.lock().unwrap();
-            let before = list.len();
-            list.retain(|e| e.path != target);
-            let removed = before != list.len();
-            drop(list);
-            if removed {
-                save_settings_file(&state);
-            }
-            refresh_recent_rows(&ui, &state);
-            ui.set_status_text(
+            if ui.get_today_tab() == 0 {
+                let mut list = state.recent_opened.lock().unwrap();
+                let before = list.len();
+                list.retain(|e| e.path != target);
+                let removed = before != list.len();
+                drop(list);
                 if removed {
-                    crate::i18n::tr("已移除这条最近打开记录（不会删除压缩包文件）")
-                } else {
-                    crate::i18n::tr("这条记录已经不存在")
+                    save_settings_file(&state);
                 }
-                .into(),
-            );
+                refresh_recent_rows(&ui, &state);
+                ui.set_status_text(
+                    if removed {
+                        crate::i18n::tr("已移除这条最近打开记录（不会删除压缩包文件）")
+                    } else {
+                        crate::i18n::tr("这条记录已经不存在")
+                    }
+                    .into(),
+                );
+            } else {
+                let key = today_path_key(&target);
+                let inserted = state.hidden_today.lock().unwrap().insert(key);
+                if inserted {
+                    save_settings_file(&state);
+                }
+                refresh_today_rows(&ui, &state);
+                ui.set_status_text(
+                    if inserted {
+                        crate::i18n::tr("已从今日新增中隐藏（不会删除压缩包文件）")
+                    } else {
+                        crate::i18n::tr("这条记录已经不存在")
+                    }
+                    .into(),
+                );
+            }
         });
     }
     {
@@ -6829,27 +7173,50 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_today_clear_requested(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_today_ctx_open(false);
-            if ui.get_today_tab() != 0 {
-                return;
-            }
-            let had = {
-                let mut list = state.recent_opened.lock().unwrap();
-                let had = !list.is_empty();
-                list.clear();
-                had
-            };
-            if had {
-                save_settings_file(&state);
-            }
-            refresh_recent_rows(&ui, &state);
-            ui.set_status_text(
+            ui.set_today_clear_armed(false);
+            if ui.get_today_tab() == 0 {
+                let had = {
+                    let mut list = state.recent_opened.lock().unwrap();
+                    let had = !list.is_empty();
+                    list.clear();
+                    had
+                };
                 if had {
-                    crate::i18n::tr("已清空最近打开记录（不会删除压缩包文件）")
-                } else {
-                    crate::i18n::tr("最近打开记录已经是空的")
+                    save_settings_file(&state);
                 }
-                .into(),
-            );
+                refresh_recent_rows(&ui, &state);
+                ui.set_status_text(
+                    if had {
+                        crate::i18n::tr("已清空最近打开记录（不会删除压缩包文件）")
+                    } else {
+                        crate::i18n::tr("最近打开记录已经是空的")
+                    }
+                    .into(),
+                );
+            } else {
+                // 「今日新增」清空：隐藏当前列表里的全部条目，文件本身不动
+                let paths = collect_today_archives();
+                let mut hidden = state.hidden_today.lock().unwrap();
+                let mut added = 0usize;
+                for (_, _, path, _) in &paths {
+                    if hidden.insert(today_path_key(path)) {
+                        added += 1;
+                    }
+                }
+                drop(hidden);
+                if added > 0 {
+                    save_settings_file(&state);
+                }
+                refresh_today_rows(&ui, &state);
+                ui.set_status_text(
+                    if added > 0 {
+                        crate::i18n::tr("已清空今日新增列表（不会删除压缩包文件）")
+                    } else {
+                        crate::i18n::tr("今日新增列表已经是空的")
+                    }
+                    .into(),
+                );
+            }
         });
     }
     // 全部解压
@@ -7007,6 +7374,31 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(tx) = state.conflict_reply.lock().unwrap().take() {
                 let _ = tx.send(choice);
+            }
+        });
+    }
+    // 解压前风险提示：取消则丢弃挂起任务，继续则执行刚被拦下的单包或批量解压
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_risk_choice(move |proceed| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_risk_visible(false);
+            let action = state.pending_extract.lock().unwrap().take();
+            if !proceed {
+                if action.is_some() {
+                    ui.set_status_text(crate::i18n::tr("已取消解压").into());
+                }
+                return;
+            }
+            match action {
+                Some(PendingExtractAction::Single { archive, dest, selected }) => {
+                    start_extract_now(&ui, &state, archive, dest, selected);
+                }
+                Some(PendingExtractAction::Batch(items)) => {
+                    start_batch_extract_now(&ui, &state, items);
+                }
+                None => {}
             }
         });
     }
@@ -8765,5 +9157,287 @@ mod tests {
         assert_eq!(rows[0].name.as_str(), "有.zip");
         assert!(rows[0].detail.contains("3 B"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn extract_risk_covers_disk_space_and_compression_bomb() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        assert_eq!(evaluate_extract_risk(10 * mib, 5 * mib, Some(100 * mib)), None);
+        assert_eq!(
+            evaluate_extract_risk(10 * gib, gib, Some(5 * gib)),
+            Some(PrecheckRisk::DiskLow { need: 10 * gib, free: 5 * gib })
+        );
+        // 恰好等于可用空间不算磁盘不足。
+        assert_eq!(evaluate_extract_risk(5 * gib, gib, Some(5 * gib)), None);
+        // 不足 1 GiB 即使压缩比极高也不按压缩炸弹提示。
+        assert_eq!(evaluate_extract_risk(512 * mib, 1 * mib, Some(gib)), None);
+        // 解压后 >= 1 GiB、压缩比 >= 100 倍触发高压缩比提示。
+        assert_eq!(
+            evaluate_extract_risk(2 * gib, 10 * mib, Some(10 * gib)),
+            Some(PrecheckRisk::HighRatio {
+                unpacked: 2 * gib,
+                packed: 10 * mib,
+                ratio: (2 * gib) / (10 * mib)
+            })
+        );
+        // 总大小未知（packed = 0）时不触发压缩比提示，但磁盘不足仍会提示。
+        assert_eq!(
+            evaluate_extract_risk(2 * gib, 0, Some(10 * gib)),
+            None
+        );
+        assert_eq!(
+            evaluate_extract_risk(12 * gib, 10 * mib, Some(4 * gib)),
+            Some(PrecheckRisk::Both {
+                need: 12 * gib,
+                free: 4 * gib,
+                unpacked: 12 * gib,
+                packed: 10 * mib,
+                ratio: (12 * gib) / (10 * mib)
+            })
+        );
+        // 无法获取可用空间时只能做压缩比判断。
+        assert!(matches!(
+            evaluate_extract_risk(2 * gib, 10 * mib, None),
+            Some(PrecheckRisk::HighRatio { .. })
+        ));
+    }
+
+    #[test]
+    fn precheck_messages_include_sizes_dest_and_ratio() {
+        let dest = Path::new("D:/解压目标");
+        let low = precheck_risk_message(
+            &PrecheckRisk::DiskLow { need: 2 * 1024 * 1024 * 1024, free: 512 * 1024 * 1024 },
+            dest,
+        );
+        assert!(low.contains("D:/解压目标"), "{low}");
+        assert!(low.contains(&format_size(2 * 1024 * 1024 * 1024)), "{low}");
+        assert!(low.contains(&format_size(512 * 1024 * 1024)), "{low}");
+        let ratio = precheck_risk_message(
+            &PrecheckRisk::HighRatio {
+                unpacked: 4 * 1024 * 1024 * 1024,
+                packed: 16 * 1024 * 1024,
+                ratio: 256,
+            },
+            dest,
+        );
+        assert!(ratio.contains("256"), "{ratio}");
+        assert!(ratio.contains(&format_size(16 * 1024 * 1024)), "{ratio}");
+        let both = precheck_risk_message(
+            &PrecheckRisk::Both {
+                need: 4 * 1024 * 1024 * 1024,
+                free: 1024 * 1024 * 1024,
+                unpacked: 4 * 1024 * 1024 * 1024,
+                packed: 16 * 1024 * 1024,
+                ratio: 256,
+            },
+            dest,
+        );
+        assert!(both.contains("D:/解压目标") && both.contains("256"), "{both}");
+    }
+
+    #[test]
+    fn modified_time_shows_year_only_for_other_years() {
+        let dt = LocalDateTime { year: 2025, month: 3, day: 4, hour: 5, minute: 6 };
+        assert_eq!(format_modified_with_year(dt, Some(2025)), "03-04 05:06");
+        assert_eq!(format_modified_with_year(dt, Some(2026)), "2025-03-04 05:06");
+        assert_eq!(format_modified_with_year(dt, None), "2025-03-04 05:06");
+        let dt = LocalDateTime { year: 2026, month: 12, day: 31, hour: 23, minute: 59 };
+        assert_eq!(format_modified_with_year(dt, Some(2027)), "2026-12-31 23:59");
+    }
+
+    #[test]
+    fn about_update_view_handles_installed_and_readonly_portable() {
+        let info = update::UpdateInfo {
+            version: "9.9.9".to_string(),
+            body: String::new(),
+            release_url: "https://example.invalid/release".to_string(),
+            installer_url: "https://example.invalid/setup.exe".to_string(),
+            installer_name: "setup.exe".to_string(),
+            sha_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
+        };
+        let installed = about_pending_update_view(&info, true, true);
+        assert_eq!(installed.button, "立即更新");
+        assert!(installed.status.contains("9.9.9"), "{}", installed.status);
+        assert!(installed.message.contains("原位升级"), "{}", installed.message);
+
+        let portable_rw = about_pending_update_view(&info, false, true);
+        assert_eq!(portable_rw.button, "打开发布页");
+        assert!(portable_rw.message.contains("覆盖旧文件"), "{}", portable_rw.message);
+
+        let portable_ro = about_pending_update_view(&info, false, false);
+        assert_eq!(portable_ro.button, "打开发布页");
+        assert!(portable_ro.message.contains("不可写入"), "{}", portable_ro.message);
+        assert!(portable_ro.message.contains("保留"), "{}", portable_ro.message);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn available_space_reports_positive_for_existing_temp_dir() {
+        let free = available_space_at(&std::env::temp_dir()).expect("temp dir should report free space");
+        assert!(free > 0);
+        // 目标路径尚不存在（但父目录存在）时也应能向上找到磁盘。
+        let missing = std::env::temp_dir().join("unzip_lite_not_created_yet").join("nested");
+        assert!(available_space_at(&missing).is_some());
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    fn parse_rust_string_literal(s: &str) -> Option<(String, usize)> {
+        let b = s.as_bytes();
+        if b.first() != Some(&b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut it = s[1..].char_indices().peekable();
+        while let Some((idx, ch)) = it.next() {
+            match ch {
+                '"' => return Some((out, 1 + idx + 1)),
+                '\\' => {
+                    let (_, esc) = it.next()?;
+                    match esc {
+                        // Rust 字符串续行：反斜杠 + 换行会吞掉后续空白。
+                        '\n' => {
+                            while matches!(it.peek(), Some((_, ' ' | '\t'))) {
+                                it.next();
+                            }
+                        }
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '0' => out.push('\0'),
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        '\'' => out.push('\''),
+                        'x' => {
+                            let mut hex = String::new();
+                            for _ in 0..2 {
+                                hex.push(it.next()?.1);
+                            }
+                            out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                        }
+                        'u' => {
+                            if it.next()?.1 != '{' {
+                                return None;
+                            }
+                            let mut hex = String::new();
+                            loop {
+                                let c = it.next()?.1;
+                                if c == '}' {
+                                    break;
+                                }
+                                hex.push(c);
+                            }
+                            out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                _ => out.push(ch),
+            }
+        }
+        None
+    }
+
+    fn extract_i18n_literals(src: &str) -> Vec<String> {
+        let b = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            let tail = &b[i..];
+            let mut name_end = None;
+            if tail.starts_with(&[b't', b'r', b'_', b's', b't', b'a', b't', b'i', b'c', b'(']) {
+                name_end = Some(10);
+            } else if tail.starts_with(&[b't', b'r', b'f', b'!', b'(']) {
+                name_end = Some(5);
+            } else if tail.starts_with(&[b't', b'r', b'(']) {
+                name_end = Some(3);
+            }
+            if let (true, Some(ne)) = (prev_ok, name_end) {
+                let mut j = i + ne;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'"' {
+                    if let Some((lit, consumed)) = parse_rust_string_literal(&src[j..]) {
+                        out.push(lit);
+                        i = j + consumed;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn i18n_table_covers_all_chinese_literals_in_app_sources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        assert!(!files.is_empty());
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        let mut total = 0usize;
+        for file in &files {
+            let Ok(src) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            for lit in extract_i18n_literals(&src) {
+                if !lit.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                    continue;
+                }
+                if !seen.insert(lit.clone()) {
+                    continue;
+                }
+                total += 1;
+                if unzip_core::i18n::translate_to_english(&lit).is_none() {
+                    missing.push(format!("{}: {:?}", file.file_name().unwrap_or_default().to_string_lossy(), lit));
+                }
+            }
+        }
+        assert!(total > 50, "expected to find translatable literals, got {total}");
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "missing English translations ({}):\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
+
+    #[test]
+    fn slint_chinese_lines_have_inline_english_text() {
+        let ui = include_str!("../ui/app.slint");
+        let mut bad = Vec::new();
+        for (idx, line) in ui.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                && !line.contains("Lang.english")
+            {
+                bad.push(format!("{}: {}", idx + 1, line.trim()));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "Slint lines containing Chinese must be paired with an inline English variant:\n{}",
+            bad.join("\n")
+        );
     }
 }

@@ -127,6 +127,15 @@ fn translate_once(s: &str, depth: u8) -> Option<String> {
     None
 }
 
+/// 查表把中文文案翻成英文（不受当前界面语言开关影响）；找不到词条时返回 None。
+/// 供自动化测试检查词条覆盖情况使用。
+pub fn translate_to_english(s: &str) -> Option<String> {
+    if s.is_empty() || !s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        return None;
+    }
+    translate_once(s, 0)
+}
+
 /// 把中文文案翻成英文；未开启英文或找不到词条时原样返回。
 pub fn tr(s: &str) -> String {
     if !is_english() || s.is_empty() {

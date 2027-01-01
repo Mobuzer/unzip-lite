@@ -53,12 +53,13 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 - **Tabs & recent archives**: keep up to 6 archives open in tabs; "Recent archives" groups what you opened today and earlier.
 - **Archive browsing**: folder tree, breadcrumb path bar, in-archive search, sorting by name or size, "Show in Folder", and "Copy Path".
 - **Smart extraction**: extract all or selected items, batch extraction of multiple archives, extract into a separate folder by default, progress with current file, percentage, extracted / total size, speed and ETA, cancel with automatic cleanup of partial files.
-- **Result summary**: extraction success and failure both show a structured summary dialog with files written and size, skipped count, failed count, elapsed time, destination, and error reason with actionable advice; successful extraction also offers **Open Folder**.
+- **Result summary**: extraction success and failure both show a structured summary dialog with files written and size, skipped count, failed count, elapsed time, destination, and error reason with actionable advice; successful extraction also offers **Open Folder**. Elapsed time excludes time spent waiting in conflict or "Check before extracting" confirmation dialogs.
+- **Pre-extraction check**: before extracting, if the known unpacked size exceeds free space on the destination drive, or unpacked size is at least 1 GiB with a compression ratio of 100x or more (a typical zip-bomb trait), a **Check before extracting** dialog shows the required/free space or ratio and sizes. **Cancel** is selected by default, and **Extract anyway** is available for trusted archives.
 - **Passwords**: encrypted ZIP (ZipCrypto / AES) and 7Z (including header encryption) are supported; the password dialog can reveal the password, and verified passwords can be saved to the Password Vault encrypted with Windows DPAPI for the current user.
 - **Conflict handling**: ask before overwriting — overwrite, skip, keep newer (compare modified time), keep both (auto-rename), or cancel, with "apply to all remaining files"; the default policy menu also offers keep-newer.
-- **Recent archives**: shows name, opened time, size, parent folder and modified time; right-click a record to show it in its folder, remove that record, or clear all records (archive files are never deleted); F5 refreshes the list.
+- **Recent archives**: shows name, opened time, size, parent folder and modified time (dates from other years include the full year, e.g. `2025-03-04 05:06`); a visible **Clear records / Clear list** button at the bottom requires a second click to confirm, right-click a record to show it in its folder or remove it, and **Added Today** items can be hidden individually ("Hide from Added Today") or all at once ("Hide all listed") without deleting the archive files. Hidden paths are saved as `hidden_today`; F5 refreshes the list.
 - **Classified errors**: CRC/checksum mismatch, truncated archives, missing volumes and unsafe paths are classified separately with re-download / completeness / volume tips.
-- **Long paths & special characters**: paths beyond 260 characters use the Windows `\\?\` extended form; Chinese, spaces and `#&%+()[]` work normally, while characters invalid in Windows filenames (`? * < > " |` and control characters) are replaced with underscores.
+- **Long paths & special characters**: paths beyond 260 characters use the Windows `\\?\` extended form; Chinese, spaces and `#&%+()[]` work normally, while characters invalid in Windows filenames (`? * < > " |` and control characters) are replaced with underscores. Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `CONIN$`, `CONOUT$`) get an underscore appended (e.g. `CON.txt` → `CON_.txt`), and trailing dots/spaces on file or folder names are trimmed, so one unusual name no longer fails the whole archive.
 - **Portable update notice**: detects whether the portable folder is writable; if it is read-only (for example under Program Files), the update prompt explains that in-place replacement is impossible and guides you to download a new portable package into a writable folder.
 - **Shortcuts**: `Ctrl+O` opens an archive, `F5` refreshes the current list or recent archives, `Esc` closes dialogs/clears selection, `Ctrl+A` selects all, `Ctrl+C` copies files, `Alt+←/→` navigates history, `Delete` moves local items to the recycle bin.
 - **In-app language switch**: the **English / 中文** button at the top-right of **Help → About UnzipLite** immediately refreshes all static and dynamic text and persists the choice across restarts.
@@ -83,7 +84,7 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 
 ## Security and privacy
 
-- Blocks path traversal, absolute paths, and Windows reserved names.
+- Blocks path traversal and absolute paths; Windows reserved device names and trailing dots/spaces are renamed safely before writing.
 - Never silently overwrites an existing file.
 - Passwords that are not saved live only in memory and are never logged or written to disk.
 - Saved passwords are encrypted with Windows DPAPI (`%APPDATA%\UnzipLite\passwords.dat`) and cannot be decrypted by another user or computer.
@@ -147,6 +148,17 @@ cargo build --release -p unzip-lite
 ```
 
 The installer script is in `installer/UnzipLite.iss` (Inno Setup 6). Release packages are built into `dist/`.
+
+Automated checks:
+
+```powershell
+cargo test -p unzip-core
+cargo test -p unzip-lite --bin unzip-lite
+cargo build --release -p unzip-lite
+pwsh -NoProfile -File scripts\smoke-test-gui.ps1
+```
+
+The GUI smoke script runs with isolated profiles and checks keep-newer conflict handling, high-ratio pre-extraction blocking, clearing Added Today with two-step confirmation without deleting files, English startup, and launching from a read-only portable folder; screenshots are saved to `%TEMP%\UnzipLiteSmokeShots`.
 
 ## Documentation
 

@@ -5,8 +5,9 @@
 //! - 绝对路径（`/`、`\` 开头）；
 //! - `..` 上级目录穿越；
 //! - 盘符（`C:`）、NTFS 数据流（`:`）；
-//! - Windows 保留设备名（CON、PRN、AUX、NUL、COM1-9、LPT1-9、CONIN$、CONOUT$，含带扩展名的形式）；
-//! - 以点或空格结尾的路径段（Windows 会自动去掉，可能绕过同名检查）。
+//! - Windows 保留设备名（CON、PRN、AUX、NUL、COM1-9、LPT1-9、CONIN$、CONOUT$，含带扩展名的形式）会自动加下划线重命名；
+//! - 以点或空格结尾的路径段自动去掉结尾的点和空格；
+//! - Windows 文件名非法字符（`< > " | ? *` 和控制字符）替换为下划线。
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,9 @@ const RESERVED_NAMES: [&str; 24] = [
 ];
 
 /// 把压缩包里的原始文件名转成安全的相对路径。
+///
+/// 对 Windows 不允许但可正常改名的条目（保留设备名、末尾点/空格）自动改名；
+/// 对目录穿越、盘符、NTFS 数据流等危险路径仍然拒绝。
 pub fn sanitize_entry_path(raw: &str) -> Result<PathBuf, UnzipError> {
     let bad = || UnzipError::UnsafePath(raw.to_string());
     if raw.is_empty() || raw.contains('\0') {
@@ -42,17 +46,8 @@ pub fn sanitize_entry_path(raw: &str) -> Result<PathBuf, UnzipError> {
         if segment.contains(':') {
             return Err(bad());
         }
-        // Windows 会悄悄去掉结尾的点和空格，可能造成同名覆盖或绕过检查
-        if segment.ends_with('.') || segment.ends_with(' ') {
-            return Err(bad());
-        }
-        let stem = segment.split('.').next().unwrap_or("");
-        if RESERVED_NAMES.contains(&stem.trim().to_ascii_uppercase().as_str()) {
-            return Err(bad());
-        }
-        // Windows 文件名不允许 < > " | ? * 和控制字符；按常见解压软件的做法替换成下划线，
-        // 避免含有这些字符的压缩包直接解压失败。中文、空格、#、&、%、+、括号等保持原样。
-        let safe_segment: String = segment
+        // Windows 文件名不允许 < > " | ? * 和控制字符；按常见解压软件的做法替换成下划线。
+        let mut safe_segment: String = segment
             .chars()
             .map(|c| match c {
                 '<' | '>' | '"' | '|' | '?' | '*' => '_',
@@ -60,6 +55,22 @@ pub fn sanitize_entry_path(raw: &str) -> Result<PathBuf, UnzipError> {
                 c => c,
             })
             .collect();
+        // Windows 会悄悄去掉结尾的点和空格，这里显式去掉，避免同名覆盖或绕过检查。
+        let trimmed_len = safe_segment
+            .trim_end_matches(['.', ' '])
+            .len();
+        safe_segment.truncate(trimmed_len);
+        if safe_segment.is_empty() {
+            return Err(bad());
+        }
+        // 保留设备名不能落盘：保留扩展名，在主文件名后加下划线（CON.txt -> CON_.txt）。
+        let first_dot = safe_segment.find('.').unwrap_or(safe_segment.len());
+        let stem = &safe_segment[..first_dot];
+        if RESERVED_NAMES.contains(&stem.trim().to_ascii_uppercase().as_str()) {
+            let suffix = safe_segment[first_dot..].to_string();
+            safe_segment = format!("{}_", stem.trim_end_matches(' '));
+            safe_segment.push_str(&suffix);
+        }
         out.push(safe_segment);
     }
 
@@ -112,25 +123,51 @@ mod tests {
             "file.txt:stream",
             "",
             "a\0b",
+            "...",
+            "sub/ /x",
         ] {
             assert!(sanitize_entry_path(raw).is_err(), "应拦截: {raw}");
         }
     }
 
     #[test]
-    fn rejects_windows_reserved_and_trailing_dot() {
-        for raw in [
-            "CON",
-            "con.txt",
-            "sub/NUL",
-            "COM1.log",
-            "CONIN$",
-            "sub/conout$.txt",
-            "a./b",
-            "a /b",
-        ] {
-            assert!(sanitize_entry_path(raw).is_err(), "应拦截: {raw}");
-        }
+    fn renames_windows_reserved_and_trailing_dot() {
+        assert_eq!(
+            sanitize_entry_path("CON").unwrap(),
+            PathBuf::from("CON_")
+        );
+        assert_eq!(
+            sanitize_entry_path("con.txt").unwrap(),
+            PathBuf::from("con_.txt")
+        );
+        assert_eq!(
+            sanitize_entry_path("sub/NUL").unwrap(),
+            PathBuf::from("sub").join("NUL_")
+        );
+        assert_eq!(
+            sanitize_entry_path("COM1.log").unwrap(),
+            PathBuf::from("COM1_.log")
+        );
+        assert_eq!(
+            sanitize_entry_path("CONIN$").unwrap(),
+            PathBuf::from("CONIN$_")
+        );
+        assert_eq!(
+            sanitize_entry_path("sub/conout$.txt").unwrap(),
+            PathBuf::from("sub").join("conout$_.txt")
+        );
+        assert_eq!(
+            sanitize_entry_path("a./b").unwrap(),
+            PathBuf::from("a").join("b")
+        );
+        assert_eq!(
+            sanitize_entry_path("a /b").unwrap(),
+            PathBuf::from("a").join("b")
+        );
+        assert_eq!(
+            sanitize_entry_path("目录/name... ").unwrap(),
+            PathBuf::from("目录").join("name")
+        );
     }
 
     #[test]

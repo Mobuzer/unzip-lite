@@ -831,12 +831,8 @@ impl<'a> ExtractSink<'a> {
     }
 
     /// 为该条目准备输出文件：走路径安全校验、创建父目录、处理覆盖策略。
+    /// `mtime` 是压缩包记录的修改时间，用于「保留较新文件」策略。
     /// 返回 `Ok(None)` 表示按策略跳过；Ask 遇到冲突返回 [`UnzipError::Conflict`]。
-    pub fn open_target(&mut self, raw_name: &str) -> Result<Option<std::fs::File>, UnzipError> {
-        self.open_target_with_mtime(raw_name, None)
-    }
-
-    /// 同 [`Self::open_target`]，并携带压缩包记录的修改时间，用于「保留较新文件」策略。
     pub fn open_target_with_mtime(
         &mut self,
         raw_name: &str,
