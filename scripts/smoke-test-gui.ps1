@@ -8,7 +8,7 @@
       1. 解压冲突策略「保留较新」：不覆盖本机较新的同名文件；
       2. 高压缩比压缩包：弹出「解压前请确认」，未确认前不写出文件；
       3. 最近压缩包 →「今日新增」：清空需二次确认，写入 hidden_today，不删除原文件；
-      4. 英文界面启动：读取 language=en 显示英文并正常退出；
+      4. 英文界面启动：程序目录 language.txt 为 en 时显示英文并正常退出；
       5. 只读便携目录：程序可以启动，目录不可写入。
 
 .PARAMETER Exe
@@ -127,7 +127,7 @@ function Click-UlRef([IntPtr]$Hwnd, [int]$RefX, [int]$RefY, [string]$Label) {
     Write-Host "  点击：$Label"
 }
 
-function New-UlProfile([string]$Root, [string]$Name, [string]$Language = 'zh', [string]$Conflict = 'ask', [string]$UpdateCheck = '0') {
+function New-UlProfile([string]$Root, [string]$Name, [string]$Conflict = 'ask', [string]$UpdateCheck = '0') {
     $profileDir = Join-Path $Root $Name
     $cfgDir = Join-Path $profileDir 'AppData\Roaming\UnzipLite'
     New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
@@ -139,7 +139,6 @@ function New-UlProfile([string]$Root, [string]$Name, [string]$Language = 'zh', [
         'av_scan_enabled=0',
         "update_check=$UpdateCheck",
         'welcome_seen=1',
-        "language=$Language",
         'last_extract_dir=',
         'last_open_dir='
     ) -join "`n"
@@ -198,7 +197,7 @@ try {
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
     $localFile = Join-Path $destDir 'hello.txt'
     Set-Content -LiteralPath $localFile -Value 'local-newer' -Encoding ascii
-    $profile1 = New-UlProfile $work 'p-conflict' -Language 'zh' -Conflict 'keepnewer'
+    $profile1 = New-UlProfile $work 'p-conflict' -Conflict 'keepnewer'
     $p1 = Start-UlApp $Exe $profile1 @{
         UNZIPLITE_SELFTEST_OPEN = $conflictZip
         UNZIPLITE_SELFTEST_DEST_DIR = $destRoot
@@ -223,7 +222,7 @@ try {
     for ($i = 0; $i -lt 1100; $i++) { $es.Write($buf, 0, $buf.Length) }
     $es.Dispose(); $zip.Dispose(); $fs.Dispose()
     $bombDestRoot = Join-Path $work 'out-bomb'
-    $profile2 = New-UlProfile $work 'p-bomb' -Language 'zh' -Conflict 'ask'
+    $profile2 = New-UlProfile $work 'p-bomb' -Conflict 'ask'
     $p2 = Start-UlApp $Exe $profile2 @{
         UNZIPLITE_SELFTEST_OPEN = $bombZip
         UNZIPLITE_SELFTEST_DEST_DIR = $bombDestRoot
@@ -238,7 +237,7 @@ try {
 
     # ---------- 3. 最近压缩包 → 今日新增 → 清空二次确认 ----------
     Write-Host '[3/5] 最近压缩包：今日新增清空需二次确认且不删文件'
-    $profile3 = New-UlProfile $work 'p-recent' -Language 'zh' -Conflict 'ask'
+    $profile3 = New-UlProfile $work 'p-recent' -Conflict 'ask'
     $desktop = Join-Path $profile3 'Desktop'
     New-Item -ItemType Directory -Path $desktop, (Join-Path $profile3 'Downloads') -Force | Out-Null
     $todayZip = Join-Path $desktop 'today.zip'
@@ -249,7 +248,7 @@ try {
     (Get-Item -LiteralPath $recentZip).LastWriteTime = [datetime]'2025-03-04 05:06'
     $setupText = @(
         'extract_subfolder=1', 'detail_view=0', 'conflict_policy=ask', 'auto_open_folder=0',
-        'av_scan_enabled=0', 'update_check=0', 'welcome_seen=1', 'language=zh',
+        'av_scan_enabled=0', 'update_check=0', 'welcome_seen=1',
         'last_extract_dir=', 'last_open_dir=',
         ("recent_opened={0}`t{1}" -f [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(), $recentZip)
     ) -join "`n"
@@ -273,10 +272,15 @@ try {
     Assert-True (Test-Path -LiteralPath $todayZip) '清空今日列表不应删除原压缩包文件'
     Stop-UlApp $p3
 
-    # ---------- 4. 英文界面启动与设置持久化 ----------
+    # ---------- 4. 英文界面启动（由程序目录 language.txt 决定） ----------
     Write-Host '[4/5] 英文界面启动'
-    $profile4 = New-UlProfile $work 'p-en' -Language 'en' -Conflict 'keepnewer'
-    $p4 = Start-UlApp $Exe $profile4 @{ UNZIPLITE_SELFTEST_EXIT_MS = '3500' }
+    $enBin = Join-Path $work 'en-bin'
+    New-Item -ItemType Directory -Path $enBin -Force | Out-Null
+    $enExe = Join-Path $enBin 'UnzipLite.exe'
+    Copy-Item -LiteralPath $Exe -Destination $enExe
+    Set-Content -LiteralPath (Join-Path $enBin 'language.txt') -Value 'en' -Encoding ascii
+    $profile4 = New-UlProfile $work 'p-en' -Conflict 'keepnewer'
+    $p4 = Start-UlApp $enExe $profile4 @{ UNZIPLITE_SELFTEST_EXIT_MS = '3500' }
     $h4 = Wait-UlWindow $p4.Id
     Start-Sleep -Milliseconds 1600
     Save-UlShot $h4 (Join-Path $OutDir '06-english-main.png')
@@ -284,7 +288,7 @@ try {
     Assert-True ($p4.WaitForExit(5000)) '英文界面自测进程未按时退出'
     Assert-True ($p4.ExitCode -eq 0) "英文界面退出码异常：$($p4.ExitCode)"
     $settings4 = Get-Content -LiteralPath (Join-Path $profile4 'AppData\Roaming\UnzipLite\settings.ini') -Raw
-    Assert-True ($settings4 -match '(?m)^language=en$') '英文设置未保留在 settings.ini'
+    Assert-True ($settings4 -notmatch '(?m)^language=') 'settings.ini 不应再写入程序内语言切换设置'
     Stop-UlApp $p4
 
     # ---------- 5. 只读便携目录 ----------
@@ -300,7 +304,7 @@ try {
     $denied = $false
     try { [System.IO.File]::WriteAllText((Join-Path $roDir 'write-probe.txt'), 'x') } catch { $denied = $true }
     Assert-True $denied '只读便携目录仍然可写，测试夹具权限没有生效'
-    $profile5 = New-UlProfile $work 'p-readonly' -Language 'zh' -Conflict 'ask'
+    $profile5 = New-UlProfile $work 'p-readonly' -Conflict 'ask'
     $p5 = Start-UlApp $roExe $profile5 @{ UNZIPLITE_SELFTEST_EXIT_MS = '4000' }
     $h5 = Wait-UlWindow $p5.Id
     Start-Sleep -Milliseconds 1800

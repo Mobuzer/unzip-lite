@@ -41,7 +41,7 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 ### Installer vs. portable
 
 - **Installer**: the first screen lets you choose Simplified Chinese or English; the default location is `%LocalAppData%\Programs\UnzipLite`. Optional tasks add a desktop shortcut and the "Extract with UnzipLite" right-click menu. Uninstalling removes the app, shortcuts, and Explorer entries while keeping your settings and encrypted password vault in `%APPDATA%\UnzipLite`.
-- **Portable**: Chinese by default. For English, click the **English / 中文** button in **Help → About UnzipLite** to switch instantly (saved to `%APPDATA%\UnzipLite\settings.ini`), create `language.txt` containing `en` next to `UnzipLite.exe`, pass `--lang=en`, or set the `UNZIPLITE_LANG=en` environment variable.
+- **Portable**: Chinese by default. For English, create `language.txt` containing `en` next to `UnzipLite.exe` and restart.
 - Both packages contain only the app, documentation, and licenses — no personal settings or password data.
 
 ## Features
@@ -62,7 +62,7 @@ if ($actual -eq $expected) { "Checksum OK: $actual" } else { "Checksum MISMATCH:
 - **Long paths & special characters**: paths beyond 260 characters use the Windows `\\?\` extended form; Chinese, spaces and `#&%+()[]` work normally, while characters invalid in Windows filenames (`? * < > " |` and control characters) are replaced with underscores. Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `CONIN$`, `CONOUT$`) get an underscore appended (e.g. `CON.txt` → `CON_.txt`), and trailing dots/spaces on file or folder names are trimmed, so one unusual name no longer fails the whole archive.
 - **Portable update notice**: detects whether the portable folder is writable; if it is read-only (for example under Program Files), the update prompt explains that in-place replacement is impossible and guides you to download a new portable package into a writable folder.
 - **Shortcuts**: `Ctrl+O` opens an archive, `F5` refreshes the current list or recent archives, `Esc` closes dialogs/clears selection, `Ctrl+A` selects all, `Ctrl+C` copies files, `Alt+←/→` navigates history, `Delete` moves local items to the recycle bin.
-- **In-app language switch**: the **English / 中文** button at the top-right of **Help → About UnzipLite** immediately refreshes all static and dynamic text and persists the choice across restarts.
+- **Language selection**: chosen during installation and written to `language.txt`; the app does not expose an in-app language switch button.
 - **ZIP filename encoding**: switch between Auto / GBK / UTF-8 / Raw for garbled filenames.
 - **Split archives**: `.001/.002/...` continuous volumes and `.z01/.z02/.../.zip` ZIP volumes; clear messages when a volume is missing.
 - **Preview & file actions**: PDF first-page thumbnails and Word (`.docx`) text thumbnails; open local or archived files with the default app; drag files out to Explorer or copy them to the clipboard with Ctrl+C; delete local items to the Recycle Bin.
@@ -122,7 +122,7 @@ The portable build may live in any folder (including a read-only `Program Files`
 Open the ZIP and click the **Filename encoding** button in the info bar to cycle Auto / GBK / UTF-8 / Raw; the list reloads using the chosen encoding.
 
 **7. How do I switch between Chinese and English?**
-Open **Help → About UnzipLite** and click **English / 中文** at the top right — it applies immediately and is saved. You can also use `--lang=en`, `UNZIPLITE_LANG=en`, or `language.txt`.
+Choose the language during installation. To change it later, edit `language.txt` in the app folder to `en` or `zh` and restart the app (the same applies to the portable build), or rerun the installer and choose the other language.
 
 **8. Why does progress sometimes show only extracted size, without a total?**
 Single-stream formats or archives without size metadata cannot know the total uncompressed size in advance, so only the extracted size and speed are shown. Formats with a readable directory (ZIP/7Z/TAR, etc.) show `Extracted X / Total Y` plus ETA.

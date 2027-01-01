@@ -560,7 +560,6 @@ export component AppWindow inherits Window {
     callback about-check-app-update();
     callback about-app-action();
     callback about-startup-check-toggled(bool);
-    callback about-toggle-language();
 
     // 最近压缩包弹窗：最近打开记录 + 今天新进入电脑（按创建时间）的压缩包
     in property <bool> today-visible;
@@ -2266,12 +2265,6 @@ export component AppWindow inherits Window {
                         color: #111111;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
-                    }
-                    MonoButton {
-                        width: 88px;
-                        text: (Lang.english ? "中文" : "English");
-                        enabled: !root.about-app-busy && !root.about-unrar-busy;
-                        clicked => { root.about-toggle-language(); }
                     }
                 }
                 Text { text: root.about-version; font-size: 12px; color: #555555; }

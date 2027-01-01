@@ -28,10 +28,13 @@ This release addresses publishing feedback by strengthening the first-run notice
 - **Long paths & special characters**: paths over 260 characters use the `\\?\` extended form; Chinese, spaces, and `#&%+()[]` work normally; characters invalid in Windows filenames are replaced with underscores.
 - **Read-only portable notice**: explains that replacement in place is impossible and guides you to a new portable package in a writable folder.
 - **Shortcuts**: `Ctrl+O` opens an archive, `F5` refreshes the current list/recent archives, `Esc` closes dialogs (existing `Ctrl+A`, `Ctrl+C`, `Alt+←/→`, `Delete` kept).
-- **In-app language switch**: a button at the top-right of About switches Chinese/English immediately and saves the choice across restarts.
+- **Chinese / English UI**: choose Simplified Chinese or English in the installer; the choice is written to `language.txt`. The app itself does not provide an in-app language switch button.
 - **README / FAQ**: Chinese and English docs now cover known limitations and common questions (CRC errors, missing volumes, SmartScreen, UnRAR licensing, portable updates, garbled filenames, language switching).
 
 ## Further polish (same v0.5.21 release)
+
+- **Removed the in-app language switch**: the About dialog no longer shows an English / 中文 button and settings.ini no longer stores `language=`; the UI language follows the installer's `language.txt` choice.
+
 
 - **Pre-extraction risk check (new)**: checks free space on the destination drive and warns when unpacked size is at least 1 GiB with a compression ratio of 100x or more. **Cancel** is selected by default; **Extract anyway** is available. Both Chinese and English UIs are supported.
 - **Elapsed time excludes waiting**: elapsed time in the progress/summary dialog no longer includes time spent waiting in conflict or risk-confirmation dialogs.

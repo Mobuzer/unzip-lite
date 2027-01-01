@@ -1699,8 +1699,6 @@ struct AppState {
     recent_opened: Arc<Mutex<Vec<RecentArchive>>>,
     /// 用户在「今日新增」里手动隐藏的文件路径（小写，持久化到设置文件，不会删除文件）。
     hidden_today: Arc<Mutex<HashSet<String>>>,
-    /// 当前界面语言是否为英文（与 i18n::is_english 同步，并持久化到设置文件）。
-    english: Arc<Mutex<bool>>,
     /// 已打开的压缩包标签（按打开顺序，最多 MAX_OPEN_TABS 个）。
     tabs: Arc<Mutex<Vec<PathBuf>>>,
     /// 打开压缩包的序号：连续快速打开多个压缩包时，忽略先前那个迟到的读取结果。
@@ -1852,9 +1850,8 @@ fn save_settings_file(state: &AppState) {
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
-    let english = *state.english.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nwelcome_seen={}\nlanguage={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nwelcome_seen={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
         conflict_default,
@@ -1862,7 +1859,6 @@ fn save_settings_file(state: &AppState) {
         if av_scan { 1 } else { 0 },
         if update_check { 1 } else { 0 },
         if welcome_seen { 1 } else { 0 },
-        if english { "en" } else { "zh" },
         last,
         last_open
     );
@@ -1896,7 +1892,7 @@ fn save_settings_file(state: &AppState) {
 }
 
 impl AppState {
-    fn new(english: bool) -> Self {
+    fn new() -> Self {
         let loaded = load_settings_file();
         let subfolder = loaded.subfolder;
         let detail_view = loaded.detail_view;
@@ -1958,7 +1954,6 @@ impl AppState {
             window_geometry: Arc::new(Mutex::new(window_geometry)),
             recent_opened: Arc::new(Mutex::new(recent_opened)),
             hidden_today: Arc::new(Mutex::new(hidden_today.into_iter().collect())),
-            english: Arc::new(Mutex::new(english)),
             tabs: Arc::new(Mutex::new(Vec::new())),
             open_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -6778,21 +6773,6 @@ fn parse_args() -> StartMode {
     StartMode::Normal
 }
 
-fn saved_language() -> Option<bool> {
-    let path = settings_file_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("language=") {
-            match v.trim() {
-                "en" => return Some(true),
-                "zh" => return Some(false),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
 fn detect_english() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -6827,10 +6807,7 @@ fn detect_english() -> bool {
             return false;
         }
     }
-    // 程序内切换过的语言（settings.ini）优先于安装目录的 language.txt，保证切换后重启仍生效。
-    if let Some(en) = saved_language() {
-        return en;
-    }
+    // 安装时选择的语言（安装程序写入程序目录的 language.txt）决定界面语言。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if let Ok(text) = std::fs::read_to_string(dir.join("language.txt")) {
@@ -6865,7 +6842,7 @@ fn main() -> Result<(), slint::PlatformError> {
     set_english(english);
     let ui = AppWindow::new()?;
     ui.global::<Lang>().set_english(english);
-    let state = AppState::new(english);
+    let state = AppState::new();
     cleanup_old_previews();
     ui.set_extract_subfolder(*state.extract_subfolder.lock().unwrap());
     ui.set_detail_view(*state.detail_view.lock().unwrap());
@@ -8384,48 +8361,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-        });
-    }
-    {
-        let ui_weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_about_toggle_language(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            if state.update_busy.load(Ordering::SeqCst)
-                || ui.get_about_app_busy()
-                || ui.get_about_unrar_busy()
-            {
-                return;
-            }
-            let new_en = {
-                let mut guard = state.english.lock().unwrap();
-                *guard = !*guard;
-                *guard
-            };
-            crate::i18n::set_english(new_en);
-            ui.global::<Lang>().set_english(new_en);
-            save_settings_file(&state);
-            // 立即刷新「关于」窗口中的动态文案和主界面当前视图
-            update_about_ui(&ui, &state, "");
-            refresh_destination_menu(&ui, &state);
-            refresh_tabs(&ui, &state);
-            refresh_encoding_label(&ui, &state);
-            if let Some(archive) = state.archive.lock().unwrap().clone() {
-                let entries = state.entries_all.lock().unwrap().clone();
-                ui.set_archive_meta(archive_summary_meta(&archive, &entries).into());
-            }
-            refresh_action(&ui, &state);
-            if ui.get_today_visible() {
-                show_today_tab(&ui, &state, ui.get_today_tab());
-            }
-            ui.set_status_text(
-                if new_en {
-                    crate::i18n::tr("已切换为英文界面")
-                } else {
-                    crate::i18n::tr("已切换为中文界面")
-                }
-                .into(),
-            );
         });
     }
     {
