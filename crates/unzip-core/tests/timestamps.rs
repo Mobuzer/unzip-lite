@@ -7,11 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unzip_core::formats::{extract, ExtractOptions, OverwritePolicy};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "unzip_lite_ts_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("unzip_lite_ts_{}_{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -61,9 +57,7 @@ fn windows_local_to_system_time(
     second: u16,
 ) -> SystemTime {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{
-        SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
-    };
+    use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
 
     let local = SYSTEMTIME {
         wYear: year,
@@ -128,7 +122,10 @@ fn zip_restores_dos_local_mtime() {
         .duration_since(expected)
         .or_else(|e| Ok::<_, std::convert::Infallible>(e.duration()))
         .unwrap();
-    assert!(diff <= Duration::from_secs(1), "ZIP 解压后修改时间偏差过大：{diff:?}");
+    assert!(
+        diff <= Duration::from_secs(1),
+        "ZIP 解压后修改时间偏差过大：{diff:?}"
+    );
     assert!(
         modified > UNIX_EPOCH + Duration::from_secs(1_600_000_000),
         "不应保持为解压时的当前时间"

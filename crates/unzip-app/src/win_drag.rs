@@ -8,26 +8,22 @@ use windows::core::{implement, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IDataObject, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, IDataObject, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Ole::{
-    DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY,
-    DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{
-    ILFindLastID, ILFree, SHCreateDataObject, SHParseDisplayName,
-};
+use windows::Win32::UI::Shell::{ILFindLastID, ILFree, SHCreateDataObject, SHParseDisplayName};
 
 #[implement(IDropSource)]
 struct DropSource;
 
 impl IDropSource_Impl for DropSource_Impl {
-    fn QueryContinueDrag(
-        &self,
-        fescapepressed: BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
-    ) -> HRESULT {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
@@ -150,9 +146,7 @@ mod tests {
     /// 验证外壳数据对象确实能给资源管理器提供 CF_HDROP 文件列表。
     #[test]
     fn shell_data_object_provides_hdrop() {
-        use windows::Win32::System::Com::{
-            FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
-        };
+        use windows::Win32::System::Com::{FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
         use windows::Win32::System::Ole::{ReleaseStgMedium, CF_HDROP};
         use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 

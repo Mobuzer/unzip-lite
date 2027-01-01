@@ -60,7 +60,11 @@ fn tables() -> &'static Tables {
                 let es = split_placeholders(en);
                 if zs.len() > 1 && zs.len() == es.len() {
                     let weight: usize = zs.iter().map(|x| x.chars().count()).sum();
-                    patterns.push(Pattern { zh: zs, en: es, weight });
+                    patterns.push(Pattern {
+                        zh: zs,
+                        en: es,
+                        weight,
+                    });
                 }
             }
             exact.insert(zh, en);
@@ -172,7 +176,9 @@ pub fn tr_done(s: String) -> String {
 
 #[macro_export]
 macro_rules! t {
-    ($s:literal) => { $crate::i18n::tr($s) };
+    ($s:literal) => {
+        $crate::i18n::tr($s)
+    };
 }
 
 #[macro_export]

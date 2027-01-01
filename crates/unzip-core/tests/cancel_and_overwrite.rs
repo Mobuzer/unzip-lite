@@ -71,7 +71,10 @@ fn cancel_stops_within_one_second() {
     assert!(!dest.join("big.bin").exists(), "取消后不应留下半截 big.bin");
     if let Ok(rd) = std::fs::read_dir(&dest) {
         let leftovers: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
-        assert!(leftovers.is_empty(), "取消后目录应为空，实际还有：{leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "取消后目录应为空，实际还有：{leftovers:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -252,10 +255,19 @@ fn cancel_rolls_back_new_files_and_dirs_but_keeps_existing() {
             calls < 4
         }),
     );
-    assert!(matches!(result, Err(UnzipError::Cancelled)), "应取消：{result:?}");
+    assert!(
+        matches!(result, Err(UnzipError::Cancelled)),
+        "应取消：{result:?}"
+    );
     // 本次已写完的 first.txt、新建的 sub 目录和写一半的临时文件都要清掉
-    assert!(!dest.join("first.txt").exists(), "取消后不应残留本次新建的 first.txt");
-    assert!(!dest.join("sub").exists(), "取消后不应残留本次新建的 sub 目录");
+    assert!(
+        !dest.join("first.txt").exists(),
+        "取消后不应残留本次新建的 first.txt"
+    );
+    assert!(
+        !dest.join("sub").exists(),
+        "取消后不应残留本次新建的 sub 目录"
+    );
     // 原有文件和目标目录必须保留
     assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep");
     let leftovers: Vec<_> = std::fs::read_dir(&dest)
@@ -298,7 +310,10 @@ fn cancel_restores_overwritten_files_and_leaves_no_temp_files() {
         &opts,
         Some(&mut |p| !(p.files_done == 1 && p.current_name == "a.txt")),
     );
-    assert!(matches!(result, Err(UnzipError::Cancelled)), "应取消：{result:?}");
+    assert!(
+        matches!(result, Err(UnzipError::Cancelled)),
+        "应取消：{result:?}"
+    );
     assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old-a");
     assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"old-b");
 
@@ -343,7 +358,11 @@ fn successful_overwrite_replaces_files_and_cleans_backups() {
         .flatten()
         .map(|e| e.file_name())
         .collect();
-    assert_eq!(names.len(), 2, "成功后应删除备份和临时文件，实际：{names:?}");
+    assert_eq!(
+        names.len(),
+        2,
+        "成功后应删除备份和临时文件，实际：{names:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1902,23 +1902,7 @@ fn main() -> Result<(), slint::PlatformError> {
             *state.password.lock().unwrap() = None;
             *state.archive.lock().unwrap() = Some(path.clone());
             open_archive(&ui, &state, path);
-            let ui_weak2 = ui_weak.clone();
-            let state2 = state.clone();
-            let dest_dir = dest_dir.clone();
-            slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                let Some(ui2) = ui_weak2.upgrade() else {
-                    return;
-                };
-                if !ui2.get_busy() && !ui2.get_password_visible() && !ui2.get_info_visible() {
-                    let stem =
-                        archive_stem(&state2.archive.lock().unwrap().clone().unwrap_or_default());
-                    let dest = PathBuf::from(dest_dir).join(stem);
-                    let p = state2.archive.lock().unwrap().clone();
-                    if let Some(p) = p {
-                        start_extract(&ui2, &state2, p, dest, None);
-                    }
-                }
-            });
+            selftest_poll_extract_start(ui_weak.clone(), state.clone(), dest_dir.clone(), 0);
         });
     }
 
@@ -1995,6 +1979,37 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     result
+}
+
+/// 自测入口：等后台读完压缩包列表后立即开始解压（兼容 TAR.BZ2 等列目录较慢的格式）。
+fn selftest_poll_extract_start(
+    ui_weak: slint::Weak<AppWindow>,
+    state: AppState,
+    dest_dir: String,
+    attempts: u32,
+) {
+    let Some(ui) = ui_weak.upgrade() else {
+        return;
+    };
+    if !ui.get_busy() && !ui.get_password_visible() && !ui.get_info_visible() {
+        let archive = state.archive.lock().unwrap().clone();
+        let ready = archive.is_some() && !state.entries_all.lock().unwrap().is_empty();
+        if ready {
+            let archive = archive.unwrap();
+            let stem = archive_stem(&archive);
+            let dest = PathBuf::from(&dest_dir).join(stem);
+            start_extract(&ui, &state, archive, dest, None);
+            return;
+        }
+    }
+    if attempts >= 1200 {
+        return;
+    }
+    let weak = ui_weak.clone();
+    let state = state.clone();
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        selftest_poll_extract_start(weak, state, dest_dir, attempts + 1);
+    });
 }
 
 #[cfg(test)]

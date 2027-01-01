@@ -158,10 +158,7 @@ pub(crate) fn from_local_civil(
         return None;
     }
     let days = days_from_civil(year as i64, month as i64, day as i64);
-    let secs = days * 86_400
-        + hour as i64 * 3600
-        + minute as i64 * 60
-        + second as i64;
+    let secs = days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
     from_unix(secs, 0)
 }
 
@@ -175,10 +172,7 @@ mod tests {
             from_unix(951_782_400, 0),
             Some(UNIX_EPOCH + Duration::from_secs(951_782_400))
         );
-        assert_eq!(
-            from_unix(-1, 0),
-            Some(UNIX_EPOCH - Duration::from_secs(1))
-        );
+        assert_eq!(from_unix(-1, 0), Some(UNIX_EPOCH - Duration::from_secs(1)));
         assert_eq!(from_unix(0, 0), Some(UNIX_EPOCH));
     }
 
@@ -199,7 +193,10 @@ mod tests {
         let t = from_local_civil(2024, 3, 15, 10, 30, 0).expect("有效本地时间应能转换");
         let secs = t.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         // 不同时区结果不同，这里只确认落在合理范围（2024 年 3 月 14~16 日）
-        assert!((1_710_300_000..=1_710_500_000).contains(&secs), "secs={secs}");
+        assert!(
+            (1_710_300_000..=1_710_500_000).contains(&secs),
+            "secs={secs}"
+        );
         // 时区换算后再由系统 API 转回本地，验证日期合法且非 0
         assert!(t > UNIX_EPOCH);
         assert!(from_local_civil(2024, 2, 31, 0, 0, 0).is_none());

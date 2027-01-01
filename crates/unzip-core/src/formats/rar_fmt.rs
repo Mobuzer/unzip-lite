@@ -83,7 +83,10 @@ pub fn list(path: &Path) -> Result<Vec<EntryInfo>, UnzipError> {
             size: e.size,
             size_known: true,
             compressed_size: Some(e.packed_size),
-            modified: e.modified.and_then(rar_mtime).and_then(crate::timeutil::unix_seconds),
+            modified: e
+                .modified
+                .and_then(rar_mtime)
+                .and_then(crate::timeutil::unix_seconds),
             crc32,
             method: Some(rar_method_label(e.method)),
             is_dir: e.is_dir(),
@@ -242,11 +245,7 @@ impl Write for VerifyWriter<'_> {
 /// 只校验 RAR：逐个条目解压读取并检查校验和，不写出任何文件。
 pub fn verify(path: &Path, progress: ProgressCallback) -> Result<VerifySummary, UnzipError> {
     let mut archive = Archive::open_path(path, Limits::default()).map_err(map_err)?;
-    let files_total = archive
-        .entries()
-        .iter()
-        .filter(|e| e.is_file())
-        .count();
+    let files_total = archive.entries().iter().filter(|e| e.is_file()).count();
     let bytes_total = archive
         .entries()
         .iter()

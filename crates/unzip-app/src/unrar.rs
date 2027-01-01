@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use unzip_core::formats::{self, EntryInfo, ExtractOptions, ExtractSummary, OverwritePolicy, Progress};
+use unzip_core::formats::{
+    self, EntryInfo, ExtractOptions, ExtractSummary, OverwritePolicy, Progress,
+};
 use unzip_core::UnzipError;
 
 const DOWNLOAD_URL: &str = "https://www.rarlab.com/rar/unrarw64.exe";
@@ -42,7 +44,6 @@ pub fn installed_path() -> Option<PathBuf> {
     }
 }
 
-
 /// 解析 `UnRAR 7.30 x64 freeware` 这样的首行版本输出，返回 `7.30`。
 fn parse_version(text: &str) -> Option<String> {
     for line in text.lines() {
@@ -59,7 +60,9 @@ fn parse_version(text: &str) -> Option<String> {
 
 fn exe_version(exe: &Path) -> Option<String> {
     let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -167,11 +170,7 @@ fn temp_work_dir() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "UnzipLite_unrar_{}_{}",
-        std::process::id(),
-        stamp
-    ))
+    std::env::temp_dir().join(format!("UnzipLite_unrar_{}_{}", std::process::id(), stamp))
 }
 
 struct DownloadedUnrar {
@@ -243,8 +242,8 @@ fn download_package(work: &Path) -> Result<DownloadedUnrar, String> {
     fs::write(&payload, &bytes[offset..]).map_err(|e| crate::trf!("写入临时文件失败：{e}"))?;
 
     // 用内置纯 Rust RAR 读取器解出自解压包里自带的 UnRAR.exe 与 license.txt
-    let entries = formats::list(&payload, None)
-        .map_err(|e| crate::trf!("解析 UnRAR 安装包失败：{e}"))?;
+    let entries =
+        formats::list(&payload, None).map_err(|e| crate::trf!("解析 UnRAR 安装包失败：{e}"))?;
     let has_unrar = entries
         .iter()
         .any(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with("unrar.exe"));
@@ -258,8 +257,7 @@ fn download_package(work: &Path) -> Result<DownloadedUnrar, String> {
     fs::create_dir_all(&extracted).map_err(|e| crate::trf!("无法创建解压目录：{e}"))?;
     let mut opts = ExtractOptions::new(&extracted);
     opts.overwrite = OverwritePolicy::Overwrite;
-    formats::extract(&payload, &opts, None)
-        .map_err(|e| crate::trf!("解出 UnRAR 程序失败：{e}"))?;
+    formats::extract(&payload, &opts, None).map_err(|e| crate::trf!("解出 UnRAR 程序失败：{e}"))?;
 
     let exe_src = find_file_recursive(&extracted, "unrar.exe")
         .ok_or_else(|| crate::i18n::tr("UnRAR 安装包里没有找到 UnRAR.exe").to_string())?;
@@ -283,19 +281,18 @@ fn install_extracted(exe_src: &Path, license_src: &Path) -> Result<PathBuf, Stri
     let target = dir.join("UnRAR.exe");
     let tmp_target = dir.join("UnRAR.tmp");
     fs::copy(exe_src, &tmp_target).map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
-    fs::rename(&tmp_target, &target).or_else(|_| {
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp_target, &target)
-    })
-    .map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
+    fs::rename(&tmp_target, &target)
+        .or_else(|_| {
+            let _ = fs::remove_file(&target);
+            fs::rename(&tmp_target, &target)
+        })
+        .map_err(|e| crate::trf!("安装 UnRAR.exe 失败：{e}"))?;
     let _ = fs::copy(license_src, dir.join("license.txt"));
     Ok(target)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn find_file_recursive(dir: &Path, lower_name: &str) -> Option<PathBuf> {
@@ -372,7 +369,8 @@ fn resolve_rar_split(path: &Path) -> Result<SplitGuard, UnzipError> {
     }
     if n == 1 {
         let _ = fs::remove_file(&temp);
-        return Err(UnzipError::Other(crate::trf!("找不到分卷文件：缺少 {base_name}.002"
+        return Err(UnzipError::Other(crate::trf!(
+            "找不到分卷文件：缺少 {base_name}.002"
         )));
     }
     Ok(SplitGuard {
@@ -398,7 +396,11 @@ fn password_switch(password: Option<&str>) -> String {
     }
 }
 
-fn run_unrar(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<std::process::Output, UnzipError> {
+fn run_unrar(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Result<std::process::Output, UnzipError> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -412,7 +414,8 @@ fn run_unrar(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<std::pro
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.output().map_err(|e| UnzipError::Other(crate::trf!("无法启动 UnRAR：{e}")))
+    cmd.output()
+        .map_err(|e| UnzipError::Other(crate::trf!("无法启动 UnRAR：{e}")))
 }
 
 fn map_exit(code: Option<i32>, had_password: bool, output: &str) -> UnzipError {
@@ -441,13 +444,17 @@ fn map_exit(code: Option<i32>, had_password: bool, output: &str) -> UnzipError {
         }
         Some(3) => UnzipError::Corrupt(crate::i18n::tr("RAR 数据校验失败").to_string()),
         Some(2) => UnzipError::Corrupt(crate::i18n::tr("RAR 文件损坏或不是有效的 RAR").to_string()),
-        Some(5) | Some(6) | Some(9) => {
-            UnzipError::Other(crate::trf!("无法写入解压文件：{}", first_error_line(output)))
-        }
+        Some(5) | Some(6) | Some(9) => UnzipError::Other(crate::trf!(
+            "无法写入解压文件：{}",
+            first_error_line(output)
+        )),
         Some(4) => UnzipError::Other(crate::i18n::tr("RAR 被占用或已锁定").to_string()),
         Some(7) => UnzipError::Other(crate::i18n::tr("UnRAR 不接受当前参数").to_string()),
         Some(8) => UnzipError::Other(crate::i18n::tr("内存不足，UnRAR 无法继续").to_string()),
-        Some(c) => UnzipError::Other(crate::trf!("UnRAR 解压失败（退出码 {c}）：{}", first_error_line(output))),
+        Some(c) => UnzipError::Other(crate::trf!(
+            "UnRAR 解压失败（退出码 {c}）：{}",
+            first_error_line(output)
+        )),
         None => UnzipError::Other(crate::i18n::tr("UnRAR 异常退出").to_string()),
     }
 }
@@ -483,7 +490,13 @@ pub fn list_archive(
     );
     match out.status.code() {
         Some(0) | Some(1) => {}
-        code => return Err(map_exit(code, password.is_some_and(|p| !p.is_empty()), &text)),
+        code => {
+            return Err(map_exit(
+                code,
+                password.is_some_and(|p| !p.is_empty()),
+                &text,
+            ))
+        }
     }
     let entries = parse_lt(&text);
     if entries.is_empty() {
@@ -744,7 +757,13 @@ pub fn extract_archive(
         );
         match out.status.code() {
             Some(0) | Some(1) | Some(10) => {}
-            code => return Err(map_exit(code, password.is_some_and(|p| !p.is_empty()), &text)),
+            code => {
+                return Err(map_exit(
+                    code,
+                    password.is_some_and(|p| !p.is_empty()),
+                    &text,
+                ))
+            }
         }
         for e in list.iter() {
             summary.files_written += 1;
@@ -779,7 +798,8 @@ mod tests {
     #[test]
     fn parses_unrar_version_output() {
         assert_eq!(
-            parse_version("UNRAR 7.30 x64 freeware      Copyright (c) 1993-2026 Alexander Roshal").as_deref(),
+            parse_version("UNRAR 7.30 x64 freeware      Copyright (c) 1993-2026 Alexander Roshal")
+                .as_deref(),
             Some("7.30")
         );
         assert_eq!(parse_version("Usage: UNRAR ...").as_deref(), None);
@@ -792,9 +812,18 @@ mod tests {
     #[test]
     fn rar4_checksum_error_is_password_error() {
         let out = "Checksum error in the encrypted file foo.txt. Corrupt file or wrong password.";
-        assert!(matches!(map_exit(Some(3), false, out), UnzipError::PasswordRequired));
-        assert!(matches!(map_exit(Some(3), true, out), UnzipError::WrongPassword));
-        assert!(matches!(map_exit(Some(11), true, ""), UnzipError::WrongPassword));
+        assert!(matches!(
+            map_exit(Some(3), false, out),
+            UnzipError::PasswordRequired
+        ));
+        assert!(matches!(
+            map_exit(Some(3), true, out),
+            UnzipError::WrongPassword
+        ));
+        assert!(matches!(
+            map_exit(Some(11), true, ""),
+            UnzipError::WrongPassword
+        ));
         assert!(matches!(
             map_exit(Some(3), true, "Data error in foo.txt"),
             UnzipError::Corrupt(_)
@@ -804,7 +833,8 @@ mod tests {
     #[test]
     #[ignore]
     fn checks_and_updates_official_unrar_in_temp_dir() {
-        let dir = std::env::temp_dir().join(format!("unziplite_unrar_check_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("unziplite_unrar_check_{}", std::process::id()));
         std::env::set_var("UNZIPLITE_UNRAR_DIR", &dir);
         std::env::remove_var("UNZIPLITE_UNRAR_PATH");
         let first = check_and_update_official().expect("first install/check");
@@ -828,8 +858,12 @@ mod tests {
         std::env::set_var("UNZIPLITE_UNRAR_DIR", &dir);
         let exe = download_and_install().expect("download and install");
         assert!(exe.is_file());
-        let list = list_archive(&exe, Path::new(r"D:\解压软件\UnzipLite\m0_fixtures\rar4_unicode.rar"), None)
-            .expect("list unicode rar");
+        let list = list_archive(
+            &exe,
+            Path::new(r"D:\解压软件\UnzipLite\m0_fixtures\rar4_unicode.rar"),
+            None,
+        )
+        .expect("list unicode rar");
         assert!(list.iter().any(|e| e.name.contains("新しいフォルダ")));
 
         // 普通 RAR 用 UnRAR 解压（覆盖 x 命令、-o+ 与当前目录写法）
@@ -849,7 +883,11 @@ mod tests {
         )
         .expect("extract multi");
         assert!(s.files_written >= 1, "summary {s:?}");
-        assert!(dest.join(&entries[0].name).exists(), "first entry should exist: {}", entries[0].name);
+        assert!(
+            dest.join(&entries[0].name).exists(),
+            "first entry should exist: {}",
+            entries[0].name
+        );
 
         // 加密 RAR：错密码应返回 WrongPassword，未给密码应返回 PasswordRequired
         let enc = Path::new(r"D:\解压软件\UnzipLite\m0_fixtures\rar5_encrypted.rar");

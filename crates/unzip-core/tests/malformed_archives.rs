@@ -57,12 +57,18 @@ fn garbage(seed: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// 对单个压缩包依次执行列表/解压/校验，并断言三者都不 panic。
-fn exercise_without_panic(archive: &Path, out_root: &Path) {
+/// 对单个压缩包依次执行列表/解压/校验，并断言三者都不 panic；返回是否成功。
+fn exercise_without_panic(archive: &Path, out_root: &Path) -> (bool, bool, bool) {
     let listed = catch_unwind(AssertUnwindSafe(|| list(archive, None)));
     assert!(listed.is_ok(), "list panicked on {}", archive.display());
+    let list_ok = matches!(listed, Ok(Ok(_)));
 
-    let dest = out_root.join(archive.file_stem().unwrap_or_default());
+    let label = archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace('.', "_");
+    let dest = out_root.join(label);
     let extracted = catch_unwind(AssertUnwindSafe(|| {
         let mut opts = ExtractOptions::new(&dest);
         opts.overwrite = OverwritePolicy::Rename;
@@ -73,9 +79,12 @@ fn exercise_without_panic(archive: &Path, out_root: &Path) {
         "extract panicked on {}",
         archive.display()
     );
+    let extract_ok = matches!(extracted, Ok(Ok(_)));
 
     let verified = catch_unwind(AssertUnwindSafe(|| verify(archive, None, None, None)));
     assert!(verified.is_ok(), "verify panicked on {}", archive.display());
+    let verify_ok = matches!(verified, Ok(Ok(_)));
+    (list_ok, extract_ok, verify_ok)
 }
 
 #[test]
@@ -295,5 +304,293 @@ fn traversal_and_absolute_paths_are_rejected_without_escaping_dest() {
         "失败后应清理本次已创建的文件"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- 多格式真实样本构造、截断、确定性变异与模糊测试 ----------
+
+fn make_tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(1_700_000_000);
+        header.set_cksum();
+        builder.append_data(&mut header, *name, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// 手工拼一个 TAR 头，允许写入路径穿越、绝对路径等恶意条目名。
+fn raw_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        assert!(nb.len() < 100);
+        h[..nb.len()].copy_from_slice(nb);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", data.len());
+        h[124..136].copy_from_slice(size.as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        let ck = format!("{:06o}\0 ", sum);
+        h[148..156].copy_from_slice(ck.as_bytes());
+        out.extend_from_slice(&h);
+        out.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+fn make_7z_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    for (name, data) in files {
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        writer
+            .push_archive_entry(entry, Some(std::io::Cursor::new(data.to_vec())))
+            .unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn bzip2_bytes(data: &[u8]) -> Vec<u8> {
+    let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn xz_bytes(data: &[u8]) -> Vec<u8> {
+    let mut e = xz2::write::XzEncoder::new(Vec::new(), 1);
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    let mut e = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// 生成 7Z / RAR4 / RAR5 / TAR / TAR.GZ / TAR.BZ2 / TAR.XZ / TAR.ZST 以及单文件 GZ/BZ2/XZ/ZST 的有效样本。
+fn sample_archives() -> Vec<(&'static str, Vec<u8>)> {
+    let payload = b"hello multi-format malformed archive test payload 0123456789";
+    let nested = garbage(77, 1536);
+    let files: [(&str, &[u8]); 2] = [
+        ("folder/hello.txt", payload),
+        ("folder/nested.bin", &nested),
+    ];
+    let tar = make_tar_bytes(&files);
+    vec![
+        ("valid.zip", zip_bytes(&files)),
+        ("valid.7z", make_7z_bytes(&files)),
+        (
+            "valid-rar4.rar",
+            include_bytes!("fixtures/rar4_normal.rar").to_vec(),
+        ),
+        (
+            "valid-rar5.rar",
+            include_bytes!("fixtures/rar5_multiple_files.rar").to_vec(),
+        ),
+        ("valid.tar", tar.clone()),
+        ("valid.tar.gz", gzip_bytes(&tar)),
+        ("valid.tar.bz2", bzip2_bytes(&tar)),
+        ("valid.tar.xz", xz_bytes(&tar)),
+        ("valid.tar.zst", zstd_bytes(&tar)),
+        ("valid.gz", gzip_bytes(payload)),
+        ("valid.bz2", bzip2_bytes(payload)),
+        ("valid.xz", xz_bytes(payload)),
+        ("valid.zst", zstd_bytes(payload)),
+    ]
+}
+
+fn with_suffix(name: &str, suffix: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{suffix}.{ext}"),
+        None => format!("{name}-{suffix}"),
+    }
+}
+
+fn assert_no_escape(dir: &Path, out: &Path) {
+    for escaped in [
+        dir.join("evil.txt"),
+        dir.join("evil2.txt"),
+        dir.join("evil3.txt"),
+        dir.join("abs.txt"),
+    ] {
+        assert!(!escaped.exists(), "越界文件被写出：{}", escaped.display());
+    }
+    assert!(
+        !out.join("safe").join("ok.txt").exists(),
+        "失败后不应留下解压文件"
+    );
+}
+
+#[test]
+fn valid_multi_format_samples_are_readable() {
+    let dir = temp_dir("samples");
+    for (name, bytes) in sample_archives() {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let listed = list(&p, None);
+        assert!(
+            matches!(&listed, Ok(entries) if !entries.is_empty()),
+            "有效样本 {name} 应能列出条目，实际：{listed:?}"
+        );
+        let verified = verify(&p, None, None, None);
+        assert!(
+            verified.is_ok(),
+            "有效样本 {name} 校验应通过，实际：{verified:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn truncated_known_format_archives_never_panic() {
+    let dir = temp_dir("trunc-multi");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    for (name, bytes) in sample_archives() {
+        let len = bytes.len();
+        let mut cuts = vec![
+            0usize,
+            1,
+            2,
+            4,
+            len / 4,
+            len / 2,
+            (len * 3) / 4,
+            len - 2,
+            len - 1,
+        ];
+        cuts.sort_unstable();
+        cuts.dedup();
+        for (i, cut) in cuts.into_iter().enumerate() {
+            if cut > len {
+                continue;
+            }
+            let p = dir.join(with_suffix(name, &format!("trunc{i}")));
+            std::fs::write(&p, &bytes[..cut]).unwrap();
+            let (list_ok, extract_ok, verify_ok) = exercise_without_panic(&p, &out);
+            if cut == len / 2 {
+                assert!(
+                    !(list_ok && extract_ok && verify_ok),
+                    "{name} 截断到一半仍被当作完整压缩包成功处理"
+                );
+            }
+        }
+    }
+    assert_no_escape(&dir, &out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn all_formats_byte_mutations_never_panic_or_escape() {
+    let dir = temp_dir("mutate-multi");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    for (name, bytes) in sample_archives() {
+        let len = bytes.len();
+        let mut positions = Vec::new();
+        for p in [0usize, 1, 2, 3, 4, 5, 6, 7, 10, 15, 20, 31] {
+            if p < len {
+                positions.push(p);
+            }
+        }
+        for frac in [2usize, 4, 6, 8] {
+            positions.push(len * frac / 10);
+        }
+        for back in [1usize, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32] {
+            if back <= len {
+                positions.push(len - back);
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        for (i, pos) in positions.into_iter().enumerate() {
+            let mut data = bytes.clone();
+            data[pos] ^= 0xA5;
+            let p = dir.join(with_suffix(name, &format!("flip{i}")));
+            std::fs::write(&p, data).unwrap();
+            exercise_without_panic(&p, &out);
+        }
+    }
+    assert_no_escape(&dir, &out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deterministic_mutation_fuzz_never_panics_or_escapes() {
+    let dir = temp_dir("fuzz-multi");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize
+    };
+    for (name, bytes) in sample_archives() {
+        for case in 0..12usize {
+            let mut data = bytes.clone();
+            let flips = 1 + next() % 3;
+            for _ in 0..flips {
+                let pos = next() % data.len();
+                data[pos] ^= (((next() >> 7) as u8) | 1) ^ 0x5A;
+            }
+            // 每 4 个变异再叠加一次随机截断，覆盖“改坏后又截断”的组合。
+            if case % 4 == 3 && data.len() > 1 {
+                let cut = 1 + next() % (data.len() - 1);
+                data.truncate(cut);
+            }
+            let p = dir.join(with_suffix(name, &format!("fuzz{case}")));
+            std::fs::write(&p, data).unwrap();
+            exercise_without_panic(&p, &out);
+        }
+    }
+    assert_no_escape(&dir, &out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tar_traversal_and_absolute_paths_are_rejected_without_escaping_dest() {
+    let dir = temp_dir("tar-escape");
+    let archive = dir.join("evil.tar");
+    let bytes = raw_tar_bytes(&[
+        ("../evil.txt", b"evil"),
+        ("a/../../evil2.txt", b"evil2"),
+        ("/abs.txt", b"abs"),
+        ("C:\\evil3.txt", b"evil3"),
+        ("safe/ok.txt", b"ok"),
+    ]);
+    std::fs::write(&archive, bytes).unwrap();
+
+    let out = dir.join("out");
+    let mut opts = ExtractOptions::new(&out);
+    opts.overwrite = OverwritePolicy::Rename;
+    let res = catch_unwind(AssertUnwindSafe(|| extract(&archive, &opts, None)));
+    assert!(res.is_ok(), "extract panicked on hostile TAR paths");
+    assert!(
+        matches!(res.unwrap(), Err(UnzipError::UnsafePath(_))),
+        "含路径穿越/绝对路径的 TAR 必须被拒绝"
+    );
+    assert_no_escape(&dir, &out);
     let _ = std::fs::remove_dir_all(&dir);
 }

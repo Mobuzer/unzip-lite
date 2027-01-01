@@ -32,9 +32,9 @@ fn map_zip_err(e: ZipError) -> UnzipError {
         ZipError::InvalidArchive(msg) if msg.contains("CRC") || msg.contains("checksum") => {
             UnzipError::ChecksumMismatch(msg.to_string())
         }
-        ZipError::InvalidArchive(_) => UnzipError::Corrupt(
-            "不是有效的 ZIP 压缩包，文件可能已损坏或被截断".to_string(),
-        ),
+        ZipError::InvalidArchive(_) => {
+            UnzipError::Corrupt("不是有效的 ZIP 压缩包，文件可能已损坏或被截断".to_string())
+        }
         ZipError::CompressionMethodNotSupported(_) => corrupt("ZIP 使用了暂不支持的压缩方式"),
         other => corrupt(other),
     }
@@ -100,7 +100,10 @@ fn zip_method_label(m: zip::CompressionMethod) -> String {
     name.to_string()
 }
 
-pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<EntryInfo>, UnzipError> {
+pub fn list(
+    path: &Path,
+    name_encoding: Option<NameEncoding>,
+) -> Result<Vec<EntryInfo>, UnzipError> {
     let file = File::open(path)?;
     let zip = ZipArchive::new(file)
         .map_err(map_zip_err)
@@ -128,9 +131,7 @@ pub fn list(path: &Path, name_encoding: Option<NameEncoding>) -> Result<Vec<Entr
 
 /// 读取 ZIP 条目的修改时间。优先级：扩展时间戳（UTC 秒）> NTFS 时间（FILETIME）> DOS 本地时间。
 /// 劣质压缩包里的 0 或越界时间返回 `None`，此时保持解压时的当前时间。
-fn zip_mtime<R: std::io::Read>(
-    entry: &zip::read::ZipFile<'_, R>,
-) -> Option<std::time::SystemTime> {
+fn zip_mtime<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<std::time::SystemTime> {
     use crate::timeutil;
     use zip::extra_fields::ExtraField;
 
@@ -276,12 +277,14 @@ pub fn verify(
         if let Some(pw) = password {
             options = options.password(Some(pw.as_bytes()));
         }
-        let mut entry = zip.by_index_with_options(index, options).map_err(|e| match &e {
-            ZipError::UnsupportedArchive(msg) if *msg == ZipError::PASSWORD_REQUIRED => {
-                UnzipError::PasswordRequired
-            }
-            _ => map_zip_err(e),
-        })?;
+        let mut entry = zip
+            .by_index_with_options(index, options)
+            .map_err(|e| match &e {
+                ZipError::UnsupportedArchive(msg) if *msg == ZipError::PASSWORD_REQUIRED => {
+                    UnzipError::PasswordRequired
+                }
+                _ => map_zip_err(e),
+            })?;
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = match entry.read(&mut buf) {

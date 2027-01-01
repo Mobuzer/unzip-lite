@@ -181,7 +181,8 @@ pub fn centered_window_rect(w: u32, h: u32) -> (i32, i32, u32, u32) {
         right: 0,
         bottom: 0,
     };
-    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) };
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut c_void, 0) };
     let (vx, vy, vw, vh) = if ok != 0 && work.right > work.left && work.bottom > work.top {
         (
             work.left,

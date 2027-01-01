@@ -106,9 +106,7 @@ fn normalize_version(tag: &str) -> String {
 }
 
 fn asset_url(version: &str, name: &str) -> String {
-    format!(
-        "https://github.com/{REPO}/releases/download/v{version}/{name}"
-    )
+    format!("https://github.com/{REPO}/releases/download/v{version}/{name}")
 }
 
 fn release_page(version: &str) -> String {
@@ -117,8 +115,8 @@ fn release_page(version: &str) -> String {
 
 /// 从 GitHub API JSON 构造更新信息（仅使用正式 Release 资产）。
 fn parse_api_release(body: &[u8]) -> Result<UpdateInfo, String> {
-    let v: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|e| crate::trf!("解析更新信息失败：{e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| crate::trf!("解析更新信息失败：{e}"))?;
     let version = v
         .get("tag_name")
         .and_then(|x| x.as_str())
@@ -177,7 +175,11 @@ fn fallback_latest() -> Result<UpdateInfo, String> {
         "--max-time".into(),
         "30".into(),
         "--output".into(),
-        if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
+        if cfg!(windows) {
+            "NUL".into()
+        } else {
+            "/dev/null".into()
+        },
         "--write-out".into(),
         "%{url_effective}".into(),
         "-A".into(),
@@ -206,7 +208,11 @@ fn fallback_latest() -> Result<UpdateInfo, String> {
         "--max-time".into(),
         "30".into(),
         "--output".into(),
-        if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
+        if cfg!(windows) {
+            "NUL".into()
+        } else {
+            "/dev/null".into()
+        },
         "--write-out".into(),
         "%{http_code}".into(),
         "-A".into(),
@@ -308,16 +314,14 @@ pub fn download_update(info: &UpdateInfo) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "UnzipLite_update_{}_{}",
-        std::process::id(),
-        stamp
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("UnzipLite_update_{}_{}", std::process::id(), stamp));
     fs::create_dir_all(&dir).map_err(|e| crate::trf!("无法创建更新临时目录：{e}"))?;
     let sha_path = dir.join("SHA256SUMS.txt");
     curl_to_file(&info.sha_url, &sha_path, "60")
         .map_err(|e| crate::trf!("下载校验文件失败：{e}"))?;
-    let sha_text = fs::read_to_string(&sha_path).map_err(|e| crate::trf!("读取校验文件失败：{e}"))?;
+    let sha_text =
+        fs::read_to_string(&sha_path).map_err(|e| crate::trf!("读取校验文件失败：{e}"))?;
     let expected = parse_sha_for(&sha_text, &info.installer_name)
         .ok_or_else(|| crate::i18n::tr("发布包里没有找到安装包的校验值").to_string())?;
     let installer_path = dir.join(&info.installer_name);
@@ -449,7 +453,11 @@ pub fn notes_summary(info: &UpdateInfo, english: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in section.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("发布时间") || line.starts_with("Released") {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("发布时间")
+            || line.starts_with("Released")
+        {
             continue;
         }
         let cleaned = line

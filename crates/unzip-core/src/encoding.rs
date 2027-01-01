@@ -48,14 +48,15 @@ pub fn decode_zip_name(raw: &[u8]) -> (String, NameEncoding) {
 pub fn decode_zip_name_with(raw: &[u8], forced: Option<NameEncoding>) -> (String, NameEncoding) {
     match forced {
         None => decode_zip_name(raw),
-        Some(NameEncoding::Utf8) => (String::from_utf8_lossy(raw).into_owned(), NameEncoding::Utf8),
+        Some(NameEncoding::Utf8) => (
+            String::from_utf8_lossy(raw).into_owned(),
+            NameEncoding::Utf8,
+        ),
         Some(NameEncoding::Gbk) => {
             let (cow, _, _) = GBK.decode(raw);
             (cow.into_owned(), NameEncoding::Gbk)
         }
-        Some(NameEncoding::Raw) => {
-            (String::from_utf8_lossy(raw).into_owned(), NameEncoding::Raw)
-        }
+        Some(NameEncoding::Raw) => (String::from_utf8_lossy(raw).into_owned(), NameEncoding::Raw),
     }
 }
 

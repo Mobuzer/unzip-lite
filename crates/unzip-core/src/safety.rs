@@ -56,9 +56,7 @@ pub fn sanitize_entry_path(raw: &str) -> Result<PathBuf, UnzipError> {
             })
             .collect();
         // Windows 会悄悄去掉结尾的点和空格，这里显式去掉，避免同名覆盖或绕过检查。
-        let trimmed_len = safe_segment
-            .trim_end_matches(['.', ' '])
-            .len();
+        let trimmed_len = safe_segment.trim_end_matches(['.', ' ']).len();
         safe_segment.truncate(trimmed_len);
         if safe_segment.is_empty() {
             return Err(bad());
@@ -132,10 +130,7 @@ mod tests {
 
     #[test]
     fn renames_windows_reserved_and_trailing_dot() {
-        assert_eq!(
-            sanitize_entry_path("CON").unwrap(),
-            PathBuf::from("CON_")
-        );
+        assert_eq!(sanitize_entry_path("CON").unwrap(), PathBuf::from("CON_"));
         assert_eq!(
             sanitize_entry_path("con.txt").unwrap(),
             PathBuf::from("con_.txt")
@@ -186,9 +181,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_entry_path("中文 空格/#&%+()[]/说明.txt").unwrap(),
-            PathBuf::from("中文 空格")
-                .join("#&%+()[]")
-                .join("说明.txt")
+            PathBuf::from("中文 空格").join("#&%+()[]").join("说明.txt")
         );
     }
 }

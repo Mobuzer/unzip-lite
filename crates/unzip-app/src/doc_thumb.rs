@@ -33,14 +33,18 @@ fn make_shell_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> 
     }
     let result = (|| -> Result<(), String> {
         unsafe {
-            let factory: IShellItemImageFactory = SHCreateItemFromParsingName(
-                PCWSTR::from_raw(wide.as_ptr()),
-                None::<&IBindCtx>,
-            )
-            .map_err(|e| e.to_string())?;
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(PCWSTR::from_raw(wide.as_ptr()), None::<&IBindCtx>)
+                    .map_err(|e| e.to_string())?;
             let flags = SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_THUMBNAILONLY.0);
             let hbm = factory
-                .GetImage(SIZE { cx: max_px, cy: max_px }, flags)
+                .GetImage(
+                    SIZE {
+                        cx: max_px,
+                        cy: max_px,
+                    },
+                    flags,
+                )
                 .map_err(|e| e.to_string())?;
             let mut bm = BITMAP::default();
             let got = GetObjectW(
@@ -198,14 +202,11 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
     let result = (|| -> Result<(), String> {
         let path_str = source.to_string_lossy().into_owned();
         let hpath = HSTRING::from(path_str.as_str());
-        let file = wait_winrt(
-            StorageFile::GetFileFromPathAsync(&hpath).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        let doc = wait_winrt(
-            PdfDocument::LoadFromFileAsync(&file).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let file =
+            wait_winrt(StorageFile::GetFileFromPathAsync(&hpath).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let doc = wait_winrt(PdfDocument::LoadFromFileAsync(&file).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
         let count = doc.PageCount().map_err(|e| e.to_string())?;
         if count == 0 {
             return Err(crate::i18n::tr("PDF 没有页面").to_string());
@@ -224,7 +225,8 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
         opts.SetDestinationHeight(dh).map_err(|e| e.to_string())?;
         let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
         wait_winrt(
-            page.RenderWithOptionsToStreamAsync(&stream, &opts).map_err(|e| e.to_string())?,
+            page.RenderWithOptionsToStreamAsync(&stream, &opts)
+                .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         let len = stream.Size().map_err(|e| e.to_string())?;
@@ -248,7 +250,8 @@ fn make_pdf_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Result<(), 
             let (w, h, rgba) = bmp_to_rgba(&bytes)?;
             write_rgba_png(out, w, h, &rgba)
         } else {
-            Err(crate::trf!("PDF 渲染输出格式不支持（{:?}）",
+            Err(crate::trf!(
+                "PDF 渲染输出格式不支持（{:?}）",
                 &bytes[..bytes.len().min(4)]
             ))
         }
@@ -443,7 +446,12 @@ fn render_text_page_png(text: &str, out: &Path, w: u32, h: u32) -> Result<(), St
             slice.fill(255);
         }
         let border = CreateSolidBrush(COLORREF(0x00D6D6D6));
-        let border_rc = RECT { left: 0, top: 0, right: wi, bottom: hi };
+        let border_rc = RECT {
+            left: 0,
+            top: 0,
+            right: wi,
+            bottom: hi,
+        };
         FrameRect(hdc, &border_rc, border);
         let _ = DeleteObject(HGDIOBJ(border.0));
         let hfont = CreateFontW(
@@ -466,7 +474,12 @@ fn render_text_page_png(text: &str, out: &Path, w: u32, h: u32) -> Result<(), St
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(0x00222222));
         let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut text_rc = RECT { left: 30, top: 30, right: wi - 30, bottom: hi - 30 };
+        let mut text_rc = RECT {
+            left: 30,
+            top: 30,
+            right: wi - 30,
+            bottom: hi - 30,
+        };
         let flags = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0 | DT_EDITCONTROL.0);
         let _ = DrawTextW(hdc, &mut wide, &mut text_rc, flags);
         let mut rgba = vec![0u8; (wi * hi * 4) as usize];
@@ -530,6 +543,10 @@ pub fn make_document_thumbnail_png(source: &Path, out: &Path, max_px: i32) -> Re
 }
 
 #[cfg(not(windows))]
-pub fn make_document_thumbnail_png(_source: &Path, _out: &Path, _max_px: i32) -> Result<(), String> {
+pub fn make_document_thumbnail_png(
+    _source: &Path,
+    _out: &Path,
+    _max_px: i32,
+) -> Result<(), String> {
     Err(crate::i18n::tr("文档缩略图目前只支持 Windows").to_string())
 }

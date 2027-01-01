@@ -69,7 +69,10 @@ fn le_u32(buf: &[u8], off: usize) -> u32 {
 
 /// 在目录里找同名但扩展名大小写不敏感的文件（如 archive.z01 / ARCHIVE.Z01）。
 fn sibling_ignore_case(path: &Path, suffix: &str) -> Option<PathBuf> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let want = format!("{stem}{suffix}").to_ascii_lowercase();
     let rd = std::fs::read_dir(parent).ok()?;
@@ -92,7 +95,9 @@ fn z01_related(path: &Path) -> Result<Option<(PathBuf, Option<PathBuf>)>, UnzipE
         let Some(final_zip) = sibling_ignore_case(path, ".zip") else {
             return Err(UnzipError::MissingVolume(format!(
                 "找不到配套的 .zip 分卷：{}",
-                path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                path.file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
             )));
         };
         return Ok(Some((final_zip, None)));
@@ -141,10 +146,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
     }
     for (idx, (num, _)) in numbered.iter().enumerate() {
         if *num != idx as u32 + 1 {
-            return Err(UnzipError::MissingVolume(format!(
-                "{stem}.z{:02}",
-                idx + 1
-            )));
+            return Err(UnzipError::MissingVolume(format!("{stem}.z{:02}", idx + 1)));
         }
     }
 
@@ -250,9 +252,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
             || cd_size == 0xFFFFFFFF
             || cd_off == 0xFFFFFFFF
         {
-            return Err(UnzipError::Other(
-                "暂不支持 ZIP64 格式的 .z01 分卷".into(),
-            ));
+            return Err(UnzipError::Other("暂不支持 ZIP64 格式的 .z01 分卷".into()));
         }
         if entries_total != entries_disk {
             return Err(UnzipError::Other(
@@ -303,9 +303,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
                 return Err(corrupt("分卷 ZIP 的中央目录不完整"));
             }
             if csize == 0xFFFFFFFF || usize_field == 0xFFFFFFFF || local_off == 0xFFFFFFFF {
-                return Err(UnzipError::Other(
-                    "暂不支持 ZIP64 格式的 .z01 分卷".into(),
-                ));
+                return Err(UnzipError::Other("暂不支持 ZIP64 格式的 .z01 分卷".into()));
             }
             let local_global = global(entry_disk, local_off)?;
             file.seek(SeekFrom::Start(local_global))?;
@@ -330,9 +328,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
             }
             let new_off = out.stream_position()?;
             if new_off > u32::MAX as u64 {
-                return Err(UnzipError::Other(
-                    "暂不支持 ZIP64 格式的 .z01 分卷".into(),
-                ));
+                return Err(UnzipError::Other("暂不支持 ZIP64 格式的 .z01 分卷".into()));
             }
             file.seek(SeekFrom::Start(local_global))?;
             let copied = std::io::copy(&mut Read::by_ref(&mut file).take(total), &mut out)?;
@@ -347,9 +343,7 @@ fn merge_z01_split(final_zip: &Path) -> Result<Option<PathBuf>, UnzipError> {
         }
         let new_cd_off = out.stream_position()?;
         if new_cd_off > u32::MAX as u64 {
-            return Err(UnzipError::Other(
-                "暂不支持 ZIP64 格式的 .z01 分卷".into(),
-            ));
+            return Err(UnzipError::Other("暂不支持 ZIP64 格式的 .z01 分卷".into()));
         }
         out.write_all(&patched_cd)?;
         let mut eocd = e[..22 + comment_len].to_vec();
@@ -461,9 +455,7 @@ fn resolve_split_volume(path: &Path) -> Result<SplitVolume, UnzipError> {
     }
     if n == 1 {
         let _ = std::fs::remove_file(&temp);
-        return Err(UnzipError::MissingVolume(format!(
-            "{base_name}.002"
-        )));
+        return Err(UnzipError::MissingVolume(format!("{base_name}.002")));
     }
     Ok(SplitVolume {
         path: temp.clone(),
@@ -1137,14 +1129,8 @@ mod tests {
         {
             let mut sink = ExtractSink::new(&root, OverwritePolicy::KeepNewer, None);
             let mut data: &[u8] = b"archive-old";
-            sink.write_file_with_mtime(
-                "a.txt",
-                &mut data,
-                &mut ok,
-                &mut p,
-                Some(old_time),
-            )
-            .unwrap();
+            sink.write_file_with_mtime("a.txt", &mut data, &mut ok, &mut p, Some(old_time))
+                .unwrap();
             let s = sink.into_summary();
             assert_eq!(s.files_skipped, 1);
             assert_eq!(s.files_written, 0);
@@ -1153,14 +1139,8 @@ mod tests {
         {
             let mut sink = ExtractSink::new(&root, OverwritePolicy::KeepNewer, None);
             let mut data: &[u8] = b"archive-new";
-            sink.write_file_with_mtime(
-                "a.txt",
-                &mut data,
-                &mut ok,
-                &mut p,
-                Some(new_time),
-            )
-            .unwrap();
+            sink.write_file_with_mtime("a.txt", &mut data, &mut ok, &mut p, Some(new_time))
+                .unwrap();
             let s = sink.into_summary();
             assert_eq!(s.files_skipped, 0);
             assert_eq!(s.files_written, 1);
@@ -1223,13 +1203,16 @@ mod tests {
     fn list_reports_detail_metadata() {
         let zip = list(&fixture("zip_plain.zip"), None).unwrap();
         assert!(
-            zip.iter()
-                .any(|e| !e.is_dir && e.modified.is_some() && e.crc32.is_some() && e.method.is_some()),
+            zip.iter().any(|e| !e.is_dir
+                && e.modified.is_some()
+                && e.crc32.is_some()
+                && e.method.is_some()),
             "ZIP 列表应带修改时间、CRC-32 和压缩方式：{zip:?}"
         );
         let sz = list(&fixture("sevenz_plain.7z"), None).unwrap();
         assert!(
-            sz.iter().any(|e| !e.is_dir && e.modified.is_some() && e.crc32.is_some()),
+            sz.iter()
+                .any(|e| !e.is_dir && e.modified.is_some() && e.crc32.is_some()),
             "7Z 列表应带修改时间和 CRC：{sz:?}"
         );
         for name in ["rar5_compressed.rar", "tar_plain.tar", "tar_gz.tar.gz"] {
