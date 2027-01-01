@@ -1,7 +1,7 @@
 ; UnzipLite Inno Setup installer script
 ; Build with: ISCC.exe installer\UnzipLite.iss
 #define MyAppName "UnzipLite"
-#define MyAppVersion "0.5.20"
+#define MyAppVersion "0.5.21"
 #define MyAppPublisher "UnzipLite contributors"
 #define MyAppExeName "UnzipLite.exe"
 #define MyStageDir "..\dist\UnzipLite-v" + MyAppVersion + "-win-x64"

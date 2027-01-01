@@ -598,4 +598,7 @@ pub static EN: &[(&str, &str)] = &[
     ("网络请求失败", "Network request failed"),
     ("当前版本 {} · 点击「检查更新」获取最新正式版", "Current version {}"),
     ("UnRAR {} 安装完成，现在可以解压加密 RAR 了。", "UnRAR {} is installed. Encrypted RAR archives can now be extracted."),
+    ("一键下载 UnRAR", "Download UnRAR"),
+    ("当前无法解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「一键下载 UnRAR」会直接从 RARLAB 官网下载并安装到本机，安装完成后即可解压加密 RAR；不安装时程序不会调用它。", "Cannot extract this encrypted RAR archive.\n\nEncrypted RAR requires the optional UnRAR module: click \"Download UnRAR\" to download and install it directly from RARLAB. Once installed, encrypted RAR archives can be extracted; if you do not install it, UnzipLite will not call UnRAR."),
+    ("加密的 RAR 需要先安装 UnRAR 模块，可在提示里一键下载", "Encrypted RAR requires the UnRAR module; you can download it with one click from the prompt"),
 ];

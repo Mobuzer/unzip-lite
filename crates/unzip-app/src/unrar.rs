@@ -201,6 +201,12 @@ fn download_package(work: &Path) -> Result<DownloadedUnrar, String> {
         "20",
         "--max-time",
         "180",
+        // 官网下载偶发中途断开（curl 18/56），自动重试几次，避免用户看到英文 curl 报错后只能手动再点一次。
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "--retry-all-errors",
         "-o",
     ])
     .arg(&sfx_path)

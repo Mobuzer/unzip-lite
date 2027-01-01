@@ -1505,6 +1505,8 @@ struct AppState {
     batch_password_reply: Arc<Mutex<Option<mpsc::Sender<Option<PasswordReply>>>>>,
     /// 提示弹窗里「打开文件夹」按钮对应的目录。
     info_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// 是否已经看过首次启动的「只解压不打包 / 早期版本请备份」提示。
+    welcome_seen: Arc<Mutex<bool>>,
     /// ZIP 文件名编码手动选择；None 表示自动识别。
     name_encoding: Arc<Mutex<Option<NameEncoding>>>,
     /// 当前列表排序字段（"name" / "size"）与是否降序。
@@ -1561,6 +1563,7 @@ struct LoadedSettings {
     auto_open_folder: bool,
     av_scan_enabled: bool,
     update_check: bool,
+    welcome_seen: bool,
     last_extract_dir: Option<PathBuf>,
     last_open_dir: Option<PathBuf>,
     window_geometry: Option<WindowGeometry>,
@@ -1582,6 +1585,7 @@ fn load_settings_file() -> LoadedSettings {
         auto_open_folder: false,
         av_scan_enabled: false,
         update_check: true,
+        welcome_seen: false,
         last_extract_dir: None,
         last_open_dir: None,
         window_geometry: None,
@@ -1612,6 +1616,8 @@ fn load_settings_file() -> LoadedSettings {
                     out.av_scan_enabled = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("update_check=") {
                     out.update_check = v.trim() != "0";
+                } else if let Some(v) = line.strip_prefix("welcome_seen=") {
+                    out.welcome_seen = v.trim() == "1";
                 } else if let Some(v) = line.strip_prefix("last_extract_dir=") {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -1676,17 +1682,19 @@ fn save_settings_file(state: &AppState) {
     let auto_open = *state.auto_open_folder.lock().unwrap();
     let av_scan = *state.av_scan_enabled.lock().unwrap();
     let update_check = *state.update_check.lock().unwrap();
+    let welcome_seen = *state.welcome_seen.lock().unwrap();
     let last = clean_setting_path(&state.last_extract_dir.lock().unwrap());
     let last_open = clean_setting_path(&state.last_open_dir.lock().unwrap());
     let geom = *state.window_geometry.lock().unwrap();
     let mut text = format!(
-        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nlast_extract_dir={}\nlast_open_dir={}\n",
+        "extract_subfolder={}\ndetail_view={}\nconflict_policy={}\nauto_open_folder={}\nav_scan_enabled={}\nupdate_check={}\nwelcome_seen={}\nlast_extract_dir={}\nlast_open_dir={}\n",
         if sub { 1 } else { 0 },
         if detail { 1 } else { 0 },
         conflict_default,
         if auto_open { 1 } else { 0 },
         if av_scan { 1 } else { 0 },
         if update_check { 1 } else { 0 },
+        if welcome_seen { 1 } else { 0 },
         last,
         last_open
     );
@@ -1724,6 +1732,7 @@ impl AppState {
         let auto_open_folder = loaded.auto_open_folder;
         let av_scan_enabled = loaded.av_scan_enabled;
         let update_check = loaded.update_check;
+        let welcome_seen = loaded.welcome_seen;
         let last_dir = loaded.last_extract_dir;
         let last_open_dir = loaded.last_open_dir;
         let window_geometry = loaded.window_geometry;
@@ -1755,6 +1764,7 @@ impl AppState {
             conflict_remember: Arc::new(Mutex::new(None)),
             batch_password_reply: Arc::new(Mutex::new(None)),
             info_folder: Arc::new(Mutex::new(None)),
+            welcome_seen: Arc::new(Mutex::new(welcome_seen)),
             name_encoding: Arc::new(Mutex::new(None)),
             sort_key: Arc::new(Mutex::new("name".to_string())),
             sort_desc: Arc::new(Mutex::new(false)),
@@ -2263,22 +2273,25 @@ fn show_info(ui: &AppWindow, title: &str, message: &str) {
     ui.set_info_open_folder_visible(false);
     ui.set_info_extra_visible(false);
     ui.set_info_extra_label("".into());
+    ui.set_info_extra_download_unrar(false);
     ui.set_info_tall(false);
     ui.set_info_visible(true);
     ui.set_password_visible(false);
     ui.set_vault_visible(false);
     ui.set_today_visible(false);
     ui.set_about_visible(false);
+    ui.set_welcome_visible(false);
 }
 
-/// 提示需要安装可选 UnRAR 模块，并提供直达「关于」窗口的按钮。
+/// 提示需要安装可选 UnRAR 模块，并提供「一键下载 UnRAR」按钮。
 fn show_unrar_needed(ui: &AppWindow, title: &str) {
     show_info(
         ui,
         title,
-        crate::i18n::tr("当前没有解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「去下载 UnRAR」打开右上角「帮助」里的「关于 UnzipLite」，再点「下载 UnRAR」安装即可；不安装时程序不会调用它。"),
+        crate::i18n::tr("当前无法解压加密的 RAR 压缩包。\n\n加密 RAR 需要可选的 UnRAR 模块：点「一键下载 UnRAR」会直接从 RARLAB 官网下载并安装到本机，安装完成后即可解压加密 RAR；不安装时程序不会调用它。"),
     );
-    ui.set_info_extra_label(crate::i18n::tr("去下载 UnRAR").into());
+    ui.set_info_extra_label(crate::i18n::tr("一键下载 UnRAR").into());
+    ui.set_info_extra_download_unrar(true);
     ui.set_info_extra_visible(true);
 }
 
@@ -2383,6 +2396,82 @@ fn update_about_ui(ui: &AppWindow, state: &AppState, extra_message: &str) {
     refresh_about_app_ui(ui, state);
 }
 
+/// 从 RARLAB 官网下载并安装/更新 UnRAR 可选模块。
+/// 「关于」窗口按钮和加密 RAR 提示里的「一键下载 UnRAR」共用这一流程。
+fn start_unrar_download(ui: &AppWindow, state: &AppState) {
+    if ui.get_about_unrar_busy() {
+        return;
+    }
+    let already_installed = unrar::installed_path().is_some();
+    ui.set_about_unrar_busy(true);
+    if already_installed {
+        ui.set_about_unrar_button(crate::i18n::tr("正在检查…").into());
+        ui.set_about_unrar_message(
+            crate::i18n::tr("正在从 RARLAB 官网检查并比对 UnRAR 版本…").into(),
+        );
+        ui.set_status_text(crate::i18n::tr("正在检查 UnRAR 更新…").into());
+    } else {
+        ui.set_about_unrar_button(crate::i18n::tr("正在下载…").into());
+        ui.set_about_unrar_message(
+            crate::i18n::tr("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…").into(),
+        );
+        ui.set_status_text(crate::i18n::tr("正在下载 UnRAR 可选模块…").into());
+    }
+    let weak2 = ui.as_weak();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let res = unrar::check_and_update_official();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak2.upgrade() else { return };
+            match res {
+                Ok(unrar::UnrarUpdate::UpToDate { version }) => {
+                    update_about_ui(
+                        &ui,
+                        &state,
+                        &crate::trf!("已是最新版本（UnRAR {}），无需更新。", version),
+                    );
+                    ui.set_status_text(crate::i18n::tr("UnRAR 已是最新版本").into());
+                }
+                Ok(unrar::UnrarUpdate::Updated { from, to }) => {
+                    let msg = if from.is_empty() {
+                        crate::trf!("已从 RARLAB 官网升级到 UnRAR {}。", to)
+                    } else {
+                        crate::trf!("已从 RARLAB 官网升级 UnRAR：{} → {}。", from, to)
+                    };
+                    update_about_ui(&ui, &state, &msg);
+                    ui.set_status_text(crate::i18n::tr("UnRAR 已升级").into());
+                }
+                Ok(unrar::UnrarUpdate::Installed { version }) => {
+                    let msg = if version.is_empty() {
+                        crate::i18n::tr("UnRAR 安装完成，现在可以解压加密 RAR 了。").to_string()
+                    } else {
+                        crate::trf!("UnRAR {} 安装完成，现在可以解压加密 RAR 了。", version)
+                    };
+                    update_about_ui(&ui, &state, &msg);
+                    ui.set_status_text(crate::i18n::tr("UnRAR 可选模块已安装").into());
+                }
+                Err(e) => {
+                    let installed = unrar::installed_path().is_some();
+                    let msg = if installed {
+                        crate::trf!("检查更新失败：{e}")
+                    } else {
+                        crate::trf!("安装失败：{e}")
+                    };
+                    update_about_ui(&ui, &state, &msg);
+                    ui.set_status_text(
+                        if installed {
+                            crate::i18n::tr("UnRAR 更新失败")
+                        } else {
+                            crate::i18n::tr("UnRAR 下载失败")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    });
+}
+
 fn open_about_dialog(ui: &AppWindow, state: &AppState) {
     update_about_ui(ui, state, "");
     ui.set_info_visible(false);
@@ -2428,6 +2517,7 @@ fn trigger_update_check(ui: &AppWindow, state: &AppState, manual: bool) {
                     }
                     if !manual {
                         let modal = ui.get_info_visible()
+                            || ui.get_welcome_visible()
                             || ui.get_password_visible()
                             || ui.get_vault_visible()
                             || ui.get_today_visible()
@@ -6022,7 +6112,7 @@ fn start_batch_extract(ui: &AppWindow, state: &AppState, items: Vec<BatchItem>) 
                             crate::i18n::tr("密码不正确，已跳过").to_string()
                         }
                         UnzipError::RarEncrypted => {
-                            crate::i18n::tr("加密的 RAR 需要先在右上角「帮助」→「关于 UnzipLite」里下载 UnRAR 模块")
+                            crate::i18n::tr("加密的 RAR 需要先安装 UnRAR 模块，可在提示里一键下载")
                                 .to_string()
                         }
                         UnzipError::Conflict(_) => crate::i18n::tr("有同名文件未处理").to_string(),
@@ -6669,19 +6759,38 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_info_visible(false);
                 ui.set_info_open_folder_visible(false);
                 ui.set_info_extra_visible(false);
+                ui.set_info_extra_download_unrar(false);
                 ui.set_info_tall(false);
             }
         });
     }
-    // 提示弹窗附加按钮：加密 RAR 提示里直达「关于」窗口下载 UnRAR；更新提示里查看更新
+    // 提示弹窗附加按钮：加密 RAR 提示里一键打开「关于」并直接下载 UnRAR；更新提示里查看更新
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_info_extra(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let download_unrar = ui.get_info_extra_download_unrar();
             ui.set_info_visible(false);
             ui.set_info_extra_visible(false);
+            ui.set_info_extra_download_unrar(false);
             open_about_dialog(&ui, &state);
+            if download_unrar {
+                start_unrar_download(&ui, &state);
+            }
+        });
+    }
+    // 首次启动提示：只解压不打包 + 早期版本请备份；勾选「不再提示」后写入设置
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_welcome_confirmed(move |dont_show| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_welcome_visible(false);
+            if dont_show {
+                *state.welcome_seen.lock().unwrap() = true;
+                save_settings_file(&state);
+            }
         });
     }
     // 解压完成弹窗里的「打开文件夹」
@@ -7613,77 +7722,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_about_download_unrar(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_about_unrar_busy() {
-                return;
-            }
-            let already_installed = unrar::installed_path().is_some();
-            ui.set_about_unrar_busy(true);
-            if already_installed {
-                ui.set_about_unrar_button(crate::i18n::tr("正在检查…").into());
-                ui.set_about_unrar_message(
-                    crate::i18n::tr("正在从 RARLAB 官网检查并比对 UnRAR 版本…").into(),
-                );
-                ui.set_status_text(crate::i18n::tr("正在检查 UnRAR 更新…").into());
-            } else {
-                ui.set_about_unrar_button(crate::i18n::tr("正在下载…").into());
-                ui.set_about_unrar_message(
-                    crate::i18n::tr("正在从 RARLAB 官网下载并解包 UnRAR，请稍候…").into(),
-                );
-                ui.set_status_text(crate::i18n::tr("正在下载 UnRAR 可选模块…").into());
-            }
-            let weak2 = ui.as_weak();
-            let state = state.clone();
-            std::thread::spawn(move || {
-                let res = unrar::check_and_update_official();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak2.upgrade() else { return };
-                    match res {
-                        Ok(unrar::UnrarUpdate::UpToDate { version }) => {
-                            update_about_ui(
-                                &ui,
-                                &state,
-                                &crate::trf!("已是最新版本（UnRAR {}），无需更新。", version),
-                            );
-                            ui.set_status_text(crate::i18n::tr("UnRAR 已是最新版本").into());
-                        }
-                        Ok(unrar::UnrarUpdate::Updated { from, to }) => {
-                            let msg = if from.is_empty() {
-                                crate::trf!("已从 RARLAB 官网升级到 UnRAR {}。", to)
-                            } else {
-                                crate::trf!("已从 RARLAB 官网升级 UnRAR：{} → {}。", from, to)
-                            };
-                            update_about_ui(&ui, &state, &msg);
-                            ui.set_status_text(crate::i18n::tr("UnRAR 已升级").into());
-                        }
-                        Ok(unrar::UnrarUpdate::Installed { version }) => {
-                            let msg = if version.is_empty() {
-                                crate::i18n::tr("UnRAR 安装完成，现在可以解压加密 RAR 了。").to_string()
-                            } else {
-                                crate::trf!("UnRAR {} 安装完成，现在可以解压加密 RAR 了。", version)
-                            };
-                            update_about_ui(&ui, &state, &msg);
-                            ui.set_status_text(crate::i18n::tr("UnRAR 可选模块已安装").into());
-                        }
-                        Err(e) => {
-                            let installed = unrar::installed_path().is_some();
-                            let msg = if installed {
-                                crate::trf!("检查更新失败：{e}")
-                            } else {
-                                crate::trf!("安装失败：{e}")
-                            };
-                            update_about_ui(&ui, &state, &msg);
-                            ui.set_status_text(
-                                if installed {
-                                    crate::i18n::tr("UnRAR 更新失败")
-                                } else {
-                                    crate::i18n::tr("UnRAR 下载失败")
-                                }
-                                .into(),
-                            );
-                        }
-                    }
-                });
-            });
+            start_unrar_download(&ui, &state);
         });
     }
     {
@@ -7784,6 +7823,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // 启动默认进入本机磁盘浏览（此电脑：C盘、D盘…）
     ui.set_sort_key("name".into());
     ui.set_sort_desc(false);
+    ui.set_welcome_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
+    ui.set_welcome_dont_show(true);
+    if !*state.welcome_seen.lock().unwrap() {
+        ui.set_welcome_visible(true);
+    }
     refresh_local_view(&ui, &state);
 
     ui.show()?;
