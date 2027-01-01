@@ -578,6 +578,12 @@ fn parse_rust_string_literal(s: &str) -> Option<(String, usize)> {
                             it.next();
                         }
                     }
+                    '\r' if matches!(it.peek(), Some((_, '\n'))) => {
+                        it.next();
+                        while matches!(it.peek(), Some((_, ' ' | '\t'))) {
+                            it.next();
+                        }
+                    }
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
